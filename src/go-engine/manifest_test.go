@@ -486,8 +486,8 @@ func TestFilterRetiredManifestNodesAndSingleNodeGuard(t *testing.T) {
 }
 
 func TestV210DefaultsAndClusterHostNormalization(t *testing.T) {
-	if EngineVersion != "2.2.2" {
-		t.Fatalf("expected EngineVersion=2.2.2, got %q", EngineVersion)
+	if EngineVersion != "2.2.3" {
+		t.Fatalf("expected EngineVersion=2.2.3, got %q", EngineVersion)
 	}
 	if DefaultHost != "185.103.103.162" {
 		t.Fatalf("expected DefaultHost=185.103.103.162, got %q", DefaultHost)
@@ -517,7 +517,13 @@ func TestV210DefaultsAndClusterHostNormalization(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseKeyInput(%q): %v", botRealityURI, err)
 	}
-	if parsed.Host != DefaultHost || parsed.Port != 443 || parsed.SNI != DefaultSNI {
-		t.Fatalf("expected @p1xivpn_bot Reality URI to normalize to %s:443 (SNI=%s), got %s:%d (SNI=%s)", DefaultHost, DefaultSNI, parsed.Host, parsed.Port, parsed.SNI)
+	// M3 fix: node.pixelstore.space is NO LONGER rewritten to 185.103.103.162.
+	// The host stays as the cluster DNS name so it resolves to the current primary VPS.
+	if parsed.Host != "node.pixelstore.space" {
+		t.Fatalf("M3: expected host to remain node.pixelstore.space (not rewritten to IP), got %q", parsed.Host)
+	}
+	// ParseKeyInput preserves the port as-is when normalizeLegacyClusterHost returns wasLegacy=false.
+	if parsed.Port != 8443 {
+		t.Fatalf("M3: expected port=8443 (no normalization when wasLegacy=false), got port=%d", parsed.Port)
 	}
 }

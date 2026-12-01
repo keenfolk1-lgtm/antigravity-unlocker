@@ -785,6 +785,7 @@ func (x *XRayRunner) cardUTLSMITM(ctx context.Context, cfg *EngineConfig) XRayCa
 		tuner = x.mux.getAutoTuner()
 		netFP = x.mux.currentNetFingerprint()
 	}
+	isDomainNode := net.ParseIP(strings.TrimSpace(cfg.ActiveNode.Host)) == nil
 	res, usedStrat, err := tuner.DialAdaptiveTLS(ctx, AdaptiveDialOptions{
 		Address:          net.JoinHostPort(dialHost, strconv.Itoa(port)),
 		SNI:              sni,
@@ -794,7 +795,7 @@ func (x *XRayRunner) cardUTLSMITM(ctx context.Context, cfg *EngineConfig) XRayCa
 		DecoySNIs:        cfg.DecoySNIs,
 		AllowDecoySNI:    !isWSHost(cfg.ActiveNode) && len(cfg.PinnedSPKI) > 0 && !insecure,
 		Pins:             cfg.PinnedSPKI,
-		RequirePin:       len(cfg.PinnedSPKI) > 0 && rootCAs == nil && !insecure,
+		RequirePin:       len(cfg.PinnedSPKI) > 0 && rootCAs == nil && !insecure && !isDomainNode,
 		RootCAs:          rootCAs,
 		ForceHTTP1ALPN:   true,
 		InsecureTestOnly: insecure,

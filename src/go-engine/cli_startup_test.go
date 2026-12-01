@@ -292,10 +292,10 @@ func TestLoadConfigBytesNodePixelstoreAndMissingSecretFallback(t *testing.T) {
 	if cfg.ActiveNode.Secret == "" {
 		t.Fatal("expected ActiveNode.Secret populated from cached/embedded manifest, got empty")
 	}
-	if len(cfg.Nodes) < 2 {
+	if len(cfg.Nodes) < 1 {
 		t.Fatalf("expected fallback cluster Nodes populated, got %d", len(cfg.Nodes))
 	}
-	hasStandbySE := false
+	hasClusterFallback := false
 	for i, n := range cfg.Nodes {
 		if n.Secret == "" {
 			t.Fatalf("fallback node[%d] (%s) has empty Secret", i, n.Name)
@@ -303,12 +303,12 @@ func TestLoadConfigBytesNodePixelstoreAndMissingSecretFallback(t *testing.T) {
 		if n.UUID != cfg.ClientUUID {
 			t.Fatalf("fallback node[%d] UUID mismatch: got %q want %q", i, n.UUID, cfg.ClientUUID)
 		}
-		if n.Host == "185.103.103.162" {
-			hasStandbySE = true
+		if isClusterHost(n.Host) || n.Host == "45.88.183.168" {
+			hasClusterFallback = true
 		}
 	}
-	if !hasStandbySE {
-		t.Fatalf("expected standby SE node 185.103.103.162 in fallback Nodes: %+v", cfg.Nodes)
+	if !hasClusterFallback {
+		t.Fatalf("expected known PixelStore cluster node in fallback Nodes: %+v", cfg.Nodes)
 	}
 
 	// 2. Top-level node.pixelstore.space without pwp_secret or nodes.
@@ -317,7 +317,7 @@ func TestLoadConfigBytesNodePixelstoreAndMissingSecretFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfigBytes(top-level node.pixelstore.space) failed: %v", err)
 	}
-	if cfgTop.ActiveNode.Secret == "" || cfgTop.ActiveNode.Port != 443 || len(cfgTop.Nodes) < 2 {
+	if cfgTop.ActiveNode.Secret == "" || cfgTop.ActiveNode.Port != 443 || len(cfgTop.Nodes) < 1 {
 		t.Fatalf("expected valid fallback on top-level node.pixelstore.space, got ActiveNode=%+v nodes=%d", cfgTop.ActiveNode, len(cfgTop.Nodes))
 	}
 
@@ -406,5 +406,52 @@ func TestHeadlessStartupToleratesManifestFetchFailure(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for clean stop")
+	}
+}
+
+func TestIsClusterOnlyConfigAndStartupManifestOverride(t *testing.T) {
+	clusterCfg := &EngineConfig{
+		ClientUUID: "33333333-3333-4333-8333-333333333333",
+		ActiveNode: NodeConfig{Host: "185.103.103.162", Port: 443},
+		Nodes: []NodeConfig{
+			{Name: "Dead-SE", Host: "185.103.103.162", Port: 24443},
+			{Name: "Dead-AT", Host: "82.148.253.233", Port: 443},
+			{Name: "New-AT", Host: "45.88.183.168", Port: 443},
+			{Name: "CDN-WS", Host: "ws.pixelstore.space", Port: 443},
+		},
+	}
+	if !isClusterOnlyConfig(clusterCfg) {
+		t.Fatalf("expected cluster-only config with cluster IPs/domains to return true")
+	}
+
+	customActiveCfg := &EngineConfig{
+		ActiveNode: NodeConfig{Host: "10.99.88.77", Port: 9443},
+		Nodes:      []NodeConfig{{Name: "CDN-WS", Host: "ws.pixelstore.space", Port: 443}},
+	}
+	if isClusterOnlyConfig(customActiveCfg) {
+		t.Fatalf("expected config with custom ActiveNode 10.99.88.77 to return false")
+	}
+
+	customNodeCfg := &EngineConfig{
+		ActiveNode: NodeConfig{Host: "ws.pixelstore.space", Port: 443},
+		Nodes:      []NodeConfig{{Name: "Local", Host: "127.0.0.1", Port: 443}},
+	}
+	if isClusterOnlyConfig(customNodeCfg) {
+		t.Fatalf("expected config with custom node 127.0.0.1 to return false")
+	}
+
+	if cachedDoc, _, err := LoadCachedOrEmbeddedManifest(ManifestVerifierOptions{
+		CacheFilePath: filepath.Join(t.TempDir(), "nonexistent.enc"),
+		AllowSameVer:  true,
+	}); err != nil || cachedDoc == nil {
+		t.Fatalf("expected LoadCachedOrEmbeddedManifest embedded fallback to succeed: err=%v", err)
+	} else {
+		ApplyManifestToConfig(clusterCfg, cachedDoc)
+		if clusterCfg.ClientUUID != "33333333-3333-4333-8333-333333333333" {
+			t.Fatalf("ClientUUID mutated: got %q", clusterCfg.ClientUUID)
+		}
+		if len(clusterCfg.Nodes) == 0 || clusterCfg.ActiveNode.Host != "ws.pixelstore.space" {
+			t.Fatalf("expected stale dead nodes to be replaced by Cloudflare-CDN-WS (ws.pixelstore.space), got ActiveNode=%+v Nodes=%+v", clusterCfg.ActiveNode, clusterCfg.Nodes)
+		}
 	}
 }

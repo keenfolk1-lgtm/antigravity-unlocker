@@ -495,6 +495,11 @@ type MuxManager struct {
 	stopCh           chan struct{}
 	stopOnce         sync.Once
 	onWakeCb         func(reason string, failoverMs int64)
+
+	// B3 fix: allNodesFailedCh is closed/replaced whenever all dial candidates
+	// fail so the CLI background goroutine can trigger a manifest refresh.
+	allNodesFailedMu sync.Mutex
+	allNodesFailedCh chan struct{}
 }
 
 // NodeProbeStatus reports cached status for /__pixelcore/telemetry and X-Ray.
@@ -515,18 +520,19 @@ func NewMuxManager(cfg *EngineConfig, resolver *DohResolver) *MuxManager {
 	sel := NewSmartNodeSelector()
 	stopCtx, stopCancel := context.WithCancel(context.Background())
 	m := &MuxManager{
-		cfg:          cfg,
-		resolver:     resolver,
-		autoTuner:    NewDPIAutoTuner(""),
-		sessions:     make(map[string]*ClientMuxSession),
-		nodeStatuses: make(map[string]NodeProbeStatus),
-		selector:     sel,
-		mediaPool:    NewMediaSessionPool(),
-		activeProto:  "PWP-4",
-		utlsProfile:  "HelloChrome_Auto",
-		stopCtx:      stopCtx,
-		stopCancel:   stopCancel,
-		stopCh:       make(chan struct{}),
+		cfg:              cfg,
+		resolver:         resolver,
+		autoTuner:        NewDPIAutoTuner(""),
+		sessions:         make(map[string]*ClientMuxSession),
+		nodeStatuses:     make(map[string]NodeProbeStatus),
+		selector:         sel,
+		mediaPool:        NewMediaSessionPool(),
+		activeProto:      "PWP-4",
+		utlsProfile:      "HelloChrome_Auto",
+		stopCtx:          stopCtx,
+		stopCancel:       stopCancel,
+		stopCh:           make(chan struct{}),
+		allNodesFailedCh: make(chan struct{}),
 	}
 	sel.SetTransportDeps(resolver, nil, false, &m.clockOffset)
 	m.netFP.Store(computeLocalInterfaceFingerprint())
@@ -534,6 +540,26 @@ func NewMuxManager(cfg *EngineConfig, resolver *DohResolver) *MuxManager {
 		m.utlsProfile = "HelloFirefox_Auto"
 	}
 	return m
+}
+
+// AllNodesFailed returns a channel that is closed each time all dial candidates
+// fail (B3 fix: lets the CLI goroutine trigger a manifest refresh with 60s cooldown).
+// A new channel is installed before closing the previous one, so callers can
+// range/select on it safely.
+func (m *MuxManager) AllNodesFailed() <-chan struct{} {
+	m.allNodesFailedMu.Lock()
+	ch := m.allNodesFailedCh
+	m.allNodesFailedMu.Unlock()
+	return ch
+}
+
+// signalAllNodesFailed closes the current allNodesFailedCh and replaces it.
+func (m *MuxManager) signalAllNodesFailed() {
+	m.allNodesFailedMu.Lock()
+	old := m.allNodesFailedCh
+	m.allNodesFailedCh = make(chan struct{})
+	m.allNodesFailedMu.Unlock()
+	close(old)
 }
 
 // SetDialControlProvider registers a dynamic callback returning a socket Control hook while TUN is active.
@@ -1286,6 +1312,10 @@ func (m *MuxManager) dialSequentialCandidates(ctx context.Context, role string, 
 		}
 		return stored, nil
 	}
+	// B3 fix: all sequential candidates failed — signal runtime manifest refresh.
+	if !m.isStopped() {
+		go m.signalAllNodesFailed()
+	}
 	return nil, lastErr
 }
 
@@ -1660,6 +1690,13 @@ func (m *MuxManager) dialSessionWithFallback(ctx context.Context, node NodeConfi
 	netFP := m.currentNetFingerprint()
 	allowDecoy := !isWSHost(node) && len(pins) > 0 && !insecure
 
+	// B2 fix: apply SPKI pinning ONLY for raw-IP or MaskedDecoySNI connections.
+	// Domain TLS nodes (ws.pixelstore.space, ai.pixelstore.space, *.pixelstore.space)
+	// use standard WebPKI + SNI so Cloudflare Universal SSL and freshly-issued
+	// Let's Encrypt certs on failover VPSes pass without ErrCertPinMismatch.
+	isDomainNode := net.ParseIP(strings.TrimSpace(node.Host)) == nil
+	requirePin := len(pins) > 0 && rootCAs == nil && !insecure && !isDomainNode
+
 	dialOnceTLS := func() (*UTLSDialResult, error) {
 		res, _, derr := tuner.DialAdaptiveTLS(ctx, AdaptiveDialOptions{
 			Address:            targetAddr,
@@ -1671,7 +1708,7 @@ func (m *MuxManager) dialSessionWithFallback(ctx context.Context, node NodeConfi
 			DecoySNIs:          decoySNIs,
 			AllowDecoySNI:      allowDecoy,
 			Pins:               pins,
-			RequirePin:         len(pins) > 0 && rootCAs == nil && !insecure,
+			RequirePin:         requirePin,
 			RootCAs:            rootCAs,
 			ForceHTTP1ALPN:     true,
 			InsecureTestOnly:   insecure,

@@ -36,8 +36,8 @@ using ShapePath = System.Windows.Shapes.Path;
 [assembly: AssemblyTrademark("")]
 [assembly: AssemblyCulture("")]
 [assembly: ComVisible(false)]
-[assembly: AssemblyVersion("2.2.2.0")]
-[assembly: AssemblyFileVersion("2.2.2.0")]
+[assembly: AssemblyVersion("2.2.3.0")]
+[assembly: AssemblyFileVersion("2.2.3.0")]
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8", FrameworkDisplayName = ".NET Framework 4.8")]
 
 namespace PixelTunnel
@@ -641,7 +641,7 @@ namespace PixelTunnel
         public static string GetFreeModeSentinelUri() { return "pwp3://free@ai.pixelstore.space:443#PixelTunnel-Free"; }
         private static string GetDefaultClusterHost() { return "ai.pixelstore.space"; }
 
-        public const string APP_VERSION = "2.2.2";
+        public const string APP_VERSION = "2.2.3";
         public const string IPC_PIPE_NAME = "Local\\PixelTunnel_IPC_v2";
         private const int LOCAL_MIXED_PORT = 17890;
         internal static volatile bool _isConfigGenMode = false;
@@ -865,7 +865,7 @@ namespace PixelTunnel
         private string _diagFixActionNotice = "";
 
         private string _licenseRightActionUrl = "";
-        private const string ADMIN_HQ_URL = "https://ai.pixelstore.space/hq/";
+        private const string ADMIN_HQ_URL = "https://ws.pixelstore.space/hq/";
 
         private bool _optAntigravity = true;
         private static bool _optMcpTerminal = true;
@@ -10483,10 +10483,15 @@ namespace PixelTunnel
             string tier = string.IsNullOrEmpty(PixelCoreService.ServerLicenseTier)
                 ? "LOCAL/TRIAL"
                 : PixelCoreService.ServerLicenseTier.ToUpperInvariant();
+            string daysStr = PixelCoreService.ServerDaysLeft < 0
+                ? "?"
+                : ((string.Equals(tier, "FREE", StringComparison.OrdinalIgnoreCase) || PixelCoreService.ServerDaysLeft >= 9000)
+                    ? "\u221e"
+                    : PixelCoreService.ServerDaysLeft.ToString());
             string licInfo = string.IsNullOrEmpty(PixelCoreService.LastLicenseError)
                 ? string.Format("{0} (дней: {1}, ПК: {2}/{3})",
                     tier,
-                    PixelCoreService.ServerDaysLeft >= 0 ? PixelCoreService.ServerDaysLeft.ToString() : "?",
+                    daysStr,
                     Math.Max(1, PixelCoreService.ServerDevicesUsed),
                     PixelCoreService.ServerDevicesMax > 0 ? PixelCoreService.ServerDevicesMax.ToString() : "?")
                 : ("ОШИБКА: " + PixelCoreService.LastLicenseError);
@@ -11007,7 +11012,7 @@ namespace PixelTunnel
                 bool manifestLoaded = PixelCoreService.EnsureEmbeddedManifestLoaded();
                 if (autoFix)
                 {
-                    bool remoteSynced = PixelCoreService.EnsureManifestLoadedForConfig(4500);
+                    bool remoteSynced = PixelCoreService.EnsureManifestLoadedForConfig(4500, true);
                     if (remoteSynced)
                     {
                         manifestLoaded = true;
@@ -11126,6 +11131,11 @@ namespace PixelTunnel
                     rawKey = EnsureAutoTrialKeyProvisioned(out dLeft);
                     node = ParseVlessUri(rawKey);
                 }
+                if (!diagForeignKey && node != null && !PixelCoreService.IsRunning)
+                {
+                    string probeUuid = IsLegacyOrFreeKey(node.Uuid) ? "" : (node.Uuid ?? "").Trim();
+                    PixelCoreService.SyncProbeClientUuid(probeUuid);
+                }
 
                 var benchResults = PixelCoreService.RunParallelNodeBenchmarkAsync(3200).GetAwaiter().GetResult();
                 var matrixParts = new List<string>();
@@ -11163,9 +11173,12 @@ namespace PixelTunnel
 
                 if (!string.IsNullOrEmpty(PixelCoreService.ServerLicenseTier) && PixelCoreService.ServerDaysLeft >= 0)
                 {
-                    report.AppendLine(string.Format("  ✓ [OK] Подписка: {0} (осталось {1} дн., привязано ПК: {2}/{3}).",
+                    string daysReport = (string.Equals(PixelCoreService.ServerLicenseTier, "free", StringComparison.OrdinalIgnoreCase) || PixelCoreService.ServerDaysLeft >= 9000)
+                        ? "безлимит"
+                        : string.Format("осталось {0} дн.", PixelCoreService.ServerDaysLeft);
+                    report.AppendLine(string.Format("  ✓ [OK] Подписка: {0} ({1}, привязано ПК: {2}/{3}).",
                         PixelCoreService.ServerLicenseTier.ToUpperInvariant(),
-                        PixelCoreService.ServerDaysLeft,
+                        daysReport,
                         Math.Max(1, PixelCoreService.ServerDevicesUsed),
                         PixelCoreService.ServerDevicesMax));
                 }
@@ -11188,9 +11201,24 @@ namespace PixelTunnel
                 }
                 else
                 {
-                    string licDetail = HasActiveProAccess()
-                        ? (PixelCoreService.ServerDaysLeft > 0 ? string.Format("PRO · {0} дн.", PixelCoreService.ServerDaysLeft) : "PRO активен")
-                        : string.Format("FREE · {0}/{1} узлов", healthyNodesCount, Math.Max(1, benchResults.Count));
+                    string srvTier = PixelCoreService.ServerLicenseTier ?? "";
+                    bool srvConfirmedPro =
+                        string.Equals(srvTier, "pro", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(srvTier, "admin", StringComparison.OrdinalIgnoreCase);
+                    string licDetail;
+                    if (HasActiveProAccess())
+                    {
+                        if (string.Equals(srvTier, "admin", StringComparison.OrdinalIgnoreCase))
+                            licDetail = "PRO · Admin";
+                        else if (srvConfirmedPro && PixelCoreService.ServerDaysLeft > 0 && PixelCoreService.ServerDaysLeft < 9000)
+                            licDetail = string.Format("PRO · {0} дн.", PixelCoreService.ServerDaysLeft);
+                        else
+                            licDetail = "PRO активен";
+                    }
+                    else
+                    {
+                        licDetail = string.Format("FREE · {0}/{1} узлов", healthyNodesCount, Math.Max(1, benchResults.Count));
+                    }
                     SetDiagItem("license", DiagItemState.Ok, licDetail, "", false, "");
                 }
 
@@ -12699,12 +12727,16 @@ namespace PixelTunnel
                 string.Equals(s, "147.45.135.71", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(s, "node.pixelstore.space", StringComparison.OrdinalIgnoreCase))
             {
+                // M3 fix: normalize legacy node addresses to current canonical domain — do NOT hardcode
+                // a specific IP here. The domain resolves through the manifest; locking to 185.103.103.162
+                // breaks Cloudflare CDN and fails when Stockholm is unreachable.
                 node.Server = GetDefaultClusterHost();
                 node.Port = 443;
                 node.Sni = "ai.pixelstore.space";
                 node.TransportType = "pwp3";
                 node.Flow = "";
-                node.ResolvedIp = "185.103.103.162";
+                // Leave ResolvedIp empty — Go engine and C# routing will resolve via manifest
+                node.ResolvedIp = "";
             }
             return node;
         }
@@ -12893,7 +12925,9 @@ namespace PixelTunnel
                 || h.EndsWith(".pixelstore.space", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(h, "201.34.152.97", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(h, "147.45.135.71", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(h, "185.103.103.162", StringComparison.OrdinalIgnoreCase))
+                || string.Equals(h, "185.103.103.162", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(h, "82.148.253.233", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(h, "45.88.183.168", StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
@@ -12968,7 +13002,10 @@ namespace PixelTunnel
             }
 
             string directIpCidrs = "\"127.0.0.0/8\", \"10.0.0.0/8\", \"172.16.0.0/12\", \"192.168.0.0/16\", \"100.64.0.0/10\"";
-            string effectiveDirectIp = IsClusterHost(node.Server) ? "185.103.103.162" : node.ResolvedIp;
+            // M3 fix: Do NOT hardcode 185.103.103.162 as the bypass IP for all cluster hosts.
+            // For cluster domain hosts (ai/ws.pixelstore.space) the CIDR bypass list is sufficient;
+            // specific origin IPs are handled by the routing rules via manifest nodes, not here.
+            string effectiveDirectIp = IsClusterHost(node.Server) ? "" : node.ResolvedIp;
             if (!string.IsNullOrEmpty(effectiveDirectIp))
             {
                 directIpCidrs += ", \"" + EscapeJson(effectiveDirectIp) + "/32\"";

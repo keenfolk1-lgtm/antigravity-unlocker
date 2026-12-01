@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -992,6 +992,8 @@ namespace PixelTunnel
         private const string DEFAULT_GITHUB_MANIFEST_URL = "https://raw.githubusercontent.com/keenfolk1-lgtm/antigravity-unlocker/main/manifest/nodes_v3.enc";
         private const string DEFAULT_DOH_TXT_DOMAIN = "_v3.pixelstore.space";
         private const string DEFAULT_PINNED_SPKI_SHA256 = "057ab81186e5e5beae4ac0fade013988ca7abfa9d69dafe3bfb548f94ec434f0";
+        private const string CLOUDFLARE_WE1_SPKI_SHA256 = "908769e8d34477cc2cba0632c88605b22d7294c0840f78596d247c645b1afc0e";
+        private const string CLOUDFLARE_GTSR4_SPKI_SHA256 = "9847e5653e5e9e847516e5cb818606aa7544a19be67fd7366d506988e8d84347";
 
         private static string _manifestPubKeyB64 = DEFAULT_MANIFEST_PUBKEY_B64;
         private static string _manifestAesHex = DEFAULT_MANIFEST_AES_HEX;
@@ -1000,11 +1002,17 @@ namespace PixelTunnel
         private static string _manifestCachePath = "";
         private static string _manifestStatePath = "";
         private static int _persistedManifestVersion = 0;
+        // B3 fix: Track the version reported by Go telemetry separately.  Used only for display/logging;
+        // must NOT block C# from loading its own embedded/cached manifests whose version may be lower.
+        private static int _goTelemetryManifestVersion = 0;
+        private static int _csharpAppliedManifestVersion = 0;
         private static readonly object _manifestFetchLock = new object();
         private static bool _enableRemoteManifestFetch = true;
         private static HashSet<string> _pinnedSpkiHashes = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            DEFAULT_PINNED_SPKI_SHA256
+            DEFAULT_PINNED_SPKI_SHA256,
+            CLOUDFLARE_WE1_SPKI_SHA256,
+            CLOUDFLARE_GTSR4_SPKI_SHA256
         };
 
         private sealed class NodeHealthSnapshot
@@ -1245,6 +1253,28 @@ namespace PixelTunnel
         public static int ServerHoursLeft { get; private set; }
         public static int ServerDevicesUsed { get; private set; }
         public static int ServerDevicesMax { get; private set; }
+
+        public static void SyncProbeClientUuid(string uuid)
+        {
+            if (IsRunning) return;
+            if (string.IsNullOrEmpty(_machineHwid) || string.Equals(_machineHwid, "7F8A9C1E", StringComparison.OrdinalIgnoreCase))
+            {
+                _machineHwid = ComputeHardwareId();
+            }
+            string normalized = (uuid ?? "").Trim();
+            if (string.Equals(normalized, "free", StringComparison.OrdinalIgnoreCase))
+                normalized = "";
+            if (!string.Equals(_clientUuid ?? "", normalized, StringComparison.OrdinalIgnoreCase))
+            {
+                _clientUuid = normalized;
+                LastLicenseError = "";
+                ServerLicenseTier = "";
+                ServerDaysLeft = -1;
+                ServerHoursLeft = -1;
+                ServerDevicesUsed = 0;
+                ServerDevicesMax = 0;
+            }
+        }
 
         // Signed Manifest Auto-Updater Metadata (Zero .bat / Zero cmd.exe)
         public static string ManifestLatestVersion { get; private set; }
@@ -1666,18 +1696,18 @@ namespace PixelTunnel
             return false;
         }
 
-        private static void EnsureManifestSecretsLoaded(int maxWaitMs = 5000)
+        private static void EnsureManifestSecretsLoaded(int maxWaitMs = 5000, bool forceRemoteRefresh = false)
         {
             try
             {
                 EnsureManifestPathsInitialized();
                 if (_persistedManifestVersion <= 0)
                     _persistedManifestVersion = LoadPersistedManifestVersion();
-                if (!HasAnyNodeWithSecret())
-                    TryLoadCachedManifest();
-                if (!HasAnyNodeWithSecret())
+                TryLoadCachedManifest();
+                if (_csharpAppliedManifestVersion <= 0)
                     EnsureEmbeddedManifestLoaded();
-                if (HasAnyNodeWithSecret() || !_enableRemoteManifestFetch) return;
+                if (!forceRemoteRefresh && _csharpAppliedManifestVersion > 0 && HasAnyNodeWithSecret()) return;
+                if (!_enableRemoteManifestFetch) return;
 
                 Task t;
                 lock (_manifestFetchLock)
@@ -1693,18 +1723,18 @@ namespace PixelTunnel
             catch { }
         }
 
-        internal static bool EnsureManifestLoadedForConfig(int maxWaitMs = 3500)
+        internal static bool EnsureManifestLoadedForConfig(int maxWaitMs = 3500, bool forceRemoteRefresh = false)
         {
             try
             {
                 EnsureManifestPathsInitialized();
                 if (_persistedManifestVersion <= 0)
                     _persistedManifestVersion = LoadPersistedManifestVersion();
-                if (!HasAnyNodeWithSecret())
-                    TryLoadCachedManifest();
-                if (!HasAnyNodeWithSecret())
+
+                TryLoadCachedManifest();
+                if (_csharpAppliedManifestVersion <= 0)
                     EnsureEmbeddedManifestLoaded();
-                if (!HasAnyNodeWithSecret())
+                if (_csharpAppliedManifestVersion <= 0)
                 {
                     string[] localCandidates = new[]
                     {
@@ -1723,13 +1753,16 @@ namespace PixelTunnel
                         catch { }
                     }
                 }
-                if (!HasAnyNodeWithSecret())
+                if (forceRemoteRefresh ||
+                    _csharpAppliedManifestVersion <= 0 ||
+                    _goTelemetryManifestVersion > _csharpAppliedManifestVersion ||
+                    !HasAnyNodeWithSecret())
                 {
-                    EnsureManifestSecretsLoaded(maxWaitMs);
+                    EnsureManifestSecretsLoaded(maxWaitMs, forceRemoteRefresh || _goTelemetryManifestVersion > _csharpAppliedManifestVersion);
                 }
             }
             catch { }
-            return HasAnyNodeWithSecret();
+            return _csharpAppliedManifestVersion > 0 || HasAnyNodeWithSecret();
         }
 
         internal static void ExportManifestFieldsForConfig(int maxWaitMs, out string pwpSecret, out List<Dictionary<string, object>> nodes)
@@ -1826,8 +1859,15 @@ namespace PixelTunnel
                 EnsureManifestPathsInitialized();
                 int persisted = LoadPersistedManifestVersion();
                 if (persisted > _persistedManifestVersion) _persistedManifestVersion = persisted;
-                if (ManifestVersion > _persistedManifestVersion) _persistedManifestVersion = ManifestVersion;
-                ManifestVersion = 0;
+                // B3 fix: Do NOT raise _persistedManifestVersion from the Go-telemetry ManifestVersion here.
+                // Go telemetry reports the version it loaded at runtime; raising the bar before EnsureManifestLoaded
+                // runs causes C# to reject its own embedded/cached manifests (they appear "too old"). Instead,
+                // only capture the Go version as a read-only snapshot; the guard in TryApplySignedManifestEnvelope
+                // uses _goTelemetryManifestVersion separately so static manifests are never blocked.
+                if (ManifestVersion > 0 && ManifestVersion > _goTelemetryManifestVersion)
+                    _goTelemetryManifestVersion = ManifestVersion;
+                if (_csharpAppliedManifestVersion <= 0)
+                    ManifestVersion = 0;
 
                 _machineHwid = ComputeHardwareId();
                 _startTime = DateTime.UtcNow;
@@ -1858,7 +1898,7 @@ namespace PixelTunnel
                 }
                 Interlocked.Exchange(ref _lane0BytesDown, 0);
                 Interlocked.Exchange(ref _lane1BytesDown, 0);
-                ActiveNodeName = "NL-Edge-443";
+                ActiveNodeName = "Cloudflare-CDN-WS";
                 ActiveNodeLatencyMs = 0;
                 LivePingMs = 0;
                 ActiveProtocol = "PWP-3 Mux";
@@ -1872,7 +1912,7 @@ namespace PixelTunnel
                 }
                 BuildDefaultNodesIfEmpty();
                 TryLoadCachedManifest();
-                if (!HasAnyNodeWithSecret())
+                if (_csharpAppliedManifestVersion <= 0)
                     EnsureEmbeddedManifestLoaded();
                 EnsurePowerModeHook();
 
@@ -1990,6 +2030,11 @@ namespace PixelTunnel
         {
             HashSet<string> hs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             hs.Add(DEFAULT_HOST);
+            // B3/M3 fix: also bypass all known cluster hosts so bypass set is not locked to a single IP
+            hs.Add("45.88.183.168");
+            hs.Add("82.148.253.233");
+            hs.Add("ws.pixelstore.space");
+            hs.Add("ai.pixelstore.space");
             lock (_nodesLock)
             {
                 foreach (var n in _nodes)
@@ -2014,30 +2059,64 @@ namespace PixelTunnel
 
         private static void AddPixelClusterNodesLocked(string secret, string preferredSni)
         {
+            // B3/M3 fix: This fallback is ONLY reached when the manifest (embedded + cached + live) has no nodes.
+            // All four nodes now span two distinct origin IPs + Cloudflare CDN so Happy Eyeballs has real diversity.
             string tlsSni = (string.IsNullOrEmpty(preferredSni) || string.Equals(preferredSni, "www.amd.com", StringComparison.OrdinalIgnoreCase))
                 ? "www.microsoft.com"
                 : preferredSni;
 
-            // 1. Основной порт 443 через Nginx SSL/TLS 1.3 + PWP-3 Мультиплексор (/api/v3/telemetry/mux)
+            // 1. Cloudflare CDN WebSocket — ws.pixelstore.space FIRST (bypasses all origin-IP blocks)
             _nodes.Add(new PixelServerNode
             {
-                Name = "NL-Edge-443",
-                Region = "nl",
-                Host = DEFAULT_HOST,
+                Name = "Cloudflare-CDN-WS",
+                Region = "at",
+                Host = "ws.pixelstore.space",
+                Port = 443,
+                Secret = secret,
+                Sni = "ws.pixelstore.space",
+                UpgradePath = "/api/v3/telemetry/mux",
+                UseTls = true,
+                SupportsMuxV3 = true,
+                EnableDpiSplit = false,
+                IsCloudflareWs = true,
+                LatencyMs = 22
+            });
+
+            // 2. Vienna primary — port 443 (PWP-3 Mux)
+            _nodes.Add(new PixelServerNode
+            {
+                Name = "AT-Edge-443",
+                Region = "at",
+                Host = "45.88.183.168",   // Vienna
                 Port = 443,
                 Secret = secret,
                 Sni = DEFAULT_SNI,
                 UpgradePath = "/api/v3/telemetry/mux",
                 UseTls = true,
                 SupportsMuxV3 = true,
-                LatencyMs = 15
+                LatencyMs = 25
             });
 
-            // 2. Прямой выделенный PWP-3 TLS 1.3 порт 25443 (Go Engine)
+            // 3. Stockholm standby — port 443 (Nginx SSL/TLS 1.3 + PWP-3 Mux)
             _nodes.Add(new PixelServerNode
             {
-                Name = "NL-Mux-25443",
-                Region = "nl",
+                Name = "SE-Edge-443",
+                Region = "se",
+                Host = DEFAULT_HOST,       // 185.103.103.162 (Stockholm)
+                Port = 443,
+                Secret = secret,
+                Sni = DEFAULT_SNI,         // ai.pixelstore.space
+                UpgradePath = "/api/v3/telemetry/mux",
+                UseTls = true,
+                SupportsMuxV3 = true,
+                LatencyMs = 28
+            });
+
+            // 4. Stockholm dedicated PWP-3 port 25443 (Go Engine)
+            _nodes.Add(new PixelServerNode
+            {
+                Name = "SE-Mux-25443",
+                Region = "se",
                 Host = DEFAULT_HOST,
                 Port = 25443,
                 Secret = secret,
@@ -2045,37 +2124,7 @@ namespace PixelTunnel
                 UpgradePath = "/api/v3/telemetry/mux",
                 UseTls = true,
                 SupportsMuxV3 = true,
-                LatencyMs = 18
-            });
-
-            // 3. Резерв PWP-2 порт 2087 (совместимость со стабильным кластером)
-            _nodes.Add(new PixelServerNode
-            {
-                Name = "NL-Cloudflare-2087",
-                Region = "nl",
-                Host = DEFAULT_HOST,
-                Port = 2087,
-                Secret = secret,
-                Sni = tlsSni,
-                UpgradePath = "/api/v2/telemetry/stream",
-                UseTls = true,
-                SupportsMuxV3 = false,
-                LatencyMs = 24
-            });
-
-            // 4. Резерв PWP-2 порт 24443
-            _nodes.Add(new PixelServerNode
-            {
-                Name = "NL-Direct-24443",
-                Region = "nl",
-                Host = DEFAULT_HOST,
-                Port = 24443,
-                Secret = secret,
-                Sni = tlsSni,
-                UpgradePath = "/api/v2/telemetry/stream",
-                UseTls = true,
-                SupportsMuxV3 = false,
-                LatencyMs = 28
+                LatencyMs = 30
             });
         }
 
@@ -2146,21 +2195,33 @@ namespace PixelTunnel
                 if (mReg.Success && !string.IsNullOrEmpty(mReg.Groups[1].Value))
                     _preferredRegion = mReg.Groups[1].Value.Trim().ToLowerInvariant();
 
+                bool isClusterAddr = (string.IsNullOrEmpty(serverAddr) ||
+                     string.Equals(serverAddr, DEFAULT_HOST, StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(serverAddr, "45.88.183.168", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(serverAddr, "82.148.253.233", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(serverAddr, "201.34.152.97", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(serverAddr, "147.45.135.71", StringComparison.OrdinalIgnoreCase) ||
+                     HostMatchesDomain(serverAddr, "pixelstore.space")) &&
+                    !mPwpPort.Success;
+
                 lock (_nodesLock)
                 {
                     SnapshotMeasuredNodesLocked();
-                    _nodes.Clear();
-                    if ((string.IsNullOrEmpty(serverAddr) ||
-                         string.Equals(serverAddr, DEFAULT_HOST, StringComparison.OrdinalIgnoreCase) ||
-                         string.Equals(serverAddr, "201.34.152.97", StringComparison.OrdinalIgnoreCase) ||
-                         string.Equals(serverAddr, "147.45.135.71", StringComparison.OrdinalIgnoreCase) ||
-                         HostMatchesDomain(serverAddr, "pixelstore.space")) &&
-                        !mPwpPort.Success)
+                    if (isClusterAddr)
                     {
-                        AddPixelClusterNodesLocked(secret, sni);
+                        if (_csharpAppliedManifestVersion > 0 && _nodes.Count > 0)
+                        {
+                            // Preserve already-applied signed manifest nodes across reconnects and config reloads
+                        }
+                        else if (_nodes.Count == 0)
+                        {
+                            AddPixelClusterNodesLocked(secret, sni);
+                        }
                     }
                     else
                     {
+                        _nodes.Clear();
+                        _csharpAppliedManifestVersion = 0;
                         _nodes.Add(new PixelServerNode
                         {
                             Name = "Custom-Primary-Mux",
@@ -2381,7 +2442,7 @@ namespace PixelTunnel
                 if (mVer.Success) int.TryParse(mVer.Groups[1].Value, out ver);
                 if (ver <= 0) return false;
                 if (ver < _persistedManifestVersion) return false;
-                if (ManifestVersion > 0 && ver <= ManifestVersion) return false;
+                if (_csharpAppliedManifestVersion > 0 && ver <= _csharpAppliedManifestVersion) return false;
 
                 string issuedUtcStr = ExtractJsonStr(json, "issued_utc");
                 if (!string.IsNullOrEmpty(issuedUtcStr))
@@ -2473,7 +2534,12 @@ namespace PixelTunnel
                 if (spkiPins == null || spkiPins.Length == 0) spkiPins = ExtractJsonStrArray(json, "cert_pins");
                 if (spkiPins != null && spkiPins.Length > 0)
                 {
-                    var nextPins = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { DEFAULT_PINNED_SPKI_SHA256 };
+                    var nextPins = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        DEFAULT_PINNED_SPKI_SHA256,
+                        CLOUDFLARE_WE1_SPKI_SHA256,
+                        CLOUDFLARE_GTSR4_SPKI_SHA256
+                    };
                     foreach (string rawPin in spkiPins)
                     {
                         string normPin = NormalizeSpkiPinToHex(rawPin);
@@ -2513,7 +2579,8 @@ namespace PixelTunnel
                     RestoreNodeHealthFromSnapshotsLocked();
                 }
                 RebuildServerBypassSet();
-                ManifestVersion = ver;
+                _csharpAppliedManifestVersion = ver;
+                ManifestVersion = Math.Max(ManifestVersion, ver);
                 ManifestSource = sourceLabel;
                 if (ver > _persistedManifestVersion)
                 {
@@ -2586,50 +2653,119 @@ namespace PixelTunnel
         {
             if (!_enableRemoteManifestFetch) return;
 
-            // Канал 1a: Прямой Edge-манифест PixelStore (несёт актуальные per-node secrets)
-            string rawEdge = FetchUrlDirectBypassProxy("https://ai.pixelstore.space/nodes_v3.enc", null, 4500);
-            if (!string.IsNullOrEmpty(rawEdge) && TryApplySignedManifestEnvelope(rawEdge, "Edge-Signed", true) && HasAnyNodeWithSecret())
+            // B3 fix: Fetch ALL sources in parallel and pick the envelope with the HIGHEST valid version.
+            // Previous "exit on first valid response" strategy caused stale GitHub (v179550003) to silently
+            // win over fresh DoH TXT (v179578210) because GitHub responds faster.
+            string rawEdge   = null;
+            string rawWsEdge = null;
+            string rawGh     = null;
+            string rawDoh1   = null;
+            string rawDoh2   = null;
+
+            var tasks = new System.Threading.Tasks.Task[]
             {
-                return;
+                System.Threading.Tasks.Task.Run(() => rawEdge = FetchUrlDirectBypassProxy("https://ai.pixelstore.space/nodes_v3.enc", null, 4500)),
+                System.Threading.Tasks.Task.Run(() => rawWsEdge = FetchUrlDirectBypassProxy("https://ws.pixelstore.space/nodes_v3.enc", null, 4500)),
+                System.Threading.Tasks.Task.Run(() =>
+                {
+                    if (!string.IsNullOrEmpty(_manifestGithubUrl))
+                        rawGh = FetchUrlDirectBypassProxy(_manifestGithubUrl, null, 4500);
+                }),
+                System.Threading.Tasks.Task.Run(() =>
+                {
+                    if (!string.IsNullOrEmpty(_manifestDohDomain))
+                        rawDoh1 = FetchUrlDirectBypassProxy("https://1.1.1.1/dns-query?name=" + Uri.EscapeDataString(_manifestDohDomain) + "&type=TXT", "application/dns-json", 4000);
+                }),
+                System.Threading.Tasks.Task.Run(() =>
+                {
+                    if (!string.IsNullOrEmpty(_manifestDohDomain))
+                        rawDoh2 = FetchUrlDirectBypassProxy("https://dns.google/resolve?name=" + Uri.EscapeDataString(_manifestDohDomain) + "&type=TXT", "application/dns-json", 4000);
+                })
+            };
+            System.Threading.Tasks.Task.WaitAll(tasks, 6000);
+
+            // Collect signed envelopes with their decoded/verified version for best-ver selection
+            var candidates = new System.Collections.Generic.List<KeyValuePair<int, string>>();
+            Action<string> addCandidate = (raw) =>
+            {
+                if (string.IsNullOrEmpty(raw)) return;
+                int v = ExtractVerifiedManifestVersion(raw);
+                if (v > 0) candidates.Add(new KeyValuePair<int, string>(v, raw));
+            };
+
+            addCandidate(rawEdge);
+            addCandidate(rawWsEdge);
+            addCandidate(rawGh);
+
+            // Extract PTM3 envelopes embedded in DoH TXT JSON responses
+            foreach (string dohJson in new[] { rawDoh1, rawDoh2 })
+            {
+                if (string.IsNullOrEmpty(dohJson)) continue;
+                MatchCollection matches = Regex.Matches(dohJson, "\"data\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
+                foreach (Match mData in matches)
+                {
+                    string rawVal = mData.Groups[1].Value;
+                    if (rawVal.IndexOf("PTM3.", StringComparison.Ordinal) < 0) continue;
+                    string cleaned = rawVal.Replace("\\\"", "").Replace(" ", "");
+                    addCandidate(cleaned);
+                }
             }
 
-            // Канал 1b: GitHub Raw (прямое соединение мимо системного прокси)
-            if (!string.IsNullOrEmpty(_manifestGithubUrl))
+            if (candidates.Count == 0) return;
+
+            // Sort descending by verified version and apply the highest valid one
+            candidates.Sort((a, b) => b.Key.CompareTo(a.Key));
+            foreach (var kv in candidates)
             {
-                string rawGh = FetchUrlDirectBypassProxy(_manifestGithubUrl, null, 4500);
-                if (!string.IsNullOrEmpty(rawGh) && TryApplySignedManifestEnvelope(rawGh, "GitHub-Signed", true) && HasAnyNodeWithSecret())
-                {
+                if (TryApplySignedManifestEnvelope(kv.Value, "RemoteBestVer", true) && HasAnyNodeWithSecret())
                     return;
-                }
-            }
-
-            // Канал 2: DNS-over-HTTPS (Cloudflare 1.1.1.1 & Google 8.8.8.8 TXT запись _v3.pixelstore.space)
-            if (!string.IsNullOrEmpty(_manifestDohDomain))
-            {
-                string[] dohUrls = new string[]
-                {
-                    "https://1.1.1.1/dns-query?name=" + Uri.EscapeDataString(_manifestDohDomain) + "&type=TXT",
-                    "https://dns.google/resolve?name=" + Uri.EscapeDataString(_manifestDohDomain) + "&type=TXT"
-                };
-                foreach (string u in dohUrls)
-                {
-                    string dohJson = FetchUrlDirectBypassProxy(u, "application/dns-json", 4000);
-                    if (string.IsNullOrEmpty(dohJson)) continue;
-                    MatchCollection matches = Regex.Matches(dohJson, "\"data\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
-                    foreach (Match mData in matches)
-                    {
-                        string rawVal = mData.Groups[1].Value;
-                        if (rawVal.IndexOf("PTM3.", StringComparison.Ordinal) < 0) continue;
-                        string cleaned = rawVal.Replace("\\\"", "").Replace(" ", "");
-                        if (TryApplySignedManifestEnvelope(cleaned, "DoH-DNS-Signed", true) && HasAnyNodeWithSecret())
-                        {
-                            return;
-                        }
-                    }
-                }
             }
         }
 
+        // B3 fix: Decode+verify an envelope just far enough to read its version without mutating state.
+        private static int ExtractVerifiedManifestVersion(string rawEnvelope)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(rawEnvelope)) return 0;
+                string env = rawEnvelope.Trim().Trim('"');
+                int ptmIdx = env.IndexOf("PTM3.", StringComparison.Ordinal);
+                if (ptmIdx > 0) env = env.Substring(ptmIdx);
+                env = Regex.Replace(env, "\\s+", "");
+                string[] parts = env.Split('.');
+                if (parts.Length != 3 || parts[0] != "PTM3") return 0;
+                byte[] ivAndCipher = FromBase64Url(parts[1]);
+                byte[] sig = FromBase64Url(parts[2]);
+                if (ivAndCipher.Length < 32 || sig.Length != 64) return 0;
+                byte[] pubBlob = Convert.FromBase64String(_manifestPubKeyB64);
+                using (CngKey ck = CngKey.Import(pubBlob, CngKeyBlobFormat.EccPublicBlob))
+                using (ECDsaCng ecdsa = new ECDsaCng(ck))
+                {
+                    ecdsa.HashAlgorithm = CngAlgorithm.Sha256;
+                    if (!ecdsa.VerifyData(ivAndCipher, sig)) return 0;
+                }
+                byte[] iv = new byte[16];
+                byte[] cipher = new byte[ivAndCipher.Length - 16];
+                Buffer.BlockCopy(ivAndCipher, 0, iv, 0, 16);
+                Buffer.BlockCopy(ivAndCipher, 16, cipher, 0, cipher.Length);
+                byte[] aesKey = HexToBytes(_manifestAesHex);
+                byte[] plainBytes;
+                using (var aes = new AesCryptoServiceProvider())
+                {
+                    aes.KeySize = 256; aes.BlockSize = 128;
+                    aes.Mode = CipherMode.CBC; aes.Padding = PaddingMode.PKCS7;
+                    aes.Key = aesKey; aes.IV = iv;
+                    using (var dec = aes.CreateDecryptor())
+                        plainBytes = dec.TransformFinalBlock(cipher, 0, cipher.Length);
+                }
+                string json = Encoding.UTF8.GetString(plainBytes);
+                int ver = 0;
+                Match mVer = Regex.Match(json, "\"version\"\\s*:\\s*(\\d+)");
+                if (mVer.Success) int.TryParse(mVer.Groups[1].Value, out ver);
+                return ver;
+            }
+            catch { return 0; }
+        }
         private static string FetchUrlDirectBypassProxy(string url, string acceptHeader, int timeoutMs)
         {
             try
@@ -2784,7 +2920,7 @@ namespace PixelTunnel
                 if (a.ProbeVerified != b.ProbeVerified) return a.ProbeVerified ? -1 : 1;
                 if (a.SupportsMuxV3 != b.SupportsMuxV3) return a.SupportsMuxV3 ? -1 : 1;
                 if (a.UseTls != b.UseTls) return a.UseTls ? -1 : 1;
-                if (a.IsCloudflareWs != b.IsCloudflareWs) return a.IsCloudflareWs ? 1 : -1; // Прямой Edge быстрее CF прокси
+                if (aMeasuredOk && bMeasuredOk && a.IsCloudflareWs != b.IsCloudflareWs) return a.IsCloudflareWs ? 1 : -1; // Прямой Edge быстрее CF прокси только когда реально измерен и жив
                 if ((a.Port == 443) != (b.Port == 443) && Math.Abs(a.LatencyMs - b.LatencyMs) < 35)
                     return (a.Port == 443) ? -1 : 1;
                 return a.LatencyMs.CompareTo(b.LatencyMs);
@@ -5568,8 +5704,7 @@ namespace PixelTunnel
         /// </summary>
         public static async Task<List<NodeBenchmarkResult>> RunParallelNodeBenchmarkAsync(int timeoutMs = 3400)
         {
-            if (!HasAnyNodeWithSecret())
-                await Task.Run(() => EnsureManifestSecretsLoaded(4500)).ConfigureAwait(false);
+            await Task.Run(() => EnsureManifestLoadedForConfig(3500, false)).ConfigureAwait(false);
             List<PixelServerNode> snapshot = new List<PixelServerNode>();
             lock (_nodesLock)
             {
@@ -6045,7 +6180,13 @@ namespace PixelTunnel
                 string connErr = MiniJson.GetStr(obj, "last_error");
                 if (connErr != null) LastConnectError = connErr;
                 int mv = MiniJson.GetInt(obj, "manifest_ver", 0);
-                if (mv > 0) ManifestVersion = mv;
+                if (mv > 0)
+                {
+                    _goTelemetryManifestVersion = Math.Max(_goTelemetryManifestVersion, mv);
+                    ManifestVersion = mv;
+                    if (mv > _csharpAppliedManifestVersion)
+                        TryLoadCachedManifest();
+                }
                 string ms = MiniJson.GetStr(obj, "manifest_src");
                 if (!string.IsNullOrEmpty(ms)) ManifestSource = ms;
                 long bup = MiniJson.GetLong(obj, "bytes_up", -1);
@@ -6463,7 +6604,7 @@ namespace PixelTunnel
                 { "protocol", ActiveProtocol ?? "PWP-3 Mux" },
                 { "utls_profile", "csharp-fallback" },
                 { "dpi_profile", AntiDpiProfileName },
-                { "active_node", ActiveNodeName ?? "NL-Edge-443" },
+                { "active_node", ActiveNodeName ?? "Cloudflare-CDN-WS" },
                 { "active_role", "ai" },
                 { "ping_ms", pingMs },
                 { "standby_node", standby },

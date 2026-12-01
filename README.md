@@ -2,7 +2,7 @@
   <img src="docs/avatar.png" alt="PixelTunnel" width="68" />
 </p>
 
-# PixelTunnel v2.2.2 — Open-Source AI & IDE Unlocker (Antigravity, Cursor, Claude Code, Windsurf)
+# PixelTunnel v2.2.3 — Open-Source AI & IDE Unlocker (Antigravity, Cursor, Claude Code, Windsurf)
 
 [![Release](https://img.shields.io/github/v/release/keenfolk1-lgtm/antigravity-unlocker?label=release&color=2ea44f)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-blue)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
@@ -18,7 +18,7 @@
 - 📢 **Telegram-канал по обходу (обновления, гайды и помощь)**: [t.me/pixel_antigravity_fix](https://t.me/pixel_antigravity_fix)
 - 🌐 **Официальный сайт / Подписки**: [pixelstore.space](https://pixelstore.space/)
 - 🤖 **Telegram-бот (PRO-ключи, YouTube, Discord, iOS/Android)**: [@p1xivpn_bot](https://t.me/p1xivpn_bot)
-- 📦 **Скачать готовый билд**: [GitHub Releases (v2.2.2)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
+- 📦 **Скачать готовый билд**: [GitHub Releases (v2.2.3)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
 
 <p align="center">
   <img src="docs/ui.png" alt="PixelTunnel v2.2.0 UI — Obsidian Precision + PRISM ASCII" width="760" />
@@ -35,6 +35,11 @@
 </table>
 
 ![Схема маршрутизации PixelTunnel](docs/architecture.png)
+
+## Что нового в v2.2.3
+- **Исправлена потеря рабочего Cloudflare-маршрута при переподключении и нажатии «Починить автоматически»**: разделены счётчик телеметрии Go-ядра (`ManifestVersion`) и реально применённая версия узлов в C# (`_csharpAppliedManifestVersion`), а `LoadCompatibleJsonString()` больше не сбрасывает загруженные узлы манифеста на старые fallback-IP.
+- **Мгновенный выбор живого узла при старте Go-ядра (`runStartEngine`)**: если конфиг (`active_config.json`) содержит только кластерные адреса, Go-движок до старта `MuxManager` применяет локальный кэш или встроенный подписанный манифест `nodes_v3.enc`, не тратя таймауты на заблокированные IP.
+- **Полный параллельный сбор манифеста и закреплённые пины Cloudflare CDN**: в список источников добавлен прямой опрос `ws.pixelstore.space/nodes_v3.enc`, в стартовый список SPKI-пинов включены промежуточные/корневые отпечатки Cloudflare Universal SSL (`WE1` и `GTS Root R4`), а в диагностике `[3/9]` включено принудительное обновление удалённого манифеста.
 
 ## Что нового в v2.2.2
 - **Устранён ложный сброс UI «Туннель остановлен» (белая кнопка при живом Go-ядре)**: `MonitorLoop` больше не отключает системный прокси после единственного промаха 200-мс проверки локального порта — добавлен порог из 3 последовательных промахов по 600 мс в фоне, авто-восстановление и корректное завершение ядра без «зомби»-процесса.

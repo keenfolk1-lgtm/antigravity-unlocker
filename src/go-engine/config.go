@@ -21,7 +21,7 @@ import (
 
 const (
 	EngineName    = "PixelCore_v4_Go"
-	EngineVersion = "2.2.2"
+	EngineVersion = "2.2.3"
 
 	DefaultHost              = "185.103.103.162"
 	DefaultSNI               = "ai.pixelstore.space"
@@ -343,6 +343,9 @@ var BuiltinDirectDomains = []string{
 }
 
 // NodeConfig describes one upstream PWP-4 / PWP-3 server node.
+// TLS, Mux and Frag use *bool so that fields omitted from compact DNS TXT
+// manifests default to true (PWP-4-on, mux-on, DPI-split-on).  Explicit
+// false (e.g. "frag":false on ws.pixelstore.space) is preserved.
 type NodeConfig struct {
 	Name           string   `json:"name"`
 	Region         string   `json:"region"`
@@ -353,12 +356,88 @@ type NodeConfig struct {
 	PWP4Path       string   `json:"pwp4_path,omitempty"`
 	Secret         string   `json:"secret"`
 	UUID           string   `json:"uuid,omitempty"`
-	TLS            bool     `json:"tls"`
-	Mux            bool     `json:"mux"`
-	Frag           bool     `json:"frag"`
+	TLS            bool     `json:"-"`
+	Mux            bool     `json:"-"`
+	Frag           bool     `json:"-"`
 	FragProfile    int      `json:"frag_profile,omitempty"`
 	Roles          []string `json:"roles,omitempty"`
 	EnableDpiSplit bool     `json:"-"`
+}
+
+// nodeConfigWire is an intermediate type used only during JSON (un)marshal.
+// It carries *bool for TLS/Mux/Frag so that absent keys can be distinguished
+// from explicit false and given the correct default of true.
+type nodeConfigWire struct {
+	Name        string   `json:"name"`
+	Region      string   `json:"region"`
+	Host        string   `json:"host"`
+	Port        int      `json:"port"`
+	SNI         string   `json:"sni"`
+	Path        string   `json:"path"`
+	PWP4Path    string   `json:"pwp4_path,omitempty"`
+	Secret      string   `json:"secret"`
+	UUID        string   `json:"uuid,omitempty"`
+	TLS         *bool    `json:"tls"`
+	Mux         *bool    `json:"mux"`
+	Frag        *bool    `json:"frag"`
+	FragProfile int      `json:"frag_profile,omitempty"`
+	Roles       []string `json:"roles,omitempty"`
+}
+
+func boolPtrDefault(p *bool, def bool) bool {
+	if p == nil {
+		return def
+	}
+	return *p
+}
+
+// UnmarshalJSON implements json.Unmarshaler for NodeConfig.
+// Fields tls, mux, frag default to true when absent in JSON.
+func (n *NodeConfig) UnmarshalJSON(data []byte) error {
+	var w nodeConfigWire
+	if err := json.Unmarshal(data, &w); err != nil {
+		return err
+	}
+	n.Name = w.Name
+	n.Region = w.Region
+	n.Host = w.Host
+	n.Port = w.Port
+	n.SNI = w.SNI
+	n.Path = w.Path
+	n.PWP4Path = w.PWP4Path
+	n.Secret = w.Secret
+	n.UUID = w.UUID
+	n.TLS = boolPtrDefault(w.TLS, true)
+	n.Mux = boolPtrDefault(w.Mux, true)
+	n.Frag = boolPtrDefault(w.Frag, true)
+	n.FragProfile = w.FragProfile
+	n.Roles = w.Roles
+	return nil
+}
+
+// MarshalJSON implements json.Marshaler for NodeConfig so that the bool fields
+// are written back correctly (always explicit on the wire for round-trip safety).
+func (n NodeConfig) MarshalJSON() ([]byte, error) {
+	tls := n.TLS
+	mux := n.Mux
+	frag := n.Frag
+	w := nodeConfigWire{
+		Name:        n.Name,
+		Region:      n.Region,
+		Host:        n.Host,
+		Port:        n.Port,
+		SNI:         n.SNI,
+		Path:        n.Path,
+		PWP4Path:    n.PWP4Path,
+		Secret:      n.Secret,
+		UUID:        n.UUID,
+		TLS:         &tls,
+		Mux:         &mux,
+		Frag:        &frag,
+		FragProfile: n.FragProfile,
+		Roles:       n.Roles,
+	}
+	return json.Marshal(w)
 }
 
 // HasRole checks whether the node advertises the requested role (e.g., "ai" or "media").
@@ -1082,7 +1161,9 @@ func normalizeLegacyClusterHost(host string) (string, bool) {
 	raw := strings.TrimSpace(host)
 	clean := strings.ToLower(strings.Trim(raw, "[]"))
 	switch clean {
-	case "201.34.152.97", "147.45.135.71", "node.pixelstore.space":
+	// M3 fix: "node.pixelstore.space" is now a valid cluster domain that may
+	// resolve to any VPS via DNS; do NOT rewrite it to a hardcoded IP.
+	case "201.34.152.97", "147.45.135.71":
 		return DefaultHost, true
 	default:
 		return raw, false
@@ -1110,9 +1191,29 @@ func isClusterHost(host string) bool {
 		h == "ws.pixelstore.space" ||
 		h == DefaultHost ||
 		h == "185.103.103.162" ||
+		h == "82.148.253.233" ||
+		h == "45.88.183.168" ||
 		h == "201.34.152.97" ||
 		h == "147.45.135.71" ||
 		strings.HasSuffix(h, ".pixelstore.space")
+}
+
+// isClusterOnlyConfig returns true when all configured active/fallback endpoints belong
+// to the managed PixelStore cluster (or no hosts are configured yet), meaning startup
+// can safely replace stale cluster nodes with a verified cached/embedded manifest.
+func isClusterOnlyConfig(cfg *EngineConfig) bool {
+	if cfg == nil {
+		return false
+	}
+	if strings.TrimSpace(cfg.ActiveNode.Host) != "" && !isClusterHost(cfg.ActiveNode.Host) {
+		return false
+	}
+	for _, n := range cfg.Nodes {
+		if strings.TrimSpace(n.Host) != "" && !isClusterHost(n.Host) {
+			return false
+		}
+	}
+	return true
 }
 
 // ApplyFallbackManifestIfNeeded populates Nodes and ActiveNode.Secret from the cached or embedded

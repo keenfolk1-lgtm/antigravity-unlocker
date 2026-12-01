@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -422,6 +423,9 @@ func defaultManifestCachePaths() []string {
 			paths = append(paths, clean)
 		}
 	}
+	// B3 fix: primary cache is %LOCALAPPDATA%\PixelTunnel (matches C# cache location).
+	// Read-fallback to UserConfigDir (%APPDATA% on Windows) for legacy Go cache files.
+	add(defaultManifestCachePath())
 	add(filepath.Join(DefaultStateDir(), "nodes_v3.cache.enc"))
 	if ucd, err := os.UserCacheDir(); err == nil && ucd != "" {
 		add(filepath.Join(ucd, "PixelTunnel", "nodes_v3.cache.enc"))
@@ -430,6 +434,13 @@ func defaultManifestCachePaths() []string {
 }
 
 func defaultManifestCachePath() string {
+	// B3 fix: primary cache path is %LOCALAPPDATA%\PixelTunnel\nodes_v3.cache.enc,
+	// matching the C# client's cache location so both share one fresh file.
+	// Falls back to UserConfigDir (which is %APPDATA% on Windows) if LOCALAPPDATA
+	// is unavailable (non-Windows platforms).
+	if localApp := os.Getenv("LOCALAPPDATA"); localApp != "" {
+		return filepath.Join(localApp, "PixelTunnel", "nodes_v3.cache.enc")
+	}
 	return filepath.Join(DefaultStateDir(), "nodes_v3.cache.enc")
 }
 
@@ -634,7 +645,10 @@ func newManifestHTTPClient(resolver *DohResolver, forcedSNI, decoySNI string) (*
 	return client, tr.CloseIdleConnections
 }
 
-// FetchLatestManifest downloads PTM3 envelope via Edge/GitHub HTTPS first (with uTLS+Split and Decoy-SNI), then DoH TXT fallback (_v3.pixelstore.space).
+// FetchLatestManifest downloads PTM3 envelope via Edge/GitHub HTTPS and DoH TXT
+// in PARALLEL, then selects the envelope with the highest valid ver (B3 fix:
+// never exits on the first valid response so a stale GitHub result cannot block
+// a fresher DoH TXT).
 func FetchLatestManifest(ctx context.Context, resolver *DohResolver, opts ManifestVerifierOptions, githubURL string) (doc *ManifestDocument, src string, err error) {
 	defaultClient, closeDefault := newManifestHTTPClient(resolver, "", "")
 	defer closeDefault()
@@ -646,121 +660,103 @@ func FetchLatestManifest(ctx context.Context, resolver *DohResolver, opts Manife
 	parseOpts := opts
 	parseOpts.VersionFilePath = ""
 
-	commitVerified := func(parsed *ManifestDocument, rawEnv, source string) (*ManifestDocument, string, error) {
-		if opts.VersionFilePath != "" {
-			prevVer := ReadPersistedManifestVersion(opts.VersionFilePath)
-			if prevVer > 0 && (parsed.Ver < prevVer || (!opts.AllowSameVer && parsed.Ver == prevVer)) {
-				return nil, "", fmt.Errorf("%w: got ver=%d, persisted=%d", ErrManifestRollback, parsed.Ver, prevVer)
-			}
-			if werr := WritePersistedManifestVersion(opts.VersionFilePath, parsed.Ver); werr != nil {
-				return nil, "", fmt.Errorf("persist manifest version: %w", werr)
-			}
-		}
-		if opts.CacheFilePath != "" {
-			_ = WriteCachedManifestEnvelope(opts.CacheFilePath, rawEnv)
-		}
-		return parsed, source, nil
+	type fetchResult struct {
+		doc *ManifestDocument
+		env string
+		src string
+		err error
 	}
 
-	var fallbackDoc *ManifestDocument
-	var fallbackSrc string
-	var fallbackEnv string
-
-	failedDialHosts := make(map[string]bool)
 	urls := defaultManifestURLs(githubURL, opts.EdgeURLs)
 
+	// Collect all fetch tasks (HTTP URLs + DoH TXT) and run them in parallel.
+	tasks := make([]func() fetchResult, 0, len(urls)+1)
+
+	failedDialHostsMu := sync.Mutex{}
+	failedDialHosts := make(map[string]bool)
+
 	for _, item := range urls {
-		if ctx.Err() != nil {
-			if err == nil {
-				err = ctx.Err()
+		item := item // capture
+		tasks = append(tasks, func() fetchResult {
+			if ctx.Err() != nil {
+				return fetchResult{err: ctx.Err()}
 			}
-			break
-		}
-		u, perr := url.Parse(item.url)
-		if perr != nil {
-			continue
-		}
-		hostKey := strings.ToLower(u.Host)
-		if failedDialHosts[hostKey] {
-			continue
-		}
-
-		reqCtx, reqCancel := context.WithTimeout(ctx, 2200*time.Millisecond)
-		req, rerr := http.NewRequestWithContext(reqCtx, http.MethodGet, item.url, nil)
-		if rerr != nil {
-			reqCancel()
-			continue
-		}
-		if item.sni != "" {
-			req.Host = item.sni
-		}
-
-		c := defaultClient
-		isDirectEdgeIP := item.sni != "" && net.ParseIP(u.Hostname()) != nil
-		if isDirectEdgeIP {
-			c = edgeIPClient
-		}
-
-		resp, derr := c.Do(req)
-		if derr != nil && isDirectEdgeIP && !isRawTCPDialError(derr) && !isLoopbackHostOrIP(u.Hostname()) && ctx.Err() == nil {
-			reqCancel()
-			reqCtx, reqCancel = context.WithTimeout(ctx, 2200*time.Millisecond)
-			if req2, rerr2 := http.NewRequestWithContext(reqCtx, http.MethodGet, item.url, nil); rerr2 == nil {
-				req2.Host = item.sni
-				resp, derr = decoyClient.Do(req2)
+			u, perr := url.Parse(item.url)
+			if perr != nil {
+				return fetchResult{err: perr}
 			}
-		}
-		if derr != nil {
-			reqCancel()
-			if isRawTCPDialError(derr) {
-				failedDialHosts[hostKey] = true
+			hostKey := strings.ToLower(u.Host)
+			failedDialHostsMu.Lock()
+			skip := failedDialHosts[hostKey]
+			failedDialHostsMu.Unlock()
+			if skip {
+				return fetchResult{err: fmt.Errorf("skipping failed host %s", hostKey)}
 			}
-			err = derr
-			continue
-		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
-		_ = resp.Body.Close()
-		reqCancel()
-		if resp.StatusCode != http.StatusOK {
-			err = fmt.Errorf("HTTP %d from %s", resp.StatusCode, item.src)
-			continue
-		}
-		rawBody := string(body)
-		parsed, verr := VerifyAndDecryptPTM3(rawBody, parseOpts)
-		if verr == nil {
-			if manifestHasUsableSecret(parsed) {
-				if committed, csrc, cerr := commitVerified(parsed, rawBody, item.src); cerr == nil {
-					return committed, csrc, nil
-				} else {
-					err = cerr
+
+			reqCtx, reqCancel := context.WithTimeout(ctx, 2200*time.Millisecond)
+			defer reqCancel()
+			req, rerr := http.NewRequestWithContext(reqCtx, http.MethodGet, item.url, nil)
+			if rerr != nil {
+				return fetchResult{err: rerr}
+			}
+			if item.sni != "" {
+				req.Host = item.sni
+			}
+
+			c := defaultClient
+			isDirectEdgeIP := item.sni != "" && net.ParseIP(u.Hostname()) != nil
+			if isDirectEdgeIP {
+				c = edgeIPClient
+			}
+
+			resp, derr := c.Do(req)
+			if derr != nil && isDirectEdgeIP && !isRawTCPDialError(derr) && !isLoopbackHostOrIP(u.Hostname()) && ctx.Err() == nil {
+				reqCancel()
+				reqCtx2, reqCancel2 := context.WithTimeout(ctx, 2200*time.Millisecond)
+				defer reqCancel2()
+				if req2, rerr2 := http.NewRequestWithContext(reqCtx2, http.MethodGet, item.url, nil); rerr2 == nil {
+					req2.Host = item.sni
+					resp, derr = decoyClient.Do(req2)
 				}
-			} else if fallbackDoc == nil {
-				fallbackDoc, fallbackSrc, fallbackEnv = parsed, item.src, rawBody
 			}
-			continue
-		}
-		err = verr
+			if derr != nil {
+				if isRawTCPDialError(derr) {
+					failedDialHostsMu.Lock()
+					failedDialHosts[hostKey] = true
+					failedDialHostsMu.Unlock()
+				}
+				return fetchResult{err: derr}
+			}
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				return fetchResult{err: fmt.Errorf("HTTP %d from %s", resp.StatusCode, item.src)}
+			}
+			rawBody := string(body)
+			parsed, verr := VerifyAndDecryptPTM3(rawBody, parseOpts)
+			if verr != nil {
+				return fetchResult{err: verr}
+			}
+			return fetchResult{doc: parsed, env: rawBody, src: item.src}
+		})
 	}
 
-	if resolver != nil && ctx.Err() == nil {
-		txts, terr := resolver.LookupTXT(ctx, DefaultDohTXTDomain)
-		if terr == nil {
+	// DoH TXT task
+	if resolver != nil {
+		tasks = append(tasks, func() fetchResult {
+			if ctx.Err() != nil {
+				return fetchResult{err: ctx.Err()}
+			}
+			txts, terr := resolver.LookupTXT(ctx, DefaultDohTXTDomain)
+			if terr != nil {
+				return fetchResult{err: terr}
+			}
 			var combined strings.Builder
 			for _, t := range txts {
 				t = strings.TrimSpace(t)
 				if strings.HasPrefix(t, "PTM3.") {
 					if parsed, verr := VerifyAndDecryptPTM3(t, parseOpts); verr == nil {
-						if manifestHasUsableSecret(parsed) {
-							if committed, csrc, cerr := commitVerified(parsed, t, "doh_txt"); cerr == nil {
-								return committed, csrc, nil
-							} else {
-								err = cerr
-							}
-						} else if fallbackDoc == nil {
-							fallbackDoc, fallbackSrc, fallbackEnv = parsed, "doh_txt", t
-						}
-					} else {
-						err = verr
+						return fetchResult{doc: parsed, env: t, src: "doh_txt"}
 					}
 				} else {
 					combined.WriteString(t)
@@ -768,33 +764,64 @@ func FetchLatestManifest(ctx context.Context, resolver *DohResolver, opts Manife
 			}
 			if s := combined.String(); strings.HasPrefix(s, "PTM3.") {
 				if parsed, verr := VerifyAndDecryptPTM3(s, parseOpts); verr == nil {
-					if manifestHasUsableSecret(parsed) {
-						if committed, csrc, cerr := commitVerified(parsed, s, "doh_txt"); cerr == nil {
-							return committed, csrc, nil
-						} else {
-							err = cerr
-						}
-					} else if fallbackDoc == nil {
-						fallbackDoc, fallbackSrc, fallbackEnv = parsed, "doh_txt", s
-					}
-				} else {
-					err = verr
+					return fetchResult{doc: parsed, env: s, src: "doh_txt"}
 				}
 			}
-		} else if err == nil {
-			err = terr
+			return fetchResult{err: errors.New("no valid PTM3 TXT record")}
+		})
+	}
+
+	// Run all tasks in parallel and collect results.
+	resultCh := make(chan fetchResult, len(tasks))
+	for _, task := range tasks {
+		task := task
+		go func() { resultCh <- task() }()
+	}
+
+	// Collect all results, pick the one with the highest valid ver.
+	var bestDoc *ManifestDocument
+	var bestEnv, bestSrc string
+	var lastErr error
+	for i := 0; i < len(tasks); i++ {
+		r := <-resultCh
+		if r.err != nil {
+			if lastErr == nil {
+				lastErr = r.err
+			}
+			continue
+		}
+		if r.doc == nil {
+			continue
+		}
+		if !manifestHasUsableSecret(r.doc) {
+			if bestDoc == nil {
+				bestDoc, bestEnv, bestSrc = r.doc, r.env, r.src
+			}
+			continue
+		}
+		if bestDoc == nil || !manifestHasUsableSecret(bestDoc) || r.doc.Ver > bestDoc.Ver {
+			bestDoc, bestEnv, bestSrc = r.doc, r.env, r.src
 		}
 	}
 
-	if fallbackDoc != nil {
-		if committed, csrc, cerr := commitVerified(fallbackDoc, fallbackEnv, fallbackSrc); cerr == nil {
-			return committed, csrc, nil
-		} else {
-			err = cerr
-		}
+	if bestDoc == nil {
+		return nil, "", lastErr
 	}
 
-	return nil, "", err
+	// Commit the winning result (anti-rollback + cache write).
+	if opts.VersionFilePath != "" {
+		prevVer := ReadPersistedManifestVersion(opts.VersionFilePath)
+		if prevVer > 0 && (bestDoc.Ver < prevVer || (!opts.AllowSameVer && bestDoc.Ver == prevVer)) {
+			return nil, "", fmt.Errorf("%w: got ver=%d, persisted=%d", ErrManifestRollback, bestDoc.Ver, prevVer)
+		}
+		if werr := WritePersistedManifestVersion(opts.VersionFilePath, bestDoc.Ver); werr != nil {
+			return nil, "", fmt.Errorf("persist manifest version: %w", werr)
+		}
+	}
+	if opts.CacheFilePath != "" {
+		_ = WriteCachedManifestEnvelope(opts.CacheFilePath, bestEnv)
+	}
+	return bestDoc, bestSrc, nil
 }
 
 func decodeBase64Flexible(s string) ([]byte, error) {

@@ -181,15 +181,34 @@ func runStartEngine(opts startEngineOptions) int {
 	if opts.TunMode {
 		cfg.V2.TunMode = true
 	}
+	verFilePath := opts.ManifestVerPath
+	if verFilePath == "" {
+		verFilePath = defaultManifestVerPath()
+	}
+	var initialManifestVer int64
+	var initialManifestSrc string
+	if opts.ManifestFetcher != nil && isClusterOnlyConfig(cfg) {
+		if cachedDoc, cachedSrc, cerr := LoadCachedOrEmbeddedManifest(ManifestVerifierOptions{
+			VersionFilePath: verFilePath,
+			CacheFilePath:   defaultManifestCachePath(),
+			AllowSameVer:    true,
+		}); cerr == nil && cachedDoc != nil && len(cachedDoc.Nodes) > 0 {
+			ApplyManifestToConfig(cfg, cachedDoc)
+			initialManifestVer = cachedDoc.Ver
+			initialManifestSrc = cachedSrc
+		}
+	}
 	resolver := NewDohResolver(nil, nil)
 	muxMgr := NewMuxManager(cfg, resolver)
 
 	proxySrv := NewLocalProxyServer(LocalProxyOptions{
-		Config:     cfg,
-		Mux:        muxMgr,
-		Resolver:   resolver,
-		Headless:   opts.Headless,
-		LocalToken: opts.LocalToken,
+		Config:      cfg,
+		Mux:         muxMgr,
+		Resolver:    resolver,
+		Headless:    opts.Headless,
+		LocalToken:  opts.LocalToken,
+		ManifestVer: initialManifestVer,
+		ManifestSrc: initialManifestSrc,
 		OnRulesReloaded: func(updated *EngineConfig, rev uint64) {
 			if !opts.Headless && !opts.NoSysProxy {
 				pacURL := fmt.Sprintf("http://127.0.0.1:%d/proxy.pac?r=%d", updated.HTTPPort, rev)
@@ -214,28 +233,64 @@ func runStartEngine(opts startEngineOptions) int {
 
 	// Fetch signed manifest and warm upstream mux asynchronously AFTER local listeners
 	// are up so /__pixelcore/v4/status responds immediately (<50ms boot).
-	verFilePath := opts.ManifestVerPath
-	if verFilePath == "" {
-		verFilePath = defaultManifestVerPath()
-	}
-	go func() {
-		if opts.ManifestFetcher != nil {
-			mOpts := ManifestVerifierOptions{
-				VersionFilePath: verFilePath,
-				CacheFilePath:   defaultManifestCachePath(),
-				AllowSameVer:    true,
-			}
-			mctx, mcancel := context.WithTimeout(bgCtx, 8*time.Second)
-			doc, src, merr := opts.ManifestFetcher(mctx, resolver, mOpts)
-			mcancel()
-			if merr == nil && doc != nil && bgCtx.Err() == nil {
-				_ = proxySrv.UpdateManifestDoc(doc, src)
-			}
+	// fetchAndApplyManifest attempts to fetch the latest manifest and merges it
+	// into the running engine if a newer version is retrieved.
+	fetchAndApplyManifest := func(ctx context.Context) {
+		if opts.ManifestFetcher == nil {
+			return
 		}
+		mOpts := ManifestVerifierOptions{
+			VersionFilePath: verFilePath,
+			CacheFilePath:   defaultManifestCachePath(),
+			AllowSameVer:    true,
+		}
+		mctx, mcancel := context.WithTimeout(ctx, 8*time.Second)
+		doc, src, merr := opts.ManifestFetcher(mctx, resolver, mOpts)
+		mcancel()
+		if merr == nil && doc != nil && ctx.Err() == nil {
+			_ = proxySrv.UpdateManifestDoc(doc, src)
+		}
+	}
+
+	go func() {
+		// Initial manifest fetch + warm connect at startup.
+		fetchAndApplyManifest(bgCtx)
 		if !opts.SkipWarmConnect && bgCtx.Err() == nil {
 			wctx, wcancel := context.WithTimeout(bgCtx, 8*time.Second)
 			_ = muxMgr.WarmConnect(wctx)
 			wcancel()
+		}
+
+		// B3 fix: periodic background refresh every 30 minutes.
+		ticker := time.NewTicker(30 * time.Minute)
+		defer ticker.Stop()
+
+		// B3 fix: on-failure runtime refresh trigger with 60 s cooldown.
+		// When all mux candidates fail (signalled via muxMgr.OnAllNodesFailed),
+		// we re-fetch the manifest so a freshly-failed-over infrastructure can
+		// be discovered within one minute rather than waiting for the next
+		// planned periodic refresh.
+		var lastOnFailRefresh time.Time
+		const failureCooldown = 60 * time.Second
+
+		for {
+			select {
+			case <-bgCtx.Done():
+				return
+			case <-ticker.C:
+				fetchAndApplyManifest(bgCtx)
+			case <-muxMgr.AllNodesFailed():
+				if time.Since(lastOnFailRefresh) >= failureCooldown {
+					lastOnFailRefresh = time.Now()
+					fetchAndApplyManifest(bgCtx)
+					// Hot-merge refreshed nodes into mux candidate pool.
+					if !opts.SkipWarmConnect && bgCtx.Err() == nil {
+						wctx, wcancel := context.WithTimeout(bgCtx, 8*time.Second)
+						_ = muxMgr.WarmConnect(wctx)
+						wcancel()
+					}
+				}
+			}
 		}
 	}()
 
