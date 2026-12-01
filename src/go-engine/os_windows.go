@@ -319,6 +319,16 @@ func SnapshotProcessTree() map[int]ProcessTreeNode {
 	return nodes
 }
 
+type cachedPidNameEntry struct {
+	name      string
+	expiresAt time.Time
+}
+
+var (
+	winPidNameMu    sync.RWMutex
+	winPidNameCache = make(map[uint32]cachedPidNameEntry)
+)
+
 func lookupWindowsProcessName(pid uint32) string {
 	if pid == 0 {
 		return "SystemIdle"
@@ -326,6 +336,14 @@ func lookupWindowsProcessName(pid uint32) string {
 	if pid == 4 {
 		return "System"
 	}
+	now := time.Now()
+	winPidNameMu.RLock()
+	if ent, ok := winPidNameCache[pid]; ok && now.Before(ent.expiresAt) {
+		winPidNameMu.RUnlock()
+		return ent.name
+	}
+	winPidNameMu.RUnlock()
+
 	h, _, _ := procOpenProcess.Call(uintptr(processQueryLimitedInfo), 0, uintptr(pid))
 	if h == 0 {
 		return ""
@@ -343,8 +361,22 @@ func lookupWindowsProcessName(pid uint32) string {
 	if r1 == 0 || size == 0 {
 		return ""
 	}
-	fullPath := syscall.UTF16ToString(utf16Buf[:size])
-	return filepath.Base(fullPath)
+	name := filepath.Base(syscall.UTF16ToString(utf16Buf[:size]))
+
+	winPidNameMu.Lock()
+	if len(winPidNameCache) > 512 {
+		for k, v := range winPidNameCache {
+			if now.After(v.expiresAt) {
+				delete(winPidNameCache, k)
+			}
+		}
+		if len(winPidNameCache) > 512 {
+			winPidNameCache = make(map[uint32]cachedPidNameEntry)
+		}
+	}
+	winPidNameCache[pid] = cachedPidNameEntry{name: name, expiresAt: now.Add(2 * time.Second)}
+	winPidNameMu.Unlock()
+	return name
 }
 
 func parseWinPrevMode(raw string) (uint32, string) {

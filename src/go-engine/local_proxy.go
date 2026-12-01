@@ -743,7 +743,7 @@ func (s *LocalProxyServer) handleLegacyTelemetry(w http.ResponseWriter) {
 		"dpi_clienthello_split": cfg.ActiveNode.Frag || cfg.ActiveNode.EnableDpiSplit,
 		"dpi_profile":           cfg.V2.DPIProfile,
 		"dpi_strategy":          snap.DPIStrategy,
-		"anti_freeze_ok":        true,
+		"anti_freeze_ok":        !snap.Clamped16KB,
 		"dpi_escalations":       snap.AutoTunePromotions,
 		"doh_upstream":          snap.DoHUpstream,
 		"clock_offset_sec":      snap.ClockOffsetSec,
@@ -923,7 +923,13 @@ func (s *LocalProxyServer) writeV4Status(w http.ResponseWriter) {
 		"utls_profile":          snap.UTLSProfile,
 		"dpi_profile":           cfg.V2.DPIProfile,
 		"dpi_strategy":          snap.DPIStrategy,
+		"anti_freeze_ok":        !snap.Clamped16KB,
 		"dpi_escalations":       snap.AutoTunePromotions,
+		"hydra16_resumptions":   snap.Hydra16Resumptions,
+		"hydra16_handshakes":    snap.Hydra16Handshakes,
+		"hydra16_predial_hits":  snap.Hydra16PreDialHits,
+		"hydra16_errs":          snap.Hydra16Errs,
+		"hydra16_unclamped":     snap.Hydra16Unclamped,
 		"doh_upstream":          snap.DoHUpstream,
 		"active_node":           snap.ActiveNode,
 		"active_role":           "ai",
@@ -1680,7 +1686,13 @@ func (s *LocalProxyServer) bridgeTCPConnection(ctx context.Context, client net.C
 	decision := s.matcher.Classify(host)
 	pid, proc := LookupProcessForConnection(client.RemoteAddr(), s.HTTPPort(), s.SOCKSPort())
 	t0 := time.Now()
-	upstream, nodeUsed, err := s.dialUpstreamTCPDetailedWithClient(ctx, &decision, host, port, isWSL, &client)
+	dialCtx := ctx
+	if _, hasDL := ctx.Deadline(); !hasDL {
+		var dialCancel context.CancelFunc
+		dialCtx, dialCancel = context.WithTimeout(ctx, 15*time.Second)
+		defer dialCancel()
+	}
+	upstream, nodeUsed, err := s.dialUpstreamTCPDetailedWithClient(dialCtx, &decision, host, port, isWSL, &client)
 	lat := time.Since(t0).Milliseconds()
 	errStr := ""
 	if err != nil {
@@ -1807,20 +1819,27 @@ func (s *LocalProxyServer) relayBidirectional(a, b net.Conn) (up int64, down int
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		n, _ := io.Copy(b, a)
+		n, copyErr := io.Copy(b, a)
 		up = n
 		s.bytesUp.Add(n)
-		if cw, ok := b.(interface{ CloseWrite() error }); ok {
+		if copyErr != nil {
+			_ = b.SetReadDeadline(time.Now())
+		} else if cw, ok := b.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		}
 	}()
 	go func() {
 		defer wg.Done()
-		n, _ := io.Copy(a, b)
+		n, copyErr := io.Copy(a, b)
 		down = n
 		s.bytesDown.Add(n)
 		if cw, ok := a.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
+		}
+		if copyErr != nil {
+			_ = a.SetReadDeadline(time.Now())
+		} else {
+			_ = a.SetReadDeadline(time.Now().Add(3 * time.Second))
 		}
 	}()
 	wg.Wait()
@@ -1889,6 +1908,13 @@ type prefixedConn struct {
 
 func (p *prefixedConn) Read(b []byte) (int, error) {
 	return p.r.Read(b)
+}
+
+func (p *prefixedConn) CloseWrite() error {
+	if cw, ok := p.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

@@ -36,8 +36,8 @@ using ShapePath = System.Windows.Shapes.Path;
 [assembly: AssemblyTrademark("")]
 [assembly: AssemblyCulture("")]
 [assembly: ComVisible(false)]
-[assembly: AssemblyVersion("3.0.2.0")]
-[assembly: AssemblyFileVersion("3.0.2.0")]
+[assembly: AssemblyVersion("3.0.3.0")]
+[assembly: AssemblyFileVersion("3.0.3.0")]
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8", FrameworkDisplayName = ".NET Framework 4.8")]
 
 namespace PixelTunnel
@@ -10871,14 +10871,28 @@ namespace PixelTunnel
                         diagOAuthCode = oauthCode;
                         diagYaCode = yaCode;
 
-                        if (IsHttpCodeHealthy(agCode) || IsHttpCodeHealthy(gemCode))
+                        bool agHealthy = IsHttpCodeHealthy(agCode);
+                        bool gemHealthy = IsHttpCodeHealthy(gemCode);
+                        bool aiStudioHealthy = IsHttpCodeHealthy(aiStudioCode);
+                        bool oauthHealthy = IsHttpCodeHealthy(oauthCode);
+                        bool allAiChannelsHealthy = agHealthy && gemHealthy && aiStudioHealthy && oauthHealthy;
+
+                        if (agHealthy || gemHealthy)
                         {
-                            channelsOk = true;
+                            channelsOk = allAiChannelsHealthy;
                             ApplyConnectedProxyPolicy();
                             FlushWindowsDnsCache();
                             HealAiEditorsAndServices(true, false, _optAntigravity, _optCursorAi, _optDiscordYt, _optSocialWeb, false);
                             issuesFixed++;
-                            report.AppendLine(string.Format("  ⚡ [АВТО-ФИКС УСПЕШЕН] Туннель поднят! CloudCode: HTTP {0} [OK], Gemini: HTTP {1} [OK], AI Studio: HTTP {4} [OK], OAuth2: HTTP {2} [OK], РФ (ya.ru): HTTP {3} [OK]", agCode, gemCode, oauthCode, yaCode, aiStudioCode));
+                            if (allAiChannelsHealthy)
+                            {
+                                report.AppendLine(string.Format("  ⚡ [АВТО-ФИКС УСПЕШЕН] Туннель поднят! CloudCode: HTTP {0} [OK], Gemini: HTTP {1} [OK], AI Studio: HTTP {4} [OK], OAuth2: HTTP {2} [OK], РФ (ya.ru): HTTP {3} [OK]", agCode, gemCode, oauthCode, yaCode, aiStudioCode));
+                            }
+                            else
+                            {
+                                issuesFound++;
+                                report.AppendLine(string.Format("  ⚠ [ЧАСТИЧНАЯ ДЕГРАДАЦИЯ ПОСЛЕ АВТО-ФИКСА] Часть AI-каналов не отвечает! CloudCode: HTTP {0}, Gemini: HTTP {1}, AI Studio: HTTP {4}, OAuth2: HTTP {2}, РФ: HTTP {3}", agCode, gemCode, oauthCode, yaCode, aiStudioCode));
+                            }
                             RunOnUiThreadSync(delegate
                             {
                                 _isConnected = true;
@@ -10928,9 +10942,15 @@ namespace PixelTunnel
                         diagOAuthCode = oauthCode;
                         diagYaCode = yaCode;
 
-                        if (portOpen && coreAlive && (IsHttpCodeHealthy(agCode) || IsHttpCodeHealthy(gemCode)))
+                        bool agHealthy = IsHttpCodeHealthy(agCode);
+                        bool gemHealthy = IsHttpCodeHealthy(gemCode);
+                        bool aiStudioHealthy = IsHttpCodeHealthy(aiStudioCode);
+                        bool oauthHealthy = IsHttpCodeHealthy(oauthCode);
+                        bool allAiChannelsHealthy = agHealthy && gemHealthy && aiStudioHealthy && oauthHealthy;
+
+                        if (portOpen && coreAlive && (agHealthy || gemHealthy))
                         {
-                            channelsOk = true;
+                            channelsOk = allAiChannelsHealthy;
                             _activeNode = node;
                             ApplyConnectedProxyPolicy();
                             FlushWindowsDnsCache();
@@ -10946,7 +10966,15 @@ namespace PixelTunnel
                                 ResetButtonState(true);
                                 UpdateLicenseHintFromServer();
                             });
-                            report.AppendLine(string.Format("  ✓ [OK] Все каналы работают! CloudCode: HTTP {0}, Gemini: HTTP {1}, AI Studio: HTTP {4}, OAuth2: HTTP {2}, РФ: HTTP {3}", agCode, gemCode, oauthCode, yaCode, aiStudioCode));
+                            if (allAiChannelsHealthy)
+                            {
+                                report.AppendLine(string.Format("  ✓ [OK] Все каналы работают! CloudCode: HTTP {0}, Gemini: HTTP {1}, AI Studio: HTTP {4}, OAuth2: HTTP {2}, РФ: HTTP {3}", agCode, gemCode, oauthCode, yaCode, aiStudioCode));
+                            }
+                            else
+                            {
+                                issuesFound++;
+                                report.AppendLine(string.Format("  ⚠ [ЧАСТИЧНАЯ ДЕГРАДАЦИЯ] Часть AI-каналов недоступна! CloudCode: HTTP {0}, Gemini: HTTP {1}, AI Studio: HTTP {4}, OAuth2: HTTP {2}, РФ: HTTP {3}", agCode, gemCode, oauthCode, yaCode, aiStudioCode));
+                            }
                         }
                         else
                         {

@@ -375,13 +375,14 @@ type UTLSDialOptions struct {
 	Pins             []string       // lowercase hex SHA-256 of SPKI or full X.509 cert
 	RequirePin       bool           // enforce pin match even if OS/RootCAs validate chain
 	RootCAs          *x509.CertPool // custom CA pool for sandbox tests; nil = system roots
-	ForceHTTP1ALPN   bool           // rewrite uTLS ALPN to ["http/1.1"] while preserving browser JA3/JA4 shape
-	ForceTLS12       bool           // cap handshake at TLS 1.2 without KeyShare/ECH/PQ to bypass 16KB TSPU filters
-	PreservePQ       bool           // retain X25519MLKEM768 / PQ curves for direct/PhantomTLS paths (stripped on CF by default)
-	SessionCache     utls.ClientSessionCache
-	InsecureTestOnly bool
-	ConnectTimeout   time.Duration
-	DialControl      func(network, address string, c syscall.RawConn) error
+	ForceHTTP1ALPN         bool           // rewrite uTLS ALPN to ["http/1.1"] while preserving browser JA3/JA4 shape
+	ForceTLS12             bool           // cap handshake at TLS 1.2 without KeyShare/ECH/PQ to bypass 16KB TSPU filters
+	PreservePQ             bool           // retain X25519MLKEM768 / PQ curves for direct/PhantomTLS paths (stripped on CF by default)
+	DisableProfileFallback bool           // skip chrome->firefox retry loop on steady-state HTTP sync dials
+	SessionCache           utls.ClientSessionCache
+	InsecureTestOnly       bool
+	ConnectTimeout         time.Duration
+	DialControl            func(network, address string, c syscall.RawConn) error
 }
 
 // UTLSDialResult contains the connected TLS socket and inspected peer certificate summary.
@@ -399,7 +400,38 @@ type UTLSDialResult struct {
 var (
 	utlsSessionCacheMu  sync.Mutex
 	utlsSessionCacheMap = make(map[string]utls.ClientSessionCache)
+
+	sysCertPoolMu sync.Mutex
+	sysCertPool   *x509.CertPool
+	sysCertPoolAt time.Time
 )
+
+func cachedSystemCertPool() (*x509.CertPool, error) {
+	sysCertPoolMu.Lock()
+	if sysCertPool != nil && time.Since(sysCertPoolAt) < 10*time.Minute {
+		pool := sysCertPool
+		sysCertPoolMu.Unlock()
+		return pool, nil
+	}
+	sysCertPoolMu.Unlock()
+
+	pool, err := x509.SystemCertPool()
+	if err != nil || pool == nil {
+		sysCertPoolMu.Lock()
+		fallback := sysCertPool
+		sysCertPoolMu.Unlock()
+		if fallback != nil {
+			return fallback, nil
+		}
+		return nil, err
+	}
+
+	sysCertPoolMu.Lock()
+	sysCertPool = pool
+	sysCertPoolAt = time.Now()
+	sysCertPoolMu.Unlock()
+	return pool, nil
+}
 
 // GetOrCreateUTLSSessionCache returns a bounded per-endpoint TLS 1.3 ClientSessionCache.
 func GetOrCreateUTLSSessionCache(cacheKey string) utls.ClientSessionCache {
@@ -465,6 +497,9 @@ func DialUTLS(ctx context.Context, opts UTLSDialOptions) (*UTLSDialResult, error
 	profiles := []string{"chrome", "firefox"}
 	if strings.EqualFold(opts.Profile, "firefox") {
 		profiles = []string{"firefox", "chrome"}
+	}
+	if opts.DisableProfileFallback {
+		profiles = profiles[:1]
 	}
 
 	var lastErr error
@@ -570,7 +605,7 @@ func dialUTLSOnce(ctx context.Context, opts UTLSDialOptions, profileName string,
 				pool := opts.RootCAs
 				if pool == nil {
 					var sysErr error
-					pool, sysErr = x509.SystemCertPool()
+					pool, sysErr = cachedSystemCertPool()
 					if sysErr != nil || pool == nil {
 						if meta.pinned {
 							return nil
@@ -630,11 +665,22 @@ func dialUTLSOnce(ctx context.Context, opts UTLSDialOptions, profileName string,
 	}
 
 	handshakeCtx := ctx
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		hsTimeout := timeout * 2
-		if hsTimeout < 12*time.Second {
-			hsTimeout = 12 * time.Second
+	hsTimeout := timeout * 2
+	if hsTimeout < 12*time.Second {
+		hsTimeout = 12 * time.Second
+	}
+	if dl, hasDeadline := ctx.Deadline(); hasDeadline {
+		rem := time.Until(dl)
+		if !opts.DisableProfileFallback && rem > 6*time.Second {
+			capDur := rem / 2
+			if capDur < 3*time.Second {
+				capDur = 3 * time.Second
+			}
+			var cancel context.CancelFunc
+			handshakeCtx, cancel = context.WithTimeout(ctx, capDur)
+			defer cancel()
 		}
+	} else {
 		var cancel context.CancelFunc
 		handshakeCtx, cancel = context.WithTimeout(ctx, hsTimeout)
 		defer cancel()

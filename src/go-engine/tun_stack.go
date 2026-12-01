@@ -488,6 +488,10 @@ func (t *TUNNATTable) TranslateOutbound(pkt []byte) ([]byte, bool) {
 			ent.ClientIP = append(net.IP(nil), srcIP.To4()...)
 			ent.OrigDstIP = append(net.IP(nil), dstIP.To4()...)
 			ent.OrigDstPort = dstPort
+			ent.PID = 0
+			ent.Process = ""
+			ent.IsAIProcess = false
+			ent.RootIDE = ""
 			t.byRelayPeer[peerKey] = ent
 		}
 		ent.LastSeen = now

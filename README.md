@@ -2,7 +2,7 @@
   <img src="docs/avatar.png" alt="PixelTunnel" width="68" />
 </p>
 
-# PixelTunnel v3.0.2 — Open-Source AI & IDE Unlocker (Antigravity, Cursor, Claude Code, Windsurf)
+# PixelTunnel v3.0.3 — Open-Source AI & IDE Unlocker (Antigravity, Cursor, Claude Code, Windsurf)
 
 [![Release](https://img.shields.io/github/v/release/keenfolk1-lgtm/antigravity-unlocker?label=release&color=2ea44f)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-blue)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
@@ -17,10 +17,10 @@
 - 📢 **Telegram-канал по обходу (обновления, гайды и помощь)**: [t.me/pixel_antigravity_fix](https://t.me/pixel_antigravity_fix)
 - 🌐 **Официальный сайт / Статус проекта**: [pixelstore.space](https://pixelstore.space/)
 - 💖 **Поддержать бесплатные серверы (Донат)**: [ai.pixelstore.space/donate](https://ai.pixelstore.space/donate)
-- 📦 **Скачать готовый билд**: [GitHub Releases (v3.0.2)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
+- 📦 **Скачать готовый билд**: [GitHub Releases (v3.0.3)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
 
 <p align="center">
-  <img src="docs/ui.png" alt="PixelTunnel v3.0.2 UI — Obsidian Precision + PRISM ASCII" width="760" />
+  <img src="docs/ui.png" alt="PixelTunnel v3.0.3 UI — Obsidian Precision + PRISM ASCII" width="760" />
   <br />
   <sub>Интерфейс PixelTunnel (Obsidian Precision · PRISM ASCII · Windows WPF + встроенное Go uTLS ядро)</sub>
 </p>
@@ -33,6 +33,11 @@
 </table>
 
 ![Схема маршрутизации PixelTunnel](docs/architecture.png)
+
+## Что нового в v3.0.3
+- **Исправление зависаний `Hydra-16` на ТСПУ-провайдерах с лимитом 16 КБ**: общий кэш TLS 1.3 PSK-сессий по `SNI` (до 97% resumptions), уменьшенный стартовый бюджет холодных запросов (`5120 Б`), двустороннее ограничение размера тела (`C2S` до `4096 Б` + обратное сжатие `S2C`), детектор зависания тела за `2.2 с` с адаптивным понижением бюджета (`8192 -> 6144 -> 5120`) и 3 раунда автоматического восстановления PWP-5 (`30 с`) вместо мгновенного обрыва потоков.
+- **Устранение замедления всего ПК (NAT flood) и утечки сокетов**: сериализованный `pre-dial` (до `2` тёплых сокетов вместо `8`, `0` при простое), ограничение глобальной частоты TLS-соединений, по-ролевой singleflight для WS, кэширование PID/сокетов Windows и системного `CertPool`, закрытие зависших half-closed TCP релеев и коалесцирование `AckOnly`/`WinUpdate`.
+- **Изоляция AI и фонового трафика + честная диагностика**: AI, Gemini и Telegram остаются на отдельной сессии PWP-5, а сайты/YouTube изолированы в отдельном Bulk-канале без HOL-блокировки; диагностика больше не маскирует частичную деградацию (`000`) под полный `OK`.
 
 ## Что нового в v3.0.2
 - **Ускорение PWP-5 / Hydra-16 при 16 КБ ТСПУ-блокировке**: добавлен пул прогретых TLS 1.3 соединений (`PreDialPool`, до 8 сокетов с прозрачным повтором при протухшем сокете), параллельная гонка RTT по Cloudflare Anycast IP (выбор самого быстрого IP), до 6 параллельных воркеров (`Hydra16DefaultWorkers=6`), адаптивное «тёплое» окно опроса (`35–65 мс` в первые 12 с после активности) и режим passthrough-шейпера без лишнего раздувания кадров внутри Hydra-16.

@@ -6468,6 +6468,7 @@ namespace PixelTunnel
                 string standby = MiniJson.GetStr(obj, "standby_node");
                 if (!string.IsNullOrEmpty(standby)) StandbyNodeName = standby;
                 StandbyReady = MiniJson.GetBool(obj, "standby_ready", StandbyReady);
+                LastAntiFreezeProbePassed = MiniJson.GetBool(obj, "anti_freeze_ok", LastAntiFreezeProbePassed);
                 FailoverCount = MiniJson.GetInt(obj, "failover_count", FailoverCount);
                 InstantWakeCount = MiniJson.GetInt(obj, "instant_wake_count", InstantWakeCount);
                 string wakeReason = MiniJson.GetStr(obj, "last_wake_reason");

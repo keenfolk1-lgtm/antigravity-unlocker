@@ -7,7 +7,51 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 )
+
+var (
+	sockTableCacheMu sync.Mutex
+	tcpTableCached   []SocketProcessInfo
+	tcpTableAt       time.Time
+	udpTableCached   []SocketProcessInfo
+	udpTableAt       time.Time
+)
+
+func listActiveTCPSocketsCached() []SocketProcessInfo {
+	sockTableCacheMu.Lock()
+	if time.Since(tcpTableAt) < 250*time.Millisecond && tcpTableCached != nil {
+		out := tcpTableCached
+		sockTableCacheMu.Unlock()
+		return out
+	}
+	sockTableCacheMu.Unlock()
+
+	fresh := ListActiveTCPSockets()
+	sockTableCacheMu.Lock()
+	tcpTableCached = fresh
+	tcpTableAt = time.Now()
+	sockTableCacheMu.Unlock()
+	return fresh
+}
+
+func listActiveUDPSocketsCached() []SocketProcessInfo {
+	sockTableCacheMu.Lock()
+	if time.Since(udpTableAt) < 250*time.Millisecond && udpTableCached != nil {
+		out := udpTableCached
+		sockTableCacheMu.Unlock()
+		return out
+	}
+	sockTableCacheMu.Unlock()
+
+	fresh := ListActiveUDPSockets()
+	sockTableCacheMu.Lock()
+	udpTableCached = fresh
+	udpTableAt = time.Now()
+	sockTableCacheMu.Unlock()
+	return fresh
+}
 
 // SocketProcessInfo represents an active TCP/UDP socket owned by a local process.
 type SocketProcessInfo struct {
@@ -110,7 +154,7 @@ func LookupProcessByTuple(proto string, srcIP net.IP, srcPort int, dstIP net.IP,
 	var bestPID int
 	var bestProc string
 	if strings.EqualFold(proto, "udp") {
-		socks := ListActiveUDPSockets()
+		socks := listActiveUDPSocketsCached()
 		for _, s := range socks {
 			if s.LocalPort == srcPort && (srcStr == "" || s.LocalAddr == srcStr || s.LocalAddr == "0.0.0.0") {
 				bestPID, bestProc = s.PID, s.Process
@@ -120,7 +164,7 @@ func LookupProcessByTuple(proto string, srcIP net.IP, srcPort int, dstIP net.IP,
 			}
 		}
 	} else {
-		socks := ListActiveTCPSockets()
+		socks := listActiveTCPSocketsCached()
 		// Pass 1: exact 5-tuple match (catches both ESTABLISHED and SYN_SENT sockets).
 		for _, s := range socks {
 			if s.LocalPort == srcPort && (dstPort <= 0 || s.RemotePort == dstPort) &&
@@ -212,7 +256,7 @@ func LookupProcessForConnection(localAddr net.Addr, targetHTTPPort, targetSOCKSP
 	if !ok || tcpAddr == nil || tcpAddr.Port <= 0 {
 		return 0, ""
 	}
-	socks := ListActiveTCPSockets()
+	socks := listActiveTCPSocketsCached()
 	for _, s := range socks {
 		if s.LocalPort == tcpAddr.Port && (s.RemotePort == targetHTTPPort || s.RemotePort == targetSOCKSPort || s.RemotePort == 0) {
 			return s.PID, s.Process

@@ -34,19 +34,19 @@ const (
 	Hydra16StreamPath                = "/api/v5/c/stream"
 	Hydra16CookieName                = "_px_c"
 	Hydra16MaxSyncWireBytes          = 11500
-	Hydra16DefaultSyncWireBytes      = 10240
-	Hydra16MaxWorkers                = 8
-	Hydra16DefaultWorkers            = 6
-	Hydra16ClientMaxTxQueueBytes     = 48 * 1024
+	Hydra16DefaultSyncWireBytes      = 8192
+	Hydra16MaxWorkers                = 4
+	Hydra16DefaultWorkers            = 3
+	Hydra16ClientMaxTxQueueBytes     = 32 * 1024
 	Hydra16ClientMaxUnclampedTxBytes = 128 * 1024
 	Hydra16DefaultCanaryInterval     = 5 * time.Minute
 
-	Hydra16PreDialPoolMax       = 8
-	Hydra16PreDialWarmTarget    = 4
-	Hydra16PreDialIdleTarget    = 2
+	Hydra16PreDialPoolMax       = 2
+	Hydra16PreDialWarmTarget    = 2
+	Hydra16PreDialIdleTarget    = 0
 	Hydra16PreDialMaxAge        = 15 * time.Second
-	Hydra16ColdResumptionBudget = 8192
-	Hydra16WarmPollWindow       = 12 * time.Second
+	Hydra16ColdResumptionBudget = 5120
+	Hydra16WarmPollWindow       = 6 * time.Second
 
 	hydra16OpHandshake byte = 1
 	hydra16OpSync      byte = 2
@@ -56,9 +56,69 @@ const (
 type hydra16CtxKey int
 
 const (
-	hydra16PreDialUsedCtxKey hydra16CtxKey = iota + 1
+	hydra16AttemptMetaCtxKey hydra16CtxKey = iota + 1
 	hydra16BypassPreDialCtxKey
 )
+
+type hydra16AttemptMeta struct {
+	usedPreDial atomic.Bool
+	didResume   atomic.Bool
+}
+
+type hydra16DialLimiter struct {
+	mu         sync.Mutex
+	tokens     float64
+	maxTokens  float64
+	refillRate float64
+	lastRefill time.Time
+}
+
+var hydra16GlobalDialLimiter = &hydra16DialLimiter{
+	tokens:     6,
+	maxTokens:  6,
+	refillRate: 12,
+}
+
+func waitGlobalHydra16DialSlot(ctx context.Context) error {
+	if os.Getenv("PIXEL_TEST_LOCAL_SANDBOX") == "1" {
+		return nil
+	}
+	for {
+		now := time.Now()
+		hydra16GlobalDialLimiter.mu.Lock()
+		if hydra16GlobalDialLimiter.lastRefill.IsZero() {
+			hydra16GlobalDialLimiter.lastRefill = now
+		} else if elapsed := now.Sub(hydra16GlobalDialLimiter.lastRefill).Seconds(); elapsed > 0 {
+			hydra16GlobalDialLimiter.tokens += elapsed * hydra16GlobalDialLimiter.refillRate
+			if hydra16GlobalDialLimiter.tokens > hydra16GlobalDialLimiter.maxTokens {
+				hydra16GlobalDialLimiter.tokens = hydra16GlobalDialLimiter.maxTokens
+			}
+			hydra16GlobalDialLimiter.lastRefill = now
+		}
+		if hydra16GlobalDialLimiter.tokens >= 1.0 {
+			hydra16GlobalDialLimiter.tokens -= 1.0
+			hydra16GlobalDialLimiter.mu.Unlock()
+			return nil
+		}
+		need := (1.0 - hydra16GlobalDialLimiter.tokens) / hydra16GlobalDialLimiter.refillRate
+		hydra16GlobalDialLimiter.mu.Unlock()
+
+		waitDur := time.Duration(need * float64(time.Second))
+		if waitDur < 15*time.Millisecond {
+			waitDur = 15 * time.Millisecond
+		}
+		if waitDur > 250*time.Millisecond {
+			waitDur = 250 * time.Millisecond
+		}
+		timer := time.NewTimer(waitDur)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
 
 type hydra16PreDialConn struct {
 	conn      net.Conn
@@ -127,6 +187,7 @@ type Hydra16ClientConfig struct {
 	CanaryProbeFunc     func(ctx context.Context) error
 	DialControl         func(network, address string, c syscall.RawConn) error
 	DialControlProvider func() func(network, address string, c syscall.RawConn) error
+	ActiveStreamsFunc   func() int
 	DisablePreDial      bool
 }
 
@@ -195,11 +256,27 @@ type Hydra16ClientCarrier struct {
 	tlsResumptions   atomic.Int64
 	preDialHits      atomic.Int64
 	consecutiveErrs  atomic.Int64
-	lastCanaryOK     atomic.Int64
-	activeAddr       atomic.Value
+	lastCanaryOK        atomic.Int64
+	activeAddr          atomic.Value
 	resumptionBroken    atomic.Bool
+	hasCompletedHTTP    atomic.Bool
+	hasResumedTLS       atomic.Bool
 	consecutiveNoResume atomic.Int32
 	lastActivityNano    atomic.Int64
+	lastSuccessNano     atomic.Int64
+
+	slotErrs          atomic.Int32
+	lastRotateNano    atomic.Int64
+	errWaves          atomic.Int32
+	lastErrWaveNano   atomic.Int64
+	consecutiveDecoys atomic.Int32
+
+	adaptiveBudget       atomic.Int32
+	adaptiveBudgetUntil  atomic.Int64
+	canaryCleanStreak    atomic.Int32
+	canaryIntervalNs     atomic.Int64
+	unclampedProbationOK atomic.Int32
+	hotSatStreak         atomic.Int32
 
 	preDialCh       chan hydra16PreDialConn
 	preDialWant     chan struct{}
@@ -362,6 +439,9 @@ func newHydra16CarrierBase(cfg Hydra16ClientConfig, keys PWP5HTTPCodecKeys) *Hyd
 		cancel:      cancel,
 	}
 	c.lastActivityNano.Store(time.Now().UnixNano())
+	c.lastSuccessNano.Store(time.Now().UnixNano())
+	c.adaptiveBudget.Store(int32(ncfg.SyncMaxWireBytes))
+	c.canaryIntervalNs.Store(int64(ncfg.CanaryInterval))
 	if len(dialAddrs) > 0 {
 		c.activeAddr.Store(dialAddrs[0])
 	}
@@ -400,10 +480,31 @@ func (c *Hydra16ClientCarrier) advanceDialAddr() string {
 	idx := int(c.dialSlot.Add(1)) % len(c.dialAddrs)
 	addr := c.dialAddrs[idx]
 	c.activeAddr.Store(addr)
+	c.lastRotateNano.Store(time.Now().UnixNano())
+	c.slotErrs.Store(0)
 	if len(c.dialAddrs) > 1 {
-		c.FlushPreDialPool()
+		c.preDialEpoch.Add(1)
+		c.drainPreDialPool()
 	}
 	return addr
+}
+
+func (c *Hydra16ClientCarrier) recordErrorAndMaybeRotate() {
+	if len(c.dialAddrs) <= 1 {
+		return
+	}
+	errs := c.slotErrs.Add(1)
+	if errs < 2 {
+		return
+	}
+	now := time.Now().UnixNano()
+	last := c.lastRotateNano.Load()
+	if last > 0 && now-last < int64(3*time.Second) {
+		return
+	}
+	if c.lastRotateNano.CompareAndSwap(last, now) {
+		c.advanceDialAddr()
+	}
 }
 
 func rankHydra16AnycastIPs(ctx context.Context, addrs []string, dialCtrl func(network, address string, c syscall.RawConn) error) []string {
@@ -531,9 +632,9 @@ func (c *Hydra16ClientCarrier) hasPendingTX() bool {
 	return n > 0
 }
 
-func (c *Hydra16ClientCarrier) popPreDialConn(wantAddr string) (net.Conn, bool) {
+func (c *Hydra16ClientCarrier) popPreDialConn(wantAddr string) (net.Conn, bool, bool) {
 	if c.preDialCh == nil || c.ctx.Err() != nil {
-		return nil, false
+		return nil, false, false
 	}
 	curEpoch := c.preDialEpoch.Load()
 	for {
@@ -546,9 +647,9 @@ func (c *Hydra16ClientCarrier) popPreDialConn(wantAddr string) (net.Conn, bool) 
 				_ = item.conn.Close()
 				continue
 			}
-			return item.conn, true
+			return item.conn, item.didResume, true
 		default:
-			return nil, false
+			return nil, false, false
 		}
 	}
 }
@@ -610,8 +711,11 @@ func (c *Hydra16ClientCarrier) desiredPreDialCount() int {
 	if c.ctx.Err() != nil || c.unclampedMode.Load() || c.scheme != "https" || c.cfg.DisablePreDial {
 		return 0
 	}
+	if !c.hasCompletedHTTP.Load() || c.consecutiveErrs.Load() > 0 {
+		return 0
+	}
 	if time.Now().UnixNano() < c.hotDownlinkUntil.Load() || c.hasPendingTX() {
-		target := c.workers + 2
+		target := c.workers
 		if target > Hydra16PreDialPoolMax {
 			target = Hydra16PreDialPoolMax
 		}
@@ -621,12 +725,9 @@ func (c *Hydra16ClientCarrier) desiredPreDialCount() int {
 		return target
 	}
 	if time.Since(time.Unix(0, c.lastActivityNano.Load())) < Hydra16WarmPollWindow {
-		target := c.workers
-		if target > Hydra16PreDialWarmTarget {
-			target = Hydra16PreDialWarmTarget
-		}
-		if target < Hydra16PreDialIdleTarget {
-			target = Hydra16PreDialIdleTarget
+		target := Hydra16PreDialWarmTarget
+		if target > Hydra16PreDialPoolMax {
+			target = Hydra16PreDialPoolMax
 		}
 		return target
 	}
@@ -643,48 +744,53 @@ func (c *Hydra16ClientCarrier) preDialLoop() {
 		if want <= 0 {
 			return
 		}
-		have := len(c.preDialCh) + int(c.preDialInflight.Load())
-		for have < want {
-			if c.ctx.Err() != nil {
+		// Keep pre-dialing strictly serial (at most 1 dial in flight) so TLS tickets populate without cold-dial storms.
+		if c.preDialInflight.Load() > 0 || len(c.preDialCh) >= want {
+			return
+		}
+		if c.ctx.Err() != nil {
+			return
+		}
+		epoch := c.preDialEpoch.Load()
+		if !c.preDialInflight.CompareAndSwap(0, 1) {
+			return
+		}
+		c.wg.Add(1)
+		go func(ep uint64) {
+			defer c.wg.Done()
+			defer c.preDialInflight.Store(0)
+			if c.ctx.Err() != nil || c.preDialEpoch.Load() != ep {
 				return
 			}
-			epoch := c.preDialEpoch.Load()
-			c.preDialInflight.Add(1)
-			c.wg.Add(1)
-			go func(ep uint64) {
-				defer c.wg.Done()
-				defer c.preDialInflight.Add(-1)
-				if c.ctx.Err() != nil || c.preDialEpoch.Load() != ep {
-					return
-				}
-				dCtx, cancel := context.WithTimeout(c.ctx, 3*time.Second)
-				conn, _, didResume, dialAddr, err := c.dialUTLSForHTTPWithMeta(dCtx, true)
-				cancel()
-				if err != nil || conn == nil {
-					if conn != nil {
-						_ = conn.Close()
-					}
-					return
-				}
-				if c.ctx.Err() != nil || c.preDialEpoch.Load() != ep || c.unclampedMode.Load() {
-					_ = conn.Close()
-					return
-				}
-				item := hydra16PreDialConn{
-					conn:      conn,
-					dialAddr:  dialAddr,
-					epoch:     ep,
-					createdAt: time.Now(),
-					didResume: didResume,
-				}
-				select {
-				case c.preDialCh <- item:
-				default:
+			dCtx, cancel := context.WithTimeout(c.ctx, 3*time.Second)
+			conn, _, didResume, dialAddr, err := c.dialUTLSForHTTPWithMeta(dCtx, true, true)
+			cancel()
+			if err != nil || conn == nil {
+				if conn != nil {
 					_ = conn.Close()
 				}
-			}(epoch)
-			have++
-		}
+				return
+			}
+			if c.ctx.Err() != nil || c.preDialEpoch.Load() != ep || c.unclampedMode.Load() {
+				_ = conn.Close()
+				return
+			}
+			item := hydra16PreDialConn{
+				conn:      conn,
+				dialAddr:  dialAddr,
+				epoch:     ep,
+				createdAt: time.Now(),
+				didResume: didResume,
+			}
+			select {
+			case c.preDialCh <- item:
+				if len(c.preDialCh) < c.desiredPreDialCount() {
+					c.signalPreDial()
+				}
+			default:
+				_ = conn.Close()
+			}
+		}(epoch)
 	}
 
 	refill()
@@ -701,46 +807,54 @@ func (c *Hydra16ClientCarrier) preDialLoop() {
 	}
 }
 
-func (c *Hydra16ClientCarrier) dialUTLSForHTTP(ctx context.Context, forceHTTP1 bool) (net.Conn, string, error) {
-	conn, alpn, _, _, err := c.dialUTLSForHTTPWithMeta(ctx, forceHTTP1)
-	return conn, alpn, err
+func (c *Hydra16ClientCarrier) dialUTLSForHTTP(ctx context.Context, forceHTTP1 bool, skipProfileFallback bool) (net.Conn, string, bool, error) {
+	conn, alpn, didResume, _, err := c.dialUTLSForHTTPWithMeta(ctx, forceHTTP1, skipProfileFallback)
+	return conn, alpn, didResume, err
 }
 
-func (c *Hydra16ClientCarrier) dialUTLSForHTTPWithMeta(ctx context.Context, forceHTTP1 bool) (net.Conn, string, bool, string, error) {
+func (c *Hydra16ClientCarrier) dialUTLSForHTTPWithMeta(ctx context.Context, forceHTTP1 bool, skipProfileFallback bool) (net.Conn, string, bool, string, error) {
 	dialAddr := c.pickDialAddr()
+	if !c.cfg.InsecureTestOnly {
+		if err := waitGlobalHydra16DialSlot(ctx); err != nil {
+			return nil, "", false, dialAddr, err
+		}
+	}
 	alpnTag := "h2"
 	if forceHTTP1 {
 		alpnTag = "h1"
 	}
-	cacheKey := fmt.Sprintf("hydra16:%s:%s|%s|%s", alpnTag, dialAddr, strings.ToLower(c.cfg.SNI), c.pinDigest)
+	// Key by ALPN+SNI+PinDigest so Cloudflare TLS 1.3 PSK session tickets survive Anycast IP rotation.
+	cacheKey := fmt.Sprintf("hydra16:%s|%s|%s", alpnTag, strings.ToLower(c.cfg.SNI), c.pinDigest)
 	sessCache := GetOrCreateUTLSSessionCache(cacheKey)
 
 	res, err := DialUTLS(ctx, UTLSDialOptions{
-		Address:          dialAddr,
-		SNI:              c.cfg.SNI,
-		Profile:          c.cfg.UTLSProfile,
-		DPIProfile:       c.cfg.DPIProfile,
-		EnableSplit:      c.cfg.EnableSplit,
-		Pins:             c.cfg.Pins,
-		RequirePin:       c.cfg.RequirePin,
-		RootCAs:          c.cfg.RootCAs,
-		ForceHTTP1ALPN:   forceHTTP1,
-		ForceTLS12:       c.cfg.ForceTLS12,
-		PreservePQ:       false, // Cloudflare edge: keep PQ stripped by default so initial ClientHello fits <1500B
-		SessionCache:     sessCache,
-		InsecureTestOnly: c.cfg.InsecureTestOnly,
-		ConnectTimeout:   3 * time.Second,
-		DialControl:      c.currentDialControl(),
+		Address:                dialAddr,
+		SNI:                    c.cfg.SNI,
+		Profile:                c.cfg.UTLSProfile,
+		DPIProfile:             c.cfg.DPIProfile,
+		EnableSplit:            c.cfg.EnableSplit,
+		Pins:                   c.cfg.Pins,
+		RequirePin:             c.cfg.RequirePin,
+		RootCAs:                c.cfg.RootCAs,
+		ForceHTTP1ALPN:         forceHTTP1,
+		ForceTLS12:             c.cfg.ForceTLS12,
+		PreservePQ:             false, // Cloudflare edge: keep PQ stripped by default so initial ClientHello fits <1500B
+		DisableProfileFallback: skipProfileFallback,
+		SessionCache:           sessCache,
+		InsecureTestOnly:       c.cfg.InsecureTestOnly,
+		ConnectTimeout:         3 * time.Second,
+		DialControl:            c.currentDialControl(),
 	})
 	if err != nil {
 		return nil, "", false, dialAddr, err
 	}
-	hs := c.tlsHandshakes.Add(1)
+	c.tlsHandshakes.Add(1)
 	if res.DidResume {
 		c.tlsResumptions.Add(1)
+		c.hasResumedTLS.Store(true)
 		c.consecutiveNoResume.Store(0)
 		c.resumptionBroken.Store(false)
-	} else if !c.cfg.InsecureTestOnly && hs >= 2 {
+	} else if !c.cfg.InsecureTestOnly && c.hasCompletedHTTP.Load() {
 		if c.consecutiveNoResume.Add(1) >= 3 {
 			c.resumptionBroken.Store(true)
 		}
@@ -774,13 +888,18 @@ func (c *Hydra16ClientCarrier) buildHTTP1Client(forceHTTP1ALPN bool, disableKeep
 	if disableKeepAlives {
 		maxIdle = -1
 		maxIdlePerHost = -1
-		maxConnsPerHost = 24
+		maxConnsPerHost = 16
 		idleTimeout = 0
-		respHdrTimeout = 3500 * time.Millisecond
-		clientTimeout = 6500 * time.Millisecond
+		respHdrTimeout = 3000 * time.Millisecond
+		clientTimeout = 5500 * time.Millisecond
 	}
 	tr := &http.Transport{
 		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			if !c.cfg.InsecureTestOnly {
+				if err := waitGlobalHydra16DialSlot(ctx); err != nil {
+					return nil, err
+				}
+			}
 			dialer := &net.Dialer{
 				Timeout:   4 * time.Second,
 				KeepAlive: 20 * time.Second,
@@ -789,17 +908,25 @@ func (c *Hydra16ClientCarrier) buildHTTP1Client(forceHTTP1ALPN bool, disableKeep
 			return dialer.DialContext(ctx, network, c.pickDialAddr())
 		},
 		DialTLSContext: func(ctx context.Context, _ string, _ string) (net.Conn, error) {
+			meta, _ := ctx.Value(hydra16AttemptMetaCtxKey).(*hydra16AttemptMeta)
 			if disableKeepAlives && ctx.Value(hydra16BypassPreDialCtxKey) != true {
-				if conn, ok := c.popPreDialConn(c.pickDialAddr()); ok {
+				if conn, didResume, ok := c.popPreDialConn(c.pickDialAddr()); ok {
 					c.preDialHits.Add(1)
-					if flag, hasFlag := ctx.Value(hydra16PreDialUsedCtxKey).(*atomic.Bool); hasFlag && flag != nil {
-						flag.Store(true)
+					if meta != nil {
+						meta.usedPreDial.Store(true)
+						meta.didResume.Store(didResume)
 					}
-					c.signalPreDial()
+					if len(c.preDialCh) < c.desiredPreDialCount() {
+						c.signalPreDial()
+					}
 					return conn, nil
 				}
 			}
-			conn, _, err := c.dialUTLSForHTTP(ctx, forceHTTP1ALPN)
+			skipFallback := c.hasCompletedHTTP.Load()
+			conn, _, didResume, err := c.dialUTLSForHTTP(ctx, forceHTTP1ALPN, skipFallback)
+			if meta != nil {
+				meta.didResume.Store(didResume)
+			}
 			return conn, err
 		},
 		ForceAttemptHTTP2:     false,
@@ -820,7 +947,7 @@ func (c *Hydra16ClientCarrier) buildHTTP1Client(forceHTTP1ALPN bool, disableKeep
 func (c *Hydra16ClientCarrier) buildHTTP2Client() *http.Client {
 	h2Tr := &http2.Transport{
 		DialTLSContext: func(ctx context.Context, _ string, _ string, _ *tls.Config) (net.Conn, error) {
-			conn, alpn, err := c.dialUTLSForHTTP(ctx, false)
+			conn, alpn, _, err := c.dialUTLSForHTTP(ctx, false, false)
 			if err != nil {
 				return nil, err
 			}
@@ -1020,6 +1147,8 @@ func dialHydra16Internal(
 	}
 
 	tmpCarrier.keys = httpKeys
+	tmpCarrier.hasCompletedHTTP.Store(true)
+	tmpCarrier.lastSuccessNano.Store(time.Now().UnixNano())
 	tmpCarrier.startLoops()
 	return &Hydra16HandshakeResult{
 		Carrier:       tmpCarrier,
@@ -1076,9 +1205,21 @@ func (c *Hydra16ClientCarrier) extendHotDownlink(d time.Duration) {
 	}
 }
 
-// SetUnclampedStreamMode switches live traffic between sub-11.5KB H1 sync (<14.5KB/req) and unclamped /api/v5/c/stream (H2 ALPN).
+// SetUnclampedStreamMode switches live traffic between sub-12KB H1 sync and unclamped /api/v5/c/stream (H2 ALPN).
 func (c *Hydra16ClientCarrier) SetUnclampedStreamMode(enabled bool) {
 	c.unclampedMode.Store(enabled)
+	if enabled {
+		c.unclampedProbationOK.Store(0)
+		c.drainPreDialPool()
+	} else {
+		for _, cl := range []*http.Client{c.h2Client, c.h1UnclampedClient} {
+			if cl != nil && cl.Transport != nil {
+				if ic, ok := cl.Transport.(interface{ CloseIdleConnections() }); ok {
+					ic.CloseIdleConnections()
+				}
+			}
+		}
+	}
 	signalPWP5NonBlocking(c.txWake)
 }
 
@@ -1086,7 +1227,7 @@ func (c *Hydra16ClientCarrier) IsUnclampedStreamMode() bool {
 	return c.unclampedMode.Load()
 }
 
-// ProbeAndMaybeUpgrade runs the 36KB canary hook; if clean, upgrades Hydra-16 to unclamped H2 stream mode.
+// ProbeAndMaybeUpgrade runs the 36KB canary hook; requires 2 consecutive clean probes before upgrading to H2 stream mode.
 func (c *Hydra16ClientCarrier) ProbeAndMaybeUpgrade(ctx context.Context) error {
 	if c.cfg.CanaryProbeFunc == nil {
 		return nil
@@ -1094,11 +1235,28 @@ func (c *Hydra16ClientCarrier) ProbeAndMaybeUpgrade(ctx context.Context) error {
 	err := c.cfg.CanaryProbeFunc(ctx)
 	if err == nil {
 		c.lastCanaryOK.Store(time.Now().Unix())
-		c.SetUnclampedStreamMode(true)
+		if c.canaryCleanStreak.Add(1) >= 2 {
+			c.SetUnclampedStreamMode(true)
+		}
 		return nil
 	}
+	c.canaryCleanStreak.Store(0)
 	c.SetUnclampedStreamMode(false)
 	return err
+}
+
+func (c *Hydra16ClientCarrier) bumpCanaryBackoff() {
+	cur := time.Duration(c.canaryIntervalNs.Load())
+	if cur <= 0 {
+		cur = c.cfg.CanaryInterval
+	}
+	next := 10 * time.Minute
+	if cur >= 10*time.Minute {
+		next = 30 * time.Minute
+	}
+	if next > cur {
+		c.canaryIntervalNs.Store(int64(next))
+	}
 }
 
 func (c *Hydra16ClientCarrier) canaryLoop() {
@@ -1112,9 +1270,16 @@ func (c *Hydra16ClientCarrier) canaryLoop() {
 			return
 		case <-timer.C:
 			pCtx, cancel := context.WithTimeout(c.ctx, 8*time.Second)
-			_ = c.ProbeAndMaybeUpgrade(pCtx)
+			err := c.ProbeAndMaybeUpgrade(pCtx)
 			cancel()
-			timer.Reset(c.cfg.CanaryInterval)
+			nextWait := time.Duration(c.canaryIntervalNs.Load())
+			if nextWait <= 0 {
+				nextWait = c.cfg.CanaryInterval
+			}
+			if err == nil && c.canaryCleanStreak.Load() == 1 && !c.unclampedMode.Load() {
+				nextWait = 20 * time.Second
+			}
+			timer.Reset(nextWait)
 		}
 	}
 }
@@ -1244,6 +1409,45 @@ func (c *Hydra16ClientCarrier) pushRX(frame []byte) bool {
 	}
 }
 
+func (c *Hydra16ClientCarrier) currentClampedSyncBudget() int {
+	budget := c.syncBudget
+	if exp := c.adaptiveBudgetUntil.Load(); exp > 0 {
+		if time.Now().UnixNano() < exp {
+			if ab := int(c.adaptiveBudget.Load()); ab > 0 && ab < budget {
+				budget = ab
+			}
+		} else {
+			c.adaptiveBudgetUntil.Store(0)
+			c.adaptiveBudget.Store(int32(c.syncBudget))
+		}
+	}
+	if !c.cfg.InsecureTestOnly && (!c.hasResumedTLS.Load() || c.resumptionBroken.Load()) && budget > Hydra16ColdResumptionBudget {
+		budget = Hydra16ColdResumptionBudget
+	}
+	if budget < 2048 {
+		budget = 2048
+	}
+	return budget
+}
+
+func (c *Hydra16ClientCarrier) stepDownAdaptiveBudget() {
+	cur := int(c.adaptiveBudget.Load())
+	if cur <= 0 {
+		cur = c.syncBudget
+	}
+	next := 6144
+	if cur <= 6144 {
+		next = Hydra16ColdResumptionBudget
+	}
+	if cur <= Hydra16ColdResumptionBudget {
+		next = 4096
+	}
+	if next < cur {
+		c.adaptiveBudget.Store(int32(next))
+	}
+	c.adaptiveBudgetUntil.Store(time.Now().Add(60 * time.Second).UnixNano())
+}
+
 func (c *Hydra16ClientCarrier) workerLoop(workerID int) {
 	defer c.wg.Done()
 	backoff := 20 * time.Millisecond
@@ -1255,20 +1459,18 @@ func (c *Hydra16ClientCarrier) workerLoop(workerID int) {
 			return
 		}
 		unclamped := c.unclampedMode.Load()
-		budget := c.syncBudget
-		if unclamped {
-			budget = 65536
+		budget := 65536
+		txBudget := 65536
+		if !unclamped {
+			budget = c.currentClampedSyncBudget()
+			txBudget = min(budget, 4096)
 		}
 
-		frames, hasMore := c.popTX(budget)
+		frames, hasMore := c.popTX(txBudget)
 		if len(frames) == 0 {
 			if workerID > 0 {
 				isHot := time.Now().UnixNano() < c.hotDownlinkUntil.Load()
-				maxEmpty := 0
-				if workerID == 1 {
-					maxEmpty = 1
-				}
-				if !isHot || emptyStreak > maxEmpty {
+				if !isHot || emptyStreak > 0 {
 					select {
 					case <-c.ctx.Done():
 						return
@@ -1278,14 +1480,18 @@ func (c *Hydra16ClientCarrier) workerLoop(workerID int) {
 					}
 				}
 			} else if idleStreak > 2 {
-				// Worker 0 handles background downlink polling: stay warm for 12s after activity,
-				// then back off smoothly up to 250ms while idle, waking immediately on txWake.
+				activeStreams := -1
+				if c.cfg.ActiveStreamsFunc != nil {
+					activeStreams = c.cfg.ActiveStreamsFunc()
+				}
 				sinceAct := time.Since(time.Unix(0, c.lastActivityNano.Load()))
 				var sleepDur time.Duration
-				if sinceAct < Hydra16WarmPollWindow {
-					sleepDur = minDurationHydra(35*time.Millisecond+time.Duration(idleStreak-2)*5*time.Millisecond, 65*time.Millisecond)
+				if activeStreams == 0 {
+					sleepDur = minDurationHydra(200*time.Millisecond+time.Duration(idleStreak-2)*350*time.Millisecond, 3*time.Second)
+				} else if sinceAct < Hydra16WarmPollWindow {
+					sleepDur = minDurationHydra(60*time.Millisecond+time.Duration(idleStreak-2)*30*time.Millisecond, 250*time.Millisecond)
 				} else {
-					sleepDur = minDurationHydra(time.Duration(idleStreak-2)*25*time.Millisecond, 250*time.Millisecond)
+					sleepDur = minDurationHydra(200*time.Millisecond+time.Duration(idleStreak-2)*150*time.Millisecond, 1000*time.Millisecond)
 				}
 				timer := time.NewTimer(sleepDur)
 				select {
@@ -1308,7 +1514,7 @@ func (c *Hydra16ClientCarrier) workerLoop(workerID int) {
 			}
 		}
 
-		rxCount, retryFrames, err := c.exchangeOnce(frames, budget, unclamped)
+		rxCount, rxWireBytes, retryFrames, err := c.exchangeOnce(frames, budget, unclamped)
 		if err != nil {
 			if c.ctx.Err() != nil {
 				return
@@ -1322,14 +1528,26 @@ func (c *Hydra16ClientCarrier) workerLoop(workerID int) {
 				}()
 				return
 			}
-			c.advanceDialAddr()
-			errs := c.consecutiveErrs.Add(1)
-			if unclamped && errs >= 2 {
-				// TSPU may have re-clamped this network; drop immediately back to safe sub-16KB fresh-TCP mode.
+			if unclamped {
+				// Immediate zero-penalty fallback when speculative H2 stream hits a TSPU clamp.
 				c.SetUnclampedStreamMode(false)
+				c.canaryCleanStreak.Store(0)
+				c.bumpCanaryBackoff()
+				continue
 			}
-			if errs >= 6 {
-				// Trigger carrier shutdown so PWP5Session fails over cleanly without stream EOF.
+
+			c.recordErrorAndMaybeRotate()
+			errs := c.consecutiveErrs.Add(1)
+			nowNs := time.Now().UnixNano()
+			lastWaveNs := c.lastErrWaveNano.Load()
+			if lastWaveNs == 0 || nowNs-lastWaveNs >= int64(2*time.Second) {
+				if c.lastErrWaveNano.CompareAndSwap(lastWaveNs, nowNs) {
+					c.errWaves.Add(1)
+				}
+			}
+			lastOkAge := time.Since(time.Unix(0, c.lastSuccessNano.Load()))
+			if (c.errWaves.Load() >= 4 && lastOkAge >= 15*time.Second) || errs >= 16 {
+				// Trigger carrier shutdown only across sustained error waves so one timeout burst doesn't kill streams.
 				go func() {
 					_ = c.Close()
 				}()
@@ -1342,55 +1560,67 @@ func (c *Hydra16ClientCarrier) workerLoop(workerID int) {
 				return
 			case <-timer.C:
 			}
-			backoff = minDurationHydra(backoff*2, 300*time.Millisecond)
+			backoff = minDurationHydra(backoff*2, 500*time.Millisecond)
 			continue
 		}
 
 		c.consecutiveErrs.Store(0)
+		c.slotErrs.Store(0)
+		c.errWaves.Store(0)
+		c.consecutiveDecoys.Store(0)
+		c.lastSuccessNano.Store(time.Now().UnixNano())
 		backoff = 20 * time.Millisecond
 
 		if rxCount > 0 {
 			idleStreak = 0
 			emptyStreak = 0
 			c.lastActivityNano.Store(time.Now().UnixNano())
-			c.extendHotDownlink(2500 * time.Millisecond)
-			c.signalPreDial()
-			c.wakeWorkers(c.workers)
+			satThreshold := (budget * 55) / 100
+			if satThreshold < 1000 {
+				satThreshold = 1000
+			}
+			streak := c.hotSatStreak.Add(1)
+			isSaturated := rxWireBytes >= satThreshold || hasMore || streak >= 2
+			if isSaturated {
+				c.extendHotDownlink(1500 * time.Millisecond)
+				c.wakeWorkers(c.workers)
+			}
+			if isSaturated || rxWireBytes >= 800 {
+				c.signalPreDial()
+			}
 		} else if len(frames) > 0 {
+			c.hotSatStreak.Store(0)
 			idleStreak = 0
 			emptyStreak = 0
 			c.lastActivityNano.Store(time.Now().UnixNano())
-			c.extendHotDownlink(1200 * time.Millisecond)
-			c.signalPreDial()
+			c.extendHotDownlink(900 * time.Millisecond)
 			if hasMore {
+				c.signalPreDial()
 				c.wakeWorkers(c.workers)
 			}
 		} else {
+			c.hotSatStreak.Store(0)
 			idleStreak++
 			emptyStreak++
 		}
 	}
 }
 
-func (c *Hydra16ClientCarrier) exchangeOnce(frames [][]byte, budget int, unclamped bool) (int, [][]byte, error) {
-	op := hydra16OpSync
-	path := c.syncPath
-	if !unclamped && c.resumptionBroken.Load() && budget > Hydra16ColdResumptionBudget {
-		budget = Hydra16ColdResumptionBudget
-	}
-	maxRespBytes := uint32(budget)
-	if unclamped {
-		op = hydra16OpStream
-		path = c.streamPath
-		maxRespBytes = 0
-	}
-
+func (c *Hydra16ClientCarrier) sealAndBuildReq(
+	ctx context.Context,
+	urlStr string,
+	op byte,
+	maxRespBytes uint32,
+	frames [][]byte,
+	txSealBudget int,
+) (req *http.Request, nonce [12]byte, usedFrames [][]byte, err error) {
 	cookieVal, nonce, err := SealHydra16Cookie(c.keys, op, maxRespBytes, time.Now())
 	if err != nil {
-		return 0, frames, err
+		return nil, nonce, frames, err
 	}
 
 	var reqBody []byte
+	usedFrames = frames
 	if len(frames) > 0 {
 		wireBody, count, sErr := SealPWP5HTTPBody(
 			c.keys.C2SHeaderMaskKey,
@@ -1398,40 +1628,93 @@ func (c *Hydra16ClientCarrier) exchangeOnce(frames [][]byte, budget int, unclamp
 			nonce,
 			&c.txSeq,
 			frames,
-			budget,
+			txSealBudget,
 		)
 		if sErr != nil {
-			return 0, frames, sErr
+			return nil, nonce, frames, sErr
 		}
 		if count < len(frames) {
 			c.prependTX(frames[count:])
-			frames = frames[:count]
+			usedFrames = frames[:count]
 		}
 		reqBody = wireBody
-		c.txFramesSent.Add(int64(count))
 	}
 
-	reqTimeout := 6500 * time.Millisecond
-	if unclamped {
-		reqTimeout = 18 * time.Second
+	// Bidirectional TSPU protection: when sending uplink data inside /sync, clamp S2C maxRespBytes on the same 4-tuple.
+	if op == hydra16OpSync && len(reqBody) > 0 {
+		capped := int(maxRespBytes)
+		if len(reqBody) > 3500 && capped > 1024 {
+			capped = 1024
+		} else if len(reqBody) > 1536 && capped > 3072 {
+			capped = 3072
+		}
+		if uint32(capped) != maxRespBytes {
+			if freshCookie, freshNonce, cErr := SealHydra16Cookie(c.keys, op, uint32(capped), time.Now()); cErr == nil {
+				cookieVal = freshCookie
+				nonce = freshNonce
+				if len(usedFrames) > 0 {
+					if wireBody2, count2, sErr2 := SealPWP5HTTPBody(
+						c.keys.C2SHeaderMaskKey,
+						c.keys.C2SDataKey,
+						nonce,
+						&c.txSeq,
+						usedFrames,
+						txSealBudget,
+					); sErr2 == nil {
+						if count2 < len(usedFrames) {
+							c.prependTX(usedFrames[count2:])
+							usedFrames = usedFrames[:count2]
+						}
+						reqBody = wireBody2
+					}
+				}
+			}
+		}
 	}
-	reqCtx, cancel := context.WithTimeout(c.ctx, reqTimeout)
-	defer cancel()
-	var usedPreDial atomic.Bool
-	reqCtx = context.WithValue(reqCtx, hydra16PreDialUsedCtxKey, &usedPreDial)
 
 	var bodyReader io.Reader
 	if len(reqBody) > 0 {
 		bodyReader = bytes.NewReader(reqBody)
 	}
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, c.baseURL+path, bodyReader)
+	req, err = http.NewRequestWithContext(ctx, http.MethodPost, urlStr, bodyReader)
 	if err != nil {
-		return 0, frames, err
+		return nil, nonce, usedFrames, err
 	}
 	c.decorateRequest(req, cookieVal)
-	if !unclamped {
+	if op == hydra16OpSync {
 		// Enforce 1 fresh TCP 4-tuple per sub-12KB request so TSPU 16KB stream counters never accumulate.
 		req.Close = true
+	}
+	return req, nonce, usedFrames, nil
+}
+
+func (c *Hydra16ClientCarrier) exchangeOnce(frames [][]byte, budget int, unclamped bool) (int, int, [][]byte, error) {
+	op := hydra16OpSync
+	path := c.syncPath
+	maxRespBytes := uint32(budget)
+	if unclamped {
+		op = hydra16OpStream
+		path = c.streamPath
+		maxRespBytes = 0
+	}
+
+	reqTimeout := 5500 * time.Millisecond
+	if unclamped {
+		if c.unclampedProbationOK.Load() < 8 {
+			reqTimeout = 4500 * time.Millisecond
+		} else {
+			reqTimeout = 14 * time.Second
+		}
+	}
+	reqCtx, cancel := context.WithTimeout(c.ctx, reqTimeout)
+	defer cancel()
+	var attemptMeta hydra16AttemptMeta
+	reqCtx = context.WithValue(reqCtx, hydra16AttemptMetaCtxKey, &attemptMeta)
+
+	urlStr := c.baseURL + path
+	req, nonce, usedFrames, err := c.sealAndBuildReq(reqCtx, urlStr, op, maxRespBytes, frames, budget)
+	if err != nil {
+		return 0, 0, usedFrames, err
 	}
 
 	client := c.h1Client
@@ -1444,75 +1727,93 @@ func (c *Hydra16ClientCarrier) exchangeOnce(frames [][]byte, budget int, unclamp
 	}
 
 	resp, err := client.Do(req)
-	if err != nil && !unclamped && usedPreDial.Load() && c.ctx.Err() == nil && reqCtx.Err() == nil {
-		// Expired/closed idle pre-dialed TLS socket: retry once on a fresh dial without penalizing IP or err count.
-		var retryBody io.Reader
-		if len(reqBody) > 0 {
-			retryBody = bytes.NewReader(reqBody)
-		}
+	if err != nil && !unclamped && attemptMeta.usedPreDial.Load() && c.ctx.Err() == nil && reqCtx.Err() == nil {
+		// Stale pre-dialed TLS socket: retry once with a BRAND-NEW cookie nonce and bypass pre-dial pool.
+		var retryMeta hydra16AttemptMeta
 		retryCtx := context.WithValue(reqCtx, hydra16BypassPreDialCtxKey, true)
-		if req2, rErr := http.NewRequestWithContext(retryCtx, http.MethodPost, c.baseURL+path, retryBody); rErr == nil {
-			c.decorateRequest(req2, cookieVal)
-			req2.Close = true
+		retryCtx = context.WithValue(retryCtx, hydra16AttemptMetaCtxKey, &retryMeta)
+		if req2, nonce2, used2, rErr := c.sealAndBuildReq(retryCtx, urlStr, op, maxRespBytes, usedFrames, budget); rErr == nil {
+			nonce = nonce2
+			usedFrames = used2
 			resp, err = client.Do(req2)
 		}
 	}
 	if err != nil && client == c.h2Client && c.h2ALPNUnsupported.Load() {
-		// Origin negotiated http/1.1 instead of h2; retry cleanly over pooled H1 unclamped client.
-		var retryBody io.Reader
-		if len(reqBody) > 0 {
-			retryBody = bytes.NewReader(reqBody)
-		}
-		req2, rErr := http.NewRequestWithContext(reqCtx, http.MethodPost, c.baseURL+path, retryBody)
-		if rErr == nil {
-			c.decorateRequest(req2, cookieVal)
+		// Origin negotiated http/1.1 instead of h2; retry with fresh cookie nonce over pooled H1 unclamped client.
+		if req2, nonce2, used2, rErr := c.sealAndBuildReq(reqCtx, urlStr, op, maxRespBytes, usedFrames, budget); rErr == nil {
+			nonce = nonce2
+			usedFrames = used2
 			resp, err = c.h1UnclampedClient.Do(req2)
 		}
 	}
 	if err != nil {
-		return 0, frames, err
+		return 0, 0, usedFrames, err
 	}
 
 	maxRead := int64(256*1024 + 1)
+	var bodyWatchdog *time.Timer
+	var bodyStalled atomic.Bool
 	if !unclamped {
 		maxRead = int64(Hydra16MaxSyncWireBytes + 4096)
 		if alt := int64(budget + 8192); alt > maxRead {
 			maxRead = alt
 		}
+		// Fast 2.2s mid-body stall detection catches 16KB TSPU tail freezes 3x sooner than full client timeout.
+		bodyWatchdog = time.AfterFunc(2200*time.Millisecond, func() {
+			bodyStalled.Store(true)
+			cancel()
+		})
 	}
 	respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxRead))
+	if bodyWatchdog != nil {
+		bodyWatchdog.Stop()
+	}
 	_ = resp.Body.Close()
 	c.requestsSent.Add(1)
 
 	if readErr != nil {
-		return 0, frames, readErr
+		if bodyStalled.Load() {
+			c.stepDownAdaptiveBudget()
+		}
+		return 0, 0, usedFrames, readErr
 	}
 	if resp.StatusCode == http.StatusGone {
-		return 0, nil, io.EOF
+		return 0, 0, nil, io.EOF
 	}
 	if resp.StatusCode != http.StatusOK {
-		return 0, frames, fmt.Errorf("hydra16 http %d", resp.StatusCode)
+		return 0, 0, usedFrames, fmt.Errorf("hydra16 http %d", resp.StatusCode)
 	}
 
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
 	if strings.Contains(ct, "text/html") {
-		return 0, frames, errors.New("hydra16 rejected as decoy html")
+		if c.consecutiveDecoys.Add(1) >= 3 {
+			return 0, 0, usedFrames, io.EOF
+		}
+		return 0, 0, usedFrames, errors.New("hydra16 rejected as decoy html")
+	}
+
+	c.hasCompletedHTTP.Store(true)
+	if len(usedFrames) > 0 {
+		c.txFramesSent.Add(int64(len(usedFrames)))
+	}
+	if unclamped {
+		c.unclampedProbationOK.Add(1)
 	}
 	if len(respBody) == 0 {
-		return 0, nil, nil
+		return 0, 0, nil, nil
 	}
 
 	rxFrames, err := OpenPWP5HTTPBody(c.keys.S2CHeaderMaskKey, c.keys.S2CDataKey, nonce, respBody)
 	if err != nil {
-		return 0, nil, err
+		return 0, 0, nil, err
 	}
 	for _, f := range rxFrames {
 		if !c.pushRX(f) {
-			return len(rxFrames), nil, io.EOF
+			return len(rxFrames), len(respBody), nil, io.EOF
 		}
 	}
 	c.rxFramesRecv.Add(int64(len(rxFrames)))
-	return len(rxFrames), nil, nil
+	return len(rxFrames), len(respBody), nil, nil
 }
 
 func (c *Hydra16ClientCarrier) closeTransportsOnly() {

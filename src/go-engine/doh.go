@@ -150,6 +150,8 @@ func NewDohResolver(endpoints []DohEndpoint, tlsConfig *tls.Config) *DohResolver
 				Control:   r.currentDialControl(),
 			}).DialContext(dctx, network, addr)
 		},
+		MaxIdleConns:        16,
+		MaxIdleConnsPerHost: 8,
 		TLSHandshakeTimeout: 4 * time.Second,
 		DisableKeepAlives:   false,
 	}
@@ -207,7 +209,7 @@ func NewDohResolver(endpoints []DohEndpoint, tlsConfig *tls.Config) *DohResolver
 			return nil, err
 		}
 	}
-	r.httpClient = &http.Client{Timeout: 5 * time.Second, Transport: tr}
+	r.httpClient = &http.Client{Timeout: 2500 * time.Millisecond, Transport: tr}
 	return r
 }
 

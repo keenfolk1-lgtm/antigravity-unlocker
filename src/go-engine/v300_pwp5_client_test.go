@@ -961,17 +961,17 @@ func TestV301Hydra16TightBackpressureAndMultiWorkerDownlink(t *testing.T) {
 	c := newHydra16CarrierBase(Hydra16ClientConfig{SNI: "ws.pixelstore.space", AnycastIPs: []string{"127.0.0.1:443"}}, zeroKeys)
 	defer c.closeTransportsOnly()
 
-	chunk := bytes.Repeat([]byte("B"), 12*1024)
+	chunk := bytes.Repeat([]byte("B"), 8*1024)
 	for i := 0; i < 4; i++ {
 		if err := c.SendFrameRecord(context.Background(), chunk); err != nil {
-			t.Fatalf("SendFrameRecord(%d) 12KB: %v", i, err)
+			t.Fatalf("SendFrameRecord(%d) 8KB: %v", i, err)
 		}
 	}
-	// Fifth 12KB frame exceeds 48KB Hydra16ClientMaxTxQueueBytes and MUST block (backpressure into PWP5PriorityScheduler).
+	// Fifth 8KB frame exceeds 32KB Hydra16ClientMaxTxQueueBytes and MUST block (backpressure into PWP5PriorityScheduler).
 	shortCtx, shortCancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
 	defer shortCancel()
 	if err := c.SendFrameRecord(shortCtx, chunk); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("expected tight 48KB Hydra-16 TX queue backpressure, got err=%v", err)
+		t.Fatalf("expected tight 32KB Hydra-16 TX queue backpressure, got err=%v", err)
 	}
 
 	// 2. Active multi-worker downlink striping: 4 workers pull downlink chunks concurrently when server has queued data.
@@ -1307,4 +1307,467 @@ func TestV302TelegramDC0RTTAndHydra16PassthroughShaper(t *testing.T) {
 	if !foundCF {
 		t.Fatalf("expected collectBypassNodeIPs() to include Cloudflare Anycast IP 188.114.96.3, got %v", bypassIPs)
 	}
+}
+
+func TestV303Hydra16PreDialRetryUsesFreshCookieNonce(t *testing.T) {
+	const edgeSecret = "hydra16-fresh-nonce-secret"
+	replay := NewPWP5NonceReplayCache(64, time.Minute)
+	var mu sync.Mutex
+	channels := make(map[[16]byte]PWP5HTTPCodecKeys)
+	var srvTxSeq atomic.Uint64
+	var syncCookies []string
+
+	mux := http.NewServeMux()
+	mux.HandleFunc(Hydra16HandshakePath, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(io.LimitReader(r.Body, 8192))
+		_, ephPub, initKey, sec, err := OpenPWP5SessionInit(nil, []string{edgeSecret}, replay, body, time.Now())
+		if err != nil {
+			http.Error(w, "unauth", http.StatusForbidden)
+			return
+		}
+		var ticket [PWP5ResumeTicketWireLen]byte
+		respWire, ikm, salt, _ := SealPWP5SessionResp(ephPub, initKey, sec, PWP5SessionRespFields{
+			Status: PWP5StatusOK, KeyType: "free", SessionID: 0x3030, ResumeTicket: ticket, PaddingScheme: "stop=8",
+		})
+		hk, _ := DerivePWP5HTTPKeys(ikm, salt)
+		mu.Lock()
+		channels[hk.ChannelID] = hk
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write(respWire)
+	})
+	mux.HandleFunc(Hydra16DefaultPath, func(w http.ResponseWriter, r *http.Request) {
+		ck, err := r.Cookie(Hydra16CookieName)
+		if err != nil || ck == nil {
+			http.Error(w, "missing cookie", http.StatusBadRequest)
+			return
+		}
+		raw, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(ck.Value))
+		if err != nil || len(raw) < 28 {
+			http.Error(w, "bad cookie", http.StatusBadRequest)
+			return
+		}
+		var chID [16]byte
+		var nonce [12]byte
+		copy(chID[:], raw[0:16])
+		copy(nonce[:], raw[16:28])
+		mu.Lock()
+		syncCookies = append(syncCookies, strings.TrimSpace(ck.Value))
+		hk, ok := channels[chID]
+		mu.Unlock()
+		if !ok {
+			http.Error(w, "gone", http.StatusGone)
+			return
+		}
+		reqBody, _ := io.ReadAll(io.LimitReader(r.Body, 64*1024))
+		var respBody []byte
+		if len(reqBody) > 0 {
+			frames, oErr := OpenPWP5HTTPBody(hk.C2SHeaderMaskKey, hk.C2SDataKey, nonce, reqBody)
+			if oErr != nil {
+				http.Error(w, "open body failed", http.StatusBadRequest)
+				return
+			}
+			respBody, _, _ = SealPWP5HTTPBody(hk.S2CHeaderMaskKey, hk.S2CDataKey, nonce, &srvTxSeq, frames, Hydra16DefaultSyncWireBytes)
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write(respBody)
+	})
+
+	ts := httptest.NewTLSServer(mux)
+	defer ts.Close()
+	liveAddr := ts.Listener.Addr().String()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	res, err := DialHydra16(ctx, Hydra16ClientConfig{
+		BaseURL:          ts.URL,
+		AnycastIPs:       []string{liveAddr},
+		SNI:              "ws.pixelstore.space",
+		EdgeSecret:       edgeSecret,
+		UUID:             "free",
+		HWID:             "hwid-v303-retry",
+		InsecureTestOnly: true,
+		Workers:          1,
+		DisablePreDial:   true,
+	})
+	if err != nil {
+		t.Fatalf("DialHydra16 failed: %v", err)
+	}
+	defer res.Carrier.Close()
+
+	// Inject a synthetic pre-dial socket that reads attempt #1's cookie and drops before HTTP response headers,
+	// forcing exchangeOnce to retry on a fresh socket with a distinct cookie nonce.
+	pipeCli, pipeSrv := net.Pipe()
+	firstCookieCh := make(chan string, 1)
+	go func() {
+		defer pipeSrv.Close()
+		_ = pipeSrv.SetReadDeadline(time.Now().Add(3 * time.Second))
+		req, rErr := http.ReadRequest(bufio.NewReader(pipeSrv))
+		if rErr == nil && req != nil {
+			if ck, cErr := req.Cookie(Hydra16CookieName); cErr == nil && ck != nil {
+				firstCookieCh <- strings.TrimSpace(ck.Value)
+				return
+			}
+		}
+		firstCookieCh <- ""
+	}()
+
+	res.Carrier.preDialCh <- hydra16PreDialConn{
+		conn:      pipeCli,
+		dialAddr:  liveAddr,
+		epoch:     res.Carrier.preDialEpoch.Load(),
+		createdAt: time.Now(),
+	}
+
+	wantPayload := []byte("v303-fresh-cookie-nonce-echo")
+	if err := res.Carrier.SendFrameRecord(ctx, wantPayload); err != nil {
+		t.Fatalf("SendFrameRecord: %v", err)
+	}
+	gotPayload, err := res.Carrier.RecvFrameRecord(ctx)
+	if err != nil {
+		t.Fatalf("RecvFrameRecord after pre-dial retry: %v", err)
+	}
+	if !bytes.Equal(gotPayload, wantPayload) {
+		t.Fatalf("echo mismatch: got=%q want=%q", string(gotPayload), string(wantPayload))
+	}
+
+	firstCookie := <-firstCookieCh
+	if firstCookie == "" {
+		t.Fatalf("expected attempt #1 over pre-dial conn to carry %s cookie", Hydra16CookieName)
+	}
+	mu.Lock()
+	var secondCookie string
+	if len(syncCookies) > 0 {
+		secondCookie = syncCookies[0]
+	}
+	mu.Unlock()
+	if secondCookie == "" {
+		t.Fatalf("expected server retry to receive %s cookie", Hydra16CookieName)
+	}
+	if firstCookie == secondCookie {
+		t.Fatalf("pre-dial retry reused identical cookie/nonce %q", firstCookie)
+	}
+	raw1, _ := base64.RawURLEncoding.DecodeString(firstCookie)
+	raw2, _ := base64.RawURLEncoding.DecodeString(secondCookie)
+	if len(raw1) < 28 || len(raw2) < 28 || bytes.Equal(raw1[16:28], raw2[16:28]) {
+		t.Fatalf("expected distinct 12B nonces on retry")
+	}
+}
+
+type v303RecordingHydraCarrier struct {
+	mu       sync.Mutex
+	sent     [][]byte
+	closedCh chan struct{}
+	once     sync.Once
+}
+
+func (c *v303RecordingHydraCarrier) SendFrameRecord(ctx context.Context, plainFrame []byte) error {
+	c.mu.Lock()
+	c.sent = append(c.sent, bytes.Clone(plainFrame))
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *v303RecordingHydraCarrier) RecvFrameRecord(ctx context.Context) ([]byte, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-c.closedCh:
+		return nil, io.EOF
+	}
+}
+
+func (c *v303RecordingHydraCarrier) IsReliableStream() bool { return false }
+func (c *v303RecordingHydraCarrier) Name() string           { return "hydra-16" }
+func (c *v303RecordingHydraCarrier) Close() error {
+	c.once.Do(func() { close(c.closedCh) })
+	return nil
+}
+
+func TestV303Hydra16BidirectionalCapAndCoalescedControl(t *testing.T) {
+	// 1. AckOnly and WinUpdate coalescing prevents ErrPWP5ControlOverflow under bursty control updates.
+	ps := NewPWP5PriorityScheduler(64 << 10)
+	for i := 1; i <= 700; i++ {
+		ok, err := ps.tryEnqueueNonBlocking(PWP5PrioControl, PWP5Frame{Type: PWP5FrameAckOnly, AckBase: uint64(i)})
+		if err != nil || !ok {
+			t.Fatalf("AckOnly enqueue #%d unexpected fail: ok=%v err=%v", i, ok, err)
+		}
+		var win [4]byte
+		binary.BigEndian.PutUint32(win[:], 1024)
+		ok, err = ps.tryEnqueueNonBlocking(PWP5PrioControl, PWP5Frame{Type: PWP5FrameWinUpdate, StreamID: 7, Payload: win[:]})
+		if err != nil || !ok {
+			t.Fatalf("WinUpdate enqueue #%d unexpected fail: ok=%v err=%v", i, ok, err)
+		}
+	}
+	f1, err := ps.Dequeue(context.Background())
+	if err != nil {
+		t.Fatalf("Dequeue #1: %v", err)
+	}
+	f2, err := ps.Dequeue(context.Background())
+	if err != nil {
+		t.Fatalf("Dequeue #2: %v", err)
+	}
+	var mergedWin uint32
+	for _, f := range []PWP5Frame{f1, f2} {
+		if f.Type == PWP5FrameWinUpdate && len(f.Payload) == 4 {
+			mergedWin = binary.BigEndian.Uint32(f.Payload)
+		}
+	}
+	if mergedWin != 700*1024 {
+		t.Fatalf("expected coalesced WinUpdate sum=%d, got=%d", 700*1024, mergedWin)
+	}
+
+	// 2. Bidirectional TSPU budget cap clamps S2C maxRespBytes when C2S payload is large.
+	ikm := bytes.Repeat([]byte{0x11}, 32)
+	salt := bytes.Repeat([]byte{0x22}, 16)
+	hk, err := DerivePWP5HTTPKeys(ikm, salt)
+	if err != nil {
+		t.Fatalf("DerivePWP5HTTPKeys: %v", err)
+	}
+	c := newHydra16CarrierBase(Hydra16ClientConfig{SNI: "ws.pixelstore.space", AnycastIPs: []string{"127.0.0.1:443"}}, hk)
+	defer c.closeTransportsOnly()
+
+	decodeReqCookieMaxBytes := func(req *http.Request) uint32 {
+		ck, err := req.Cookie(Hydra16CookieName)
+		if err != nil {
+			t.Fatalf("missing cookie: %v", err)
+		}
+		raw, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(ck.Value))
+		if err != nil || len(raw) < 28 {
+			t.Fatalf("invalid cookie encoding: err=%v len=%d", err, len(raw))
+		}
+		aead, err := chacha20poly1305.New(hk.ChannelCookieKey[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		plain, err := aead.Open(nil, raw[16:28], raw[28:], raw[0:16])
+		if err != nil || len(plain) != 9 {
+			t.Fatalf("cookie decrypt failed: %v", err)
+		}
+		return binary.BigEndian.Uint32(plain[1:5])
+	}
+
+	reqBig, _, _, err := c.sealAndBuildReq(context.Background(), "https://ws.pixelstore.space/api/v5/c/sync", hydra16OpSync, 8192, [][]byte{bytes.Repeat([]byte("U"), 3600)}, 8192)
+	if err != nil {
+		t.Fatalf("sealAndBuildReq big: %v", err)
+	}
+	if gotMax := decodeReqCookieMaxBytes(reqBig); gotMax > 1024 {
+		t.Fatalf("expected >3500B uplink to clamp S2C maxBytes <= 1024, got %d", gotMax)
+	}
+
+	reqMid, _, _, err := c.sealAndBuildReq(context.Background(), "https://ws.pixelstore.space/api/v5/c/sync", hydra16OpSync, 8192, [][]byte{bytes.Repeat([]byte("M"), 1600)}, 8192)
+	if err != nil {
+		t.Fatalf("sealAndBuildReq mid: %v", err)
+	}
+	if gotMax := decodeReqCookieMaxBytes(reqMid); gotMax > 3072 {
+		t.Fatalf("expected >1536B uplink to clamp S2C maxBytes <= 3072, got %d", gotMax)
+	}
+
+	// 3. PWP5Stream.Write caps chunk payload to <= 4096 bytes over Hydra-16 carrier.
+	rec := &v303RecordingHydraCarrier{closedCh: make(chan struct{})}
+	dyn := NewDynamicShaper(DefaultPaddingScheme())
+	dyn.SetPassthrough(true)
+	sess := NewPWP5Session(context.Background(), rec, PWP5SessionConfig{
+		SessionID:      0x3033,
+		IsServer:       false,
+		Shaper:         dyn,
+		MaxReplayBytes: PWP5DefaultClientReplayBytes,
+		MaxQueueBytes:  PWP5DefaultClientQueueBytes,
+	})
+	defer sess.Close()
+
+	st, err := sess.OpenStream(context.Background(), "generativelanguage.googleapis.com:443", nil)
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	defer st.Close()
+	if n, err := st.Write(bytes.Repeat([]byte("D"), 10*1024)); err != nil || n != 10*1024 {
+		t.Fatalf("st.Write 10KB: n=%d err=%v", n, err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		rec.mu.Lock()
+		totalData := 0
+		for _, raw := range rec.sent {
+			if f, ferr := UnmarshalPWP5Frame(raw); ferr == nil && f.Type == PWP5FrameData {
+				if len(f.Payload) > 4096 {
+					rec.mu.Unlock()
+					t.Fatalf("PWP5FrameData payload %d > 4096 cap over hydra-16", len(f.Payload))
+				}
+				totalData += len(f.Payload)
+			}
+		}
+		rec.mu.Unlock()
+		if totalData == 10*1024 {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for 10KB chunked DATA frames")
+}
+
+func TestV303DualIsolatedPWP5SessionsAndRoleSingleflight(t *testing.T) {
+	// Part 1: AI & realtime Telegram stay on primary PWP-5 slot while non-realtime media routes to isolated Bulk slot.
+	const edgeSecret = "v303-dual-slot-secret"
+	replay := NewPWP5NonceReplayCache(64, time.Minute)
+	var mu sync.Mutex
+	var nextSID atomic.Uint64
+	nextSID.Store(0x4000)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc(Hydra16HandshakePath, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(io.LimitReader(r.Body, 8192))
+		_, ephPub, initKey, sec, err := OpenPWP5SessionInit(nil, []string{edgeSecret}, replay, body, time.Now())
+		if err != nil {
+			http.Error(w, "unauth", http.StatusForbidden)
+			return
+		}
+		var ticket [PWP5ResumeTicketWireLen]byte
+		sid := nextSID.Add(1)
+		respWire, _, _, _ := SealPWP5SessionResp(ephPub, initKey, sec, PWP5SessionRespFields{
+			Status: PWP5StatusOK, KeyType: "paid", SessionID: sid, ResumeTicket: ticket, PaddingScheme: "stop=8",
+		})
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write(respWire)
+	})
+	mux.HandleFunc(Hydra16DefaultPath, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.WriteHeader(http.StatusOK)
+	})
+
+	ts := httptest.NewTLSServer(mux)
+	defer func() {
+		ts.CloseClientConnections()
+		ts.Close()
+	}()
+	_, portStr, err := net.SplitHostPort(ts.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tsPort, _ := strconv.Atoi(portStr)
+
+	cfg := DefaultEngineConfig()
+	cfg.ClientUUID = "paid-user-uuid"
+	cfg.Nodes = []NodeConfig{
+		{
+			Name:    "Mock-Hydra16-Dual",
+			Host:    "127.0.0.1",
+			Port:    tsPort,
+			SNI:     "127.0.0.1",
+			Secret:  edgeSecret,
+			TLS:     true,
+			Mux:     false,
+			PWP5:    true,
+			Hydra16: Hydra16DefaultPath,
+			Roles:   []string{"ai", "media"},
+		},
+	}
+	cfg.ActiveNode = cfg.Nodes[0]
+	cfg.RebuildEffectiveRules()
+
+	mgr := NewMuxManager(cfg, nil)
+	mgr.mu.Lock()
+	mgr.insecureTest = true
+	mgr.mu.Unlock()
+	defer mgr.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+
+	stAI, _, err := mgr.OpenStreamWithPayload(ctx, "ai", "generativelanguage.googleapis.com", 443, []byte("AI_HELLO"))
+	if err != nil {
+		t.Fatalf("OpenStream AI: %v", err)
+	}
+	defer stAI.Close()
+
+	stTG, _, err := mgr.OpenStreamWithPayload(ctx, "media", "api.telegram.org", 443, []byte("TG_HELLO"))
+	if err != nil {
+		t.Fatalf("OpenStream Telegram: %v", err)
+	}
+	defer stTG.Close()
+
+	if bulkSess, _ := mgr.ActivePWP5BulkSession(); bulkSess != nil {
+		t.Fatalf("realtime Telegram target should stay on primary AI PWP-5 slot, not bulk slot")
+	}
+
+	stBulk, _, err := mgr.OpenStreamWithPayload(ctx, "media", "youtube.com", 443, []byte("YT_HELLO"))
+	if err != nil {
+		t.Fatalf("OpenStream Bulk: %v", err)
+	}
+	defer stBulk.Close()
+
+	aiSess, _ := mgr.ActivePWP5Session()
+	bulkSess, _ := mgr.ActivePWP5BulkSession()
+	if aiSess == nil || bulkSess == nil {
+		t.Fatalf("expected both AI (%v) and Bulk (%v) PWP-5 sessions active", aiSess != nil, bulkSess != nil)
+	}
+	if aiSess.SessionID() == bulkSess.SessionID() {
+		t.Fatalf("expected distinct SessionIDs for AI and Bulk isolation, both got %x", aiSess.SessionID())
+	}
+	if gotAI := aiSess.ActiveStreamCount(); gotAI != 2 {
+		t.Fatalf("expected 2 streams on AI slot (Gemini+Telegram), got %d", gotAI)
+	}
+	if gotBulk := bulkSess.ActiveStreamCount(); gotBulk != 1 {
+		t.Fatalf("expected 1 stream on Bulk slot (YouTube), got %d", gotBulk)
+	}
+	if total := mgr.Snapshot().MuxStreams; total != 3 {
+		t.Fatalf("expected Snapshot().MuxStreams == 3 across both slots, got %d", total)
+	}
+
+	// Part 2: Per-role singleflight deduplicates concurrent getOrConnectRole dial storms to 1 call.
+	cfgSF := DefaultEngineConfig()
+	cfgSF.Nodes = []NodeConfig{
+		{Name: "WS-Singleflight", Host: "127.0.0.1", Port: 443, Secret: "sf-sec", Mux: true, Roles: []string{"media"}},
+	}
+	cfgSF.ActiveNode = cfgSF.Nodes[0]
+	mgrSF := NewMuxManager(cfgSF, nil)
+	defer mgrSF.Close()
+
+	var dialCalls atomic.Int32
+	var srvMu sync.Mutex
+	var srvConns []net.Conn
+	defer func() {
+		srvMu.Lock()
+		for _, c := range srvConns {
+			_ = c.Close()
+		}
+		srvMu.Unlock()
+	}()
+	mgrSF.mu.Lock()
+	mgrSF.dialNodeOverride = func(ctx context.Context, node NodeConfig, forcePWP3 bool) (*ClientMuxSession, string, error) {
+		dialCalls.Add(1)
+		time.Sleep(40 * time.Millisecond)
+		pCli, pSrv := net.Pipe()
+		mat, _ := DerivePWP4KeyMaterial("sf-sec", "c1", "s1")
+		cTx, _ := newPWP4Cipher(mat[0:32], mat[64:80])
+		cRx, _ := newPWP4Cipher(mat[32:64], mat[80:96])
+		srvMu.Lock()
+		srvConns = append(srvConns, pSrv)
+		srvMu.Unlock()
+		return NewClientMuxSession(pCli, bufio.NewReader(pCli), &pwp4ClientCodec{rx: cRx, tx: cTx}, node, LicenseMetadata{Proto: "PWP-4", Tier: "paid"}), "HelloChrome_Auto", nil
+	}
+	mgrSF.mu.Unlock()
+
+	const nWaiters = 8
+	var wg sync.WaitGroup
+	results := make([]*ClientMuxSession, nWaiters)
+	errs := make([]error, nWaiters)
+	for i := 0; i < nWaiters; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			results[idx], errs[idx] = mgrSF.getOrConnectRole(ctx, "media")
+		}(i)
+	}
+	wg.Wait()
+
+	if calls := dialCalls.Load(); calls != 1 {
+		t.Fatalf("expected role singleflight to perform 1 dial for %d concurrent callers, got %d", nWaiters, calls)
+	}
+	for i := 0; i < nWaiters; i++ {
+		if errs[i] != nil || results[i] == nil || results[i] != results[0] {
+			t.Fatalf("caller %d mismatch: sess=%p (want %p) err=%v", i, results[i], results[0], errs[i])
+		}
+	}
+	_ = mu
 }

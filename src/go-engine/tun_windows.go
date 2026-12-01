@@ -128,6 +128,8 @@ func (c *TUNController) Status() TUNStatusSnapshot {
 	c.statusMu.RLock()
 	st := c.statusText
 	lastErr := c.lastErrText
+	alias := c.tunAlias
+	proc := c.processor
 	c.statusMu.RUnlock()
 
 	snap := TUNStatusSnapshot{
@@ -137,13 +139,13 @@ func (c *TUNController) Status() TUNStatusSnapshot {
 		AdapterName: TUNAdapterName,
 		LastError:   lastErr,
 	}
-	if c.tunAlias != "" {
-		snap.AdapterName = c.tunAlias
+	if alias != "" {
+		snap.AdapterName = alias
 	}
-	if c.processor != nil {
-		snap.FakeIPEntries = c.processor.FakeIPCount()
-		snap.UDPFlows = c.processor.UDPFlowCount()
-		snap.TCPFlows = c.processor.TCPFlowCount()
+	if proc != nil {
+		snap.FakeIPEntries = proc.FakeIPCount()
+		snap.UDPFlows = proc.UDPFlowCount()
+		snap.TCPFlows = proc.TCPFlowCount()
 	}
 	return snap
 }
@@ -269,11 +271,13 @@ func (c *TUNController) Start() error {
 		return err
 	}
 	c.tunIfIndex = tunIdx
+	c.statusMu.Lock()
 	if alias, aErr := luidToInterfaceAlias(luid); aErr == nil && alias != "" {
 		c.tunAlias = alias
 	} else {
 		c.tunAlias = TUNAdapterName
 	}
+	c.statusMu.Unlock()
 
 	sess, _, lastErr := wt.startSession.Call(adapter, uintptr(wintunRingCapacity))
 	if sess == 0 {
@@ -308,11 +312,14 @@ func (c *TUNController) Start() error {
 	c.tcpRelayLn = relayLn
 
 	c.ctx, c.cancel = context.WithCancel(context.Background())
-	c.processor = NewTUNPacketProcessor(c.opts, net.ParseIP(TUNAdapterIPStr), relayPort, c.writeWintunPacket)
-	c.processor.SetRelayHandlesTCPRadar(true)
+	proc := NewTUNPacketProcessor(c.opts, net.ParseIP(TUNAdapterIPStr), relayPort, c.writeWintunPacket)
+	proc.SetRelayHandlesTCPRadar(true)
+	c.statusMu.Lock()
+	c.processor = proc
+	c.statusMu.Unlock()
 	// Active must be true when PhysicalDialControl is called for direct sockets.
 	c.active.Store(true)
-	c.processor.SetDirectDialControl(c.PhysicalDialControl())
+	proc.SetDirectDialControl(c.PhysicalDialControl())
 
 	// Install /32 bypass routes via physical NIC BEFORE adding 0.0.0.0/1 + 128.0.0.0/1 TUN routes.
 	bypassIPs := c.collectBypassIPv4s()
@@ -407,9 +414,12 @@ func (c *TUNController) teardownLocked() {
 		_ = windows.CloseHandle(c.stopEvent)
 		c.stopEvent = 0
 	}
-	if c.processor != nil {
-		c.processor.Close()
-		c.processor = nil
+	c.statusMu.Lock()
+	proc := c.processor
+	c.processor = nil
+	c.statusMu.Unlock()
+	if proc != nil {
+		proc.Close()
 	}
 	c.tunLuid = 0
 	c.tunIfIndex = 0

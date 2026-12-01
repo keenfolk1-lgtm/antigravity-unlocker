@@ -492,6 +492,12 @@ func extractPWP4Salt(setCookies []string) string {
 	return ""
 }
 
+type roleDialCall struct {
+	done chan struct{}
+	sess *ClientMuxSession
+	err  error
+}
+
 // MuxManager manages role-based active mux sessions (ai / media), pre-warmed standby,
 // zero-drop hot failover (<150ms), v1.9 PWP-3 seamless fallback, and Instant Wake recovery.
 type MuxManager struct {
@@ -550,13 +556,21 @@ type MuxManager struct {
 	allNodesFailedCh chan struct{}
 
 	// PWP-5 carrier-independent session lifecycle & Live X-Ray event stream (v3.0).
-	eventBus      *XRayEventBus
-	pwp5DialMu    sync.Mutex
-	pwp5Mu        sync.Mutex
-	pwp5Sess      *PWP5Session
-	pwp5Hydra     *Hydra16ClientCarrier
-	pwp5Label     string
-	pwp5Migrating atomic.Bool
+	eventBus             *XRayEventBus
+	roleDialMu           sync.Mutex
+	roleDialInflight     map[string]*roleDialCall
+	pwp5DialMu           sync.Mutex
+	pwp5Mu               sync.Mutex
+	pwp5Sess             *PWP5Session
+	pwp5Hydra            *Hydra16ClientCarrier
+	pwp5Label            string
+	pwp5Migrating        atomic.Bool
+	pwp5BulkDialMu       sync.Mutex
+	pwp5BulkSess         *PWP5Session
+	pwp5BulkHydra        *Hydra16ClientCarrier
+	pwp5BulkLabel        string
+	pwp5BulkMigrating    atomic.Bool
+	pwp5BulkLastUsedNano atomic.Int64
 }
 
 // NodeProbeStatus reports cached status for /__pixelcore/telemetry and X-Ray.
@@ -581,6 +595,7 @@ func NewMuxManager(cfg *EngineConfig, resolver *DohResolver) *MuxManager {
 		resolver:         resolver,
 		autoTuner:        NewDPIAutoTuner(""),
 		sessions:         make(map[string]*ClientMuxSession),
+		roleDialInflight: make(map[string]*roleDialCall),
 		nodeStatuses:     make(map[string]NodeProbeStatus),
 		wsVerifiedIPs:    make(map[string]wsCleanEndpoint),
 		cf16KBClamped:    make(map[string]time.Time),
@@ -718,9 +733,12 @@ func (m *MuxManager) WarmConnect(ctx context.Context) error {
 	m.mu.Unlock()
 
 	if override == nil && m.shouldPreferPWP5Primary(cfg) {
-		allowHydra := m.isNetwork16KBClamped(m.currentNetFingerprint()) || !hasLegacyMuxConfigured(cfg)
-		if _, _, err := m.getOrConnectPWP5SessionWithMode(ctx, "ai", allowHydra); err == nil {
+		clamped16 := m.isNetwork16KBClamped(m.currentNetFingerprint())
+		allowHydra := clamped16 || !hasLegacyMuxConfigured(cfg)
+		if _, _, p5Err := m.getOrConnectPWP5SessionWithMode(ctx, "ai", allowHydra); p5Err == nil {
 			return nil
+		} else if allowHydra && clamped16 {
+			return p5Err
 		}
 	}
 
@@ -818,9 +836,15 @@ func (m *MuxManager) OpenStreamWithPayload(ctx context.Context, role, targetHost
 				return conn, nodeUsed, nil
 			}
 		} else if override == nil {
-			allowHydra := m.ActivePWP5SessionOnlyCheck() || m.isNetwork16KBClamped(m.currentNetFingerprint()) || !hasLegacyMuxConfigured(cfg)
-			if conn, nodeUsed, _, handled := m.openPWP5StreamIfEnabled(ctx, role, targetHost, targetPort, initialData, allowHydra); handled && conn != nil {
+			clamped16 := m.isNetwork16KBClamped(m.currentNetFingerprint())
+			allowHydra := m.ActivePWP5SessionOnlyCheck() || clamped16 || !hasLegacyMuxConfigured(cfg)
+			if conn, nodeUsed, p5Err, handled := m.openPWP5StreamIfEnabled(ctx, role, targetHost, targetPort, initialData, allowHydra); handled && conn != nil {
 				return conn, nodeUsed, nil
+			} else if clamped16 {
+				if p5Err == nil {
+					p5Err = errors.New("hydra-16 stream unavailable on 16kb-clamped network")
+				}
+				return nil, nodeUsed, p5Err
 			}
 		}
 	}
@@ -1582,6 +1606,80 @@ func (m *MuxManager) getOrConnectRole(ctx context.Context, role string) (*Client
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
+
+	m.roleDialMu.Lock()
+	m.mu.Lock()
+	if cur := m.sessions[role]; cur != nil && !cur.IsClosed() {
+		m.mu.Unlock()
+		m.roleDialMu.Unlock()
+		return cur, nil
+	}
+	if role != "ai" {
+		if aiSess := m.sessions["ai"]; aiSess != nil && !aiSess.IsClosed() && aiSess.Node().HasRole(role) {
+			m.sessions[role] = aiSess
+			m.mu.Unlock()
+			m.roleDialMu.Unlock()
+			return aiSess, nil
+		}
+	}
+	pwp5Conf := hasPWP5Configured(m.cfg)
+	candidates = m.selectCandidateNodesLocked(role)
+	gen = m.connectGen.Load()
+	m.mu.Unlock()
+
+	if len(candidates) == 0 {
+		m.roleDialMu.Unlock()
+		return nil, errors.New("no upstream nodes configured")
+	}
+
+	call := m.roleDialInflight[role]
+	if call == nil {
+		call = &roleDialCall{done: make(chan struct{})}
+		m.roleDialInflight[role] = call
+		m.roleDialMu.Unlock()
+
+		baseCtx := m.stopCtx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		dialTimeout := 15 * time.Second
+		if pwp5Conf {
+			dialTimeout = 10 * time.Second
+		}
+		dialCtx, dialCancel := context.WithTimeout(baseCtx, dialTimeout)
+		go func(c *roleDialCall, cands []NodeConfig, g uint64) {
+			defer dialCancel()
+			defer func() {
+				m.roleDialMu.Lock()
+				if m.roleDialInflight[role] == c {
+					delete(m.roleDialInflight, role)
+				}
+				m.roleDialMu.Unlock()
+				close(c.done)
+			}()
+			c.sess, c.err = m.dialRoleSlow(dialCtx, role, g, cands)
+		}(call, candidates, gen)
+	} else {
+		m.roleDialMu.Unlock()
+	}
+
+	select {
+	case <-m.stopCh:
+		return nil, errors.New("mux manager closed")
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-call.done:
+		if call.err == nil && call.sess != nil {
+			return call.sess, nil
+		}
+		if call.err != nil {
+			return nil, call.err
+		}
+		return nil, errors.New("mux dial failed")
+	}
+}
+
+func (m *MuxManager) dialRoleSlow(ctx context.Context, role string, gen uint64, candidates []NodeConfig) (*ClientMuxSession, error) {
 	if len(candidates) == 1 {
 		return m.dialSequentialCandidates(ctx, role, gen, candidates, nil, nil)
 	}
@@ -2726,6 +2824,12 @@ type MuxManagerSnapshot struct {
 	MediaPoolConns     int
 	LastLicenseError   string
 	LastConnectError   string
+	Clamped16KB        bool
+	Hydra16Resumptions int64
+	Hydra16Handshakes  int64
+	Hydra16PreDialHits int64
+	Hydra16Errs        int64
+	Hydra16Unclamped   bool
 	Nodes              []NodeProbeStatus
 }
 
@@ -2743,6 +2847,7 @@ func (m *MuxManager) Snapshot() MuxManagerSnapshot {
 		ClockOffsetSec:   m.clockOffset.Load(),
 		LastLicenseError: m.lastLicenseErr,
 		LastConnectError: m.lastConnectErr,
+		Clamped16KB:      m.isNetwork16KBClampedLocked(m.currentNetFingerprint()),
 	}
 	if m.autoTuner != nil {
 		snap.DPIStrategy = m.autoTuner.ActiveStrategy()
@@ -2751,17 +2856,48 @@ func (m *MuxManager) Snapshot() MuxManagerSnapshot {
 	if m.resolver != nil {
 		snap.DoHUpstream = m.resolver.ActiveUpstream()
 	}
-	if p5, p5Label := m.ActivePWP5Session(); p5 != nil {
-		tx5, rx5, _, rtt5 := p5.Stats()
+	m.pwp5Mu.Lock()
+	hydraAI := m.pwp5Hydra
+	hydraBulk := m.pwp5BulkHydra
+	m.pwp5Mu.Unlock()
+	for _, hc := range []*Hydra16ClientCarrier{hydraAI, hydraBulk} {
+		if hc == nil {
+			continue
+		}
+		st := hc.Stats()
+		snap.Hydra16Resumptions += st.TLSResumptions
+		snap.Hydra16Handshakes += st.TLSHandshakes
+		snap.Hydra16PreDialHits += st.PreDialHits
+		snap.Hydra16Errs += st.ConsecutiveErrs
+		if st.UnclampedH2Mode {
+			snap.Hydra16Unclamped = true
+		}
+	}
+
+	aiSess, aiLabel := m.ActivePWP5Session()
+	bulkSess, bulkLabel := m.ActivePWP5BulkSession()
+	if aiSess != nil || bulkSess != nil {
 		snap.Connected = true
-		snap.Protocol = "PWP-5/" + p5.ActiveCarrierName()
-		snap.ActiveNode = p5Label
-		snap.License = LicenseMetadata{Proto: "PWP-5", Tier: p5.Role()}
-		snap.MuxStreams += p5.ActiveStreamCount()
-		snap.BytesUp += int64(tx5)
-		snap.BytesDown += int64(rx5)
-		if rtt5 > 0 {
-			snap.PingMs = rtt5.Milliseconds()
+		dispSess := aiSess
+		dispLabel := aiLabel
+		if dispSess == nil {
+			dispSess = bulkSess
+			dispLabel = bulkLabel
+		}
+		snap.Protocol = "PWP-5/" + dispSess.ActiveCarrierName()
+		snap.ActiveNode = dispLabel
+		snap.License = LicenseMetadata{Proto: "PWP-5", Tier: dispSess.Role()}
+		for _, p5 := range []*PWP5Session{aiSess, bulkSess} {
+			if p5 == nil {
+				continue
+			}
+			tx5, rx5, _, rtt5 := p5.Stats()
+			snap.MuxStreams += p5.ActiveStreamCount()
+			snap.BytesUp += int64(tx5)
+			snap.BytesDown += int64(rx5)
+			if snap.PingMs == 0 && rtt5 > 0 {
+				snap.PingMs = rtt5.Milliseconds()
+			}
 		}
 	} else if s := m.sessions["ai"]; s != nil && !s.IsClosed() {
 		snap.Connected = true
@@ -2896,8 +3032,31 @@ func (m *MuxManager) standbyMaintenanceLoop() {
 		case <-m.stopCh:
 			return
 		case <-ticker.C:
-			if p5, _ := m.ActivePWP5Session(); p5 != nil {
-				_ = p5.SendPing()
+			aiSess, _ := m.ActivePWP5Session()
+			bulkSess, _ := m.ActivePWP5BulkSession()
+			if aiSess != nil || bulkSess != nil {
+				now := time.Now()
+				if aiSess != nil && aiSess.ActiveStreamCount() > 0 {
+					_, _, lastRx, _ := aiSess.Stats()
+					if !lastRx.IsZero() && now.Sub(lastRx) > 25*time.Second && aiSess.OldestUnackedAge(now) > 15*time.Second {
+						go m.migratePWP5SessionForSlot(aiSess, nil, "ai", false, errors.New("proactive stall watchdog: rx>25s unacked>15s"))
+					} else {
+						_ = aiSess.SendPing()
+					}
+				}
+				if bulkSess != nil {
+					if bulkSess.ActiveStreamCount() > 0 {
+						m.pwp5BulkLastUsedNano.Store(now.UnixNano())
+						_, _, lastRx, _ := bulkSess.Stats()
+						if !lastRx.IsZero() && now.Sub(lastRx) > 25*time.Second && bulkSess.OldestUnackedAge(now) > 15*time.Second {
+							go m.migratePWP5SessionForSlot(bulkSess, nil, "media", true, errors.New("proactive bulk stall watchdog"))
+						} else {
+							_ = bulkSess.SendPing()
+						}
+					} else if lastUsed := m.pwp5BulkLastUsedNano.Load(); lastUsed > 0 && now.Sub(time.Unix(0, lastUsed)) > 3*time.Minute {
+						m.closePWP5BulkSession()
+					}
+				}
 				continue
 			}
 			m.mu.Lock()

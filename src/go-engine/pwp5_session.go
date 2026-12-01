@@ -21,7 +21,7 @@ const (
 	PWP5DefaultServerReplayBytes = 2 << 20 // 2 MiB server SACK replay ceiling
 	PWP5DefaultClientQueueBytes  = 2 << 20 // 2 MiB client TX QoS byte ceiling
 	PWP5DefaultServerQueueBytes  = 1 << 20 // 1 MiB server TX QoS byte ceiling
-	PWP5MaxControlQueueFrames    = 128     // hard anti-OOM/DoS ceiling on PrioControl lane
+	PWP5MaxControlQueueFrames    = 512     // hard anti-OOM/DoS ceiling on PrioControl lane
 	PWP5MaxOutOfOrderFrames      = 512
 	PWP5MaxOutOfOrderBytes       = 2 << 20
 	PWP5DefaultInitialRTO        = 600 * time.Millisecond
@@ -197,6 +197,43 @@ func (ps *PWP5PriorityScheduler) Enqueue(ctx context.Context, f PWP5Frame, isAI,
 	return ps.enqueueWith(ctx, nil, time.Time{}, ClassifyPWP5Frame(f, isAI, isBulk), f)
 }
 
+func (ps *PWP5PriorityScheduler) coalesceControlLocked(f PWP5Frame) bool {
+	lane := ps.lanes[PWP5PrioControl]
+	if len(lane) == 0 {
+		return false
+	}
+	switch f.Type {
+	case PWP5FrameAckOnly:
+		for i := len(lane) - 1; i >= 0; i-- {
+			if lane[i].frame.Type == PWP5FrameAckOnly {
+				lane[i].frame = f
+				return true
+			}
+		}
+	case PWP5FrameWinUpdate:
+		if len(f.Payload) < 4 {
+			return false
+		}
+		add := uint64(binary.BigEndian.Uint32(f.Payload[0:4]))
+		for i := len(lane) - 1; i >= 0; i-- {
+			if lane[i].frame.Type == PWP5FrameWinUpdate &&
+				lane[i].frame.StreamID == f.StreamID &&
+				len(lane[i].frame.Payload) >= 4 {
+				cur := uint64(binary.BigEndian.Uint32(lane[i].frame.Payload[0:4]))
+				sum := cur + add
+				if sum > 0xffffffff {
+					sum = 0xffffffff
+				}
+				merged := make([]byte, 4)
+				binary.BigEndian.PutUint32(merged, uint32(sum))
+				lane[i].frame.Payload = merged
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (ps *PWP5PriorityScheduler) tryEnqueueNonBlocking(prio PWP5PriorityClass, f PWP5Frame) (ok bool, err error) {
 	needBytes := pwp5FrameWireFootprint(f)
 	ps.mu.Lock()
@@ -205,6 +242,11 @@ func (ps *PWP5PriorityScheduler) tryEnqueueNonBlocking(prio PWP5PriorityClass, f
 		return false, ErrPWP5QueueClosed
 	}
 	if prio == PWP5PrioControl {
+		if ps.coalesceControlLocked(f) {
+			ps.mu.Unlock()
+			signalPWP5NonBlocking(ps.notEmpty)
+			return true, nil
+		}
 		if len(ps.lanes[PWP5PrioControl]) >= ps.maxControl || ps.totalBytes+needBytes > ps.maxBytes+(256<<10) {
 			ps.mu.Unlock()
 			return false, ErrPWP5ControlOverflow
@@ -239,6 +281,11 @@ func (ps *PWP5PriorityScheduler) enqueueWith(
 			return ErrPWP5QueueClosed
 		}
 		if prio == PWP5PrioControl {
+			if ps.coalesceControlLocked(f) {
+				ps.mu.Unlock()
+				signalPWP5NonBlocking(ps.notEmpty)
+				return nil
+			}
 			if len(ps.lanes[PWP5PrioControl]) >= ps.maxControl {
 				ps.mu.Unlock()
 				return ErrPWP5ControlOverflow
@@ -613,6 +660,12 @@ func (re *pwp5Reliability) OutOfOrderGapAge(now time.Time) time.Duration {
 	return now.Sub(re.rxGapSince)
 }
 
+func (re *pwp5Reliability) RxContiguous() uint64 {
+	re.mu.Lock()
+	defer re.mu.Unlock()
+	return re.rxContiguous
+}
+
 func (re *pwp5Reliability) computeSackMaskLocked() uint64 {
 	var mask uint64
 	for i := uint64(0); i < 64; i++ {
@@ -687,7 +740,8 @@ func (re *pwp5Reliability) ProcessPeerAckAt(peerAckBase, peerSackMask uint64, no
 			continue
 		}
 
-		if highestAcked > seq && highestAcked-seq >= 6 && !ent.fastRetrans {
+		if highestAcked > seq && highestAcked-seq >= 8 && !ent.fastRetrans &&
+			(now.IsZero() || ent.sentAt.IsZero() || now.Sub(ent.sentAt) >= 250*time.Millisecond) {
 			ent.fastRetrans = true
 			re.fastQueue = append(re.fastQueue, seq)
 		}
@@ -1130,7 +1184,11 @@ func (s *PWP5Stream) Write(p []byte) (int, error) {
 	rem := p
 
 	for len(rem) > 0 {
-		chunkMax := min(len(rem), PWP5MaxFramePayload)
+		maxChunk := PWP5MaxFramePayload
+		if s.sess.ActiveCarrierName() == "hydra-16" {
+			maxChunk = 4096
+		}
+		chunkMax := min(len(rem), maxChunk)
 		stepBuf := rem[:chunkMax]
 
 		s.txMu.Lock()
@@ -1664,7 +1722,7 @@ func (s *PWP5Session) txLoop() {
 				if err2 := c2.SendFrameRecord(s.ctx, wire); err2 == nil {
 					s.txBytes.Add(uint64(len(wire)))
 				}
-			} else if !isClosed && c2 == c && gen2 == gen && c.IsReliableStream() && s.ctx.Err() == nil {
+			} else if !isClosed && c2 == c && gen2 == gen && (c.IsReliableStream() || errors.Is(err, io.ErrClosedPipe)) && s.ctx.Err() == nil {
 				_ = c.Close()
 				s.notifyCarrierErr(c, gen, err)
 			}
@@ -1678,6 +1736,8 @@ func (s *PWP5Session) maintenanceLoop() {
 	defer ticker.Stop()
 
 	var lastGapMigrateAt time.Time
+	var lastGapContig uint64
+	gapMigrateCooldown := 5 * time.Second
 
 	for {
 		select {
@@ -1693,26 +1753,41 @@ func (s *PWP5Session) maintenanceLoop() {
 			reliable := c.IsReliableStream()
 			if !reliable {
 				due := s.reliability.CollectDueRetransmissions(now)
-				for _, f := range due {
-					_ = s.enqueueFrame(f, true, false)
+				if len(due) > 8 {
+					due = due[:8]
 				}
-				// Self-heal missing S2C frames even against v3.0.0 servers whose Hydra-16 carrier
-				// did not run server-side RTO retransmission: PWP5FrameMigrate prompts immediate
-				// replay of only the peer's unacked frames (AckBase/SackMask are stamped on send).
+				for _, f := range due {
+					_, _ = s.scheduler.tryEnqueueNonBlocking(ClassifyPWP5Frame(f, true, false), f)
+				}
+				// Self-heal missing S2C frames even against v3.0.0 servers without blocking or flooding:
+				// gate behind >=4.5s stalled gap, healthy TX queue, and exponential cooldown (5s->10s->20s->30s).
 				if !s.cfg.IsServer {
-					if gapAge := s.reliability.OutOfOrderGapAge(now); gapAge >= 900*time.Millisecond &&
-						(lastGapMigrateAt.IsZero() || now.Sub(lastGapMigrateAt) >= 1200*time.Millisecond) {
-						lastGapMigrateAt = now
-						_ = s.enqueueFrame(PWP5Frame{Type: PWP5FrameMigrate}, false, false)
+					contig := s.reliability.RxContiguous()
+					if contig != lastGapContig {
+						lastGapContig = contig
+						gapMigrateCooldown = 5 * time.Second
+					}
+					_, queuedBytes, _ := s.scheduler.Stats()
+					if queuedBytes <= s.cfg.MaxQueueBytes/2 {
+						if gapAge := s.reliability.OutOfOrderGapAge(now); gapAge >= 4500*time.Millisecond &&
+							(lastGapMigrateAt.IsZero() || now.Sub(lastGapMigrateAt) >= gapMigrateCooldown) {
+							if ok, _ := s.scheduler.tryEnqueueNonBlocking(PWP5PrioControl, PWP5Frame{Type: PWP5FrameMigrate}); ok {
+								lastGapMigrateAt = now
+								gapMigrateCooldown *= 2
+								if gapMigrateCooldown > 30*time.Second {
+									gapMigrateCooldown = 30 * time.Second
+								}
+							}
+						}
 					}
 				}
 				ackAge, hasGap, dirty := s.reliability.PendingAckAge(now)
 				if dirty && (hasGap || ackAge >= 120*time.Millisecond) {
 					_, _, _ = s.reliability.AckState()
-					_ = s.enqueueFrame(PWP5Frame{Type: PWP5FrameAckOnly}, false, false)
+					_, _ = s.scheduler.tryEnqueueNonBlocking(PWP5PrioControl, PWP5Frame{Type: PWP5FrameAckOnly})
 				}
 			} else if _, _, dirty := s.reliability.AckState(); dirty {
-				_ = s.enqueueFrame(PWP5Frame{Type: PWP5FrameAckOnly}, false, false)
+				_, _ = s.scheduler.tryEnqueueNonBlocking(PWP5PrioControl, PWP5Frame{Type: PWP5FrameAckOnly})
 			}
 		}
 	}
@@ -1974,7 +2049,7 @@ func (s *PWP5Session) enqueueFrame(f PWP5Frame, isAI, isBulk bool) error {
 func (s *PWP5Session) enqueueStreamFrame(abortCh <-chan struct{}, deadline time.Time, f PWP5Frame, isAI, isBulk bool) error {
 	prio := ClassifyPWP5Frame(f, isAI, isBulk)
 	err := s.scheduler.enqueueWith(s.ctx, abortCh, deadline, prio, f)
-	if errors.Is(err, ErrPWP5ControlOverflow) {
+	if errors.Is(err, ErrPWP5ControlOverflow) && s.cfg.IsServer {
 		go func() {
 			_ = s.Close()
 		}()
