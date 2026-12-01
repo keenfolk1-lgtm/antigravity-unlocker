@@ -343,6 +343,7 @@ type UTLSDialOptions struct {
 	RequirePin       bool           // enforce pin match even if OS/RootCAs validate chain
 	RootCAs          *x509.CertPool // custom CA pool for sandbox tests; nil = system roots
 	ForceHTTP1ALPN   bool           // rewrite uTLS ALPN to ["http/1.1"] while preserving browser JA3/JA4 shape
+	ForceTLS12       bool           // cap handshake at TLS 1.2 without KeyShare/ECH/PQ to bypass 16KB TSPU filters
 	InsecureTestOnly bool
 	ConnectTimeout   time.Duration
 	DialControl      func(network, address string, c syscall.RawConn) error
@@ -540,18 +541,20 @@ func dialUTLSOnce(ctx context.Context, opts UTLSDialOptions, profileName string,
 	}
 
 	var uconn *utls.UConn
-	if opts.ForceHTTP1ALPN {
-		spec, serr := utls.UTLSIdToSpec(helloID)
-		if serr == nil {
-			patchSpecForHTTP1(&spec)
-			uconn = utls.UClient(splitConn, utlsCfg, utls.HelloCustom)
-			if aerr := uconn.ApplyPreset(&spec); aerr != nil {
-				uconn = utls.UClient(splitConn, utlsCfg, helloID)
-			}
-		} else {
+	spec, serr := utls.UTLSIdToSpec(helloID)
+	if serr == nil {
+		sanitizeSpecForAntiDPI(&spec, opts.ForceHTTP1ALPN, opts.ForceTLS12)
+		if opts.ForceTLS12 {
+			utlsCfg.MaxVersion = utls.VersionTLS12
+		}
+		uconn = utls.UClient(splitConn, utlsCfg, utls.HelloCustom)
+		if aerr := uconn.ApplyPreset(&spec); aerr != nil {
 			uconn = utls.UClient(splitConn, utlsCfg, helloID)
 		}
 	} else {
+		if opts.ForceTLS12 {
+			utlsCfg.MaxVersion = utls.VersionTLS12
+		}
 		uconn = utls.UClient(splitConn, utlsCfg, helloID)
 	}
 
@@ -609,21 +612,104 @@ func DialUTLSOverConn(ctx context.Context, rawConn net.Conn, serverName string) 
 	return uconn, nil
 }
 
-func patchSpecForHTTP1(spec *utls.ClientHelloSpec) {
+func isPostQuantumCurve(c utls.CurveID) bool {
+	return c == utls.X25519MLKEM768 ||
+		c == utls.X25519Kyber768Draft00 ||
+		c == utls.FakeCurveX25519Kyber512Draft00 ||
+		c == utls.FakeCurveX25519Kyber768Draft00Old
+}
+
+func isTLS13CipherSuite(cs uint16) bool {
+	return cs >= 0x1301 && cs <= 0x1305
+}
+
+func sanitizeSpecForAntiDPI(spec *utls.ClientHelloSpec, forceHTTP1, forceTLS12 bool) {
+	if spec == nil {
+		return
+	}
+	if forceTLS12 {
+		spec.TLSVersMax = utls.VersionTLS12
+		if spec.TLSVersMin == 0 || spec.TLSVersMin > utls.VersionTLS12 {
+			spec.TLSVersMin = utls.VersionTLS12
+		}
+		keptCiphers := make([]uint16, 0, len(spec.CipherSuites))
+		for _, cs := range spec.CipherSuites {
+			if !isTLS13CipherSuite(cs) {
+				keptCiphers = append(keptCiphers, cs)
+			}
+		}
+		if len(keptCiphers) > 0 {
+			spec.CipherSuites = keptCiphers
+		}
+	}
+
 	filtered := make([]utls.TLSExtension, 0, len(spec.Extensions))
 	for _, ext := range spec.Extensions {
+		if _, isECH := ext.(utls.EncryptedClientHelloExtension); isECH {
+			continue
+		}
 		switch e := ext.(type) {
+		case *utls.GenericExtension:
+			// Strip ECH (0xfe0d) even if represented as a generic extension.
+			if e.Id == 0xfe0d {
+				continue
+			}
+			filtered = append(filtered, e)
+		case *utls.SupportedCurvesExtension:
+			kept := make([]utls.CurveID, 0, len(e.Curves))
+			for _, c := range e.Curves {
+				if !isPostQuantumCurve(c) {
+					kept = append(kept, c)
+				}
+			}
+			if len(kept) > 0 {
+				e.Curves = kept
+			}
+			filtered = append(filtered, e)
+		case *utls.KeyShareExtension:
+			if forceTLS12 {
+				continue
+			}
+			kept := make([]utls.KeyShare, 0, len(e.KeyShares))
+			for _, ks := range e.KeyShares {
+				if !isPostQuantumCurve(ks.Group) {
+					kept = append(kept, ks)
+				}
+			}
+			if len(kept) > 0 {
+				e.KeyShares = kept
+			}
+			filtered = append(filtered, e)
+		case *utls.SupportedVersionsExtension:
+			if forceTLS12 {
+				e.Versions = []uint16{utls.VersionTLS12}
+			}
+			filtered = append(filtered, e)
+		case *utls.PSKKeyExchangeModesExtension, *utls.UtlsCompressCertExtension:
+			if forceTLS12 {
+				continue
+			}
+			filtered = append(filtered, e)
 		case *utls.ALPNExtension:
-			e.AlpnProtocols = []string{"http/1.1"}
+			if forceHTTP1 {
+				e.AlpnProtocols = []string{"http/1.1"}
+			}
 			filtered = append(filtered, e)
 		case *utls.ApplicationSettingsExtensionNew:
 			// ALPS extension for h2 would otherwise fail if h2 is not in ALPN
-			continue
+			if forceHTTP1 {
+				continue
+			}
+			filtered = append(filtered, e)
 		default:
 			filtered = append(filtered, ext)
 		}
 	}
 	spec.Extensions = filtered
+}
+
+func patchSpecForHTTP1(spec *utls.ClientHelloSpec) {
+	sanitizeSpecForAntiDPI(spec, true, false)
 }
 
 // HashSPKISHA256 computes lowercase SHA-256 hex over cert.RawSubjectPublicKeyInfo.

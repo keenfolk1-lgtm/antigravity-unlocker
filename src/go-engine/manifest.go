@@ -518,6 +518,27 @@ type manifestURLCandidate struct {
 	sni string
 }
 
+func manifestSourceRank(src string, doc *ManifestDocument) int {
+	rank := 5
+	switch src {
+	case "edge":
+		rank = 30
+	case "github":
+		rank = 20
+	case "doh_txt":
+		rank = 10
+	}
+	if doc != nil {
+		if strings.TrimSpace(doc.LatestVersion) != "" {
+			rank += 2
+		}
+		if len(doc.Nodes) > 1 {
+			rank += 1
+		}
+	}
+	return rank
+}
+
 func defaultManifestURLs(githubURL string, overrideEdgeURLs []string) []manifestURLCandidate {
 	if githubURL == "" {
 		githubURL = DefaultGitHubManifestURL
@@ -534,6 +555,7 @@ func defaultManifestURLs(githubURL string, overrideEdgeURLs []string) []manifest
 		urls = append(urls,
 			manifestURLCandidate{url: "https://ai.pixelstore.space/manifest/nodes_v3.enc", src: "edge", sni: DefaultSNI},
 			manifestURLCandidate{url: "https://ai.pixelstore.space/nodes_v3.enc", src: "edge", sni: DefaultSNI},
+			manifestURLCandidate{url: "https://ws.pixelstore.space/nodes_v3.enc", src: "edge", sni: "ws.pixelstore.space"},
 			manifestURLCandidate{url: "https://185.103.103.162/manifest/nodes_v3.enc", src: "edge", sni: DefaultSNI},
 			manifestURLCandidate{url: "https://185.103.103.162/nodes_v3.enc", src: "edge", sni: DefaultSNI},
 		)
@@ -799,7 +821,8 @@ func FetchLatestManifest(ctx context.Context, resolver *DohResolver, opts Manife
 			}
 			continue
 		}
-		if bestDoc == nil || !manifestHasUsableSecret(bestDoc) || r.doc.Ver > bestDoc.Ver {
+		if bestDoc == nil || !manifestHasUsableSecret(bestDoc) || r.doc.Ver > bestDoc.Ver ||
+			(r.doc.Ver == bestDoc.Ver && manifestSourceRank(r.src, r.doc) > manifestSourceRank(bestSrc, bestDoc)) {
 			bestDoc, bestEnv, bestSrc = r.doc, r.env, r.src
 		}
 	}

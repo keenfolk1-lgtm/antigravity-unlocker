@@ -196,6 +196,7 @@ var (
 	ErrLicenseRejected = errors.New("license rejected by edge server")
 	ErrPWP4Unsupported = errors.New("node does not support PWP-4")
 	ErrMuxStreamReset  = errors.New("mux stream reset by remote peer")
+	ErrTSPUFreeze16KB  = errors.New("tspu 16kb stream freeze detected")
 )
 
 // ClientMuxSession multiplexes client TCP and UDP streams over either PWP-4 or PWP-3.
@@ -269,6 +270,14 @@ func (s *ClientMuxSession) Node() NodeConfig             { return s.node }
 func (s *ClientMuxSession) LicenseMeta() LicenseMetadata { return s.meta }
 func (s *ClientMuxSession) IsClosed() bool               { return s.closed.Load() }
 func (s *ClientMuxSession) Done() <-chan struct{}        { return s.doneCh }
+
+// RemoteAddrString returns the underlying peer socket address (ip:port) if available.
+func (s *ClientMuxSession) RemoteAddrString() string {
+	if s == nil || s.conn == nil || s.conn.RemoteAddr() == nil {
+		return ""
+	}
+	return s.conn.RemoteAddr().String()
+}
 func (s *ClientMuxSession) ActiveStreamCount() int {
 	s.streamsMu.RLock()
 	defer s.streamsMu.RUnlock()
@@ -418,6 +427,52 @@ func (s *ClientMuxSession) OpenTCPStream(targetHost string, targetPort int, synA
 		_ = s.writeFrame(FrameRst, streamID, 0, nil, 0)
 		s.removeStream(streamID, errors.New("mux SynAck timeout"))
 		return nil, errors.New("mux SynAck timeout")
+	}
+}
+
+// RunAntiFreezeProbe downloads the synthetic 36 KB high-entropy stream (probe.internal.pixel:36)
+// to verify the transport does not stall at the ~16 KB Russian TSPU DPI threshold.
+// Backward compatible: an immediate 0-byte RST from legacy servers without the probe handler returns nil.
+func (s *ClientMuxSession) RunAntiFreezeProbe(timeout time.Duration) error {
+	if s == nil || s.IsClosed() {
+		return io.ErrClosedPipe
+	}
+	if timeout <= 0 {
+		timeout = 2600 * time.Millisecond
+	}
+
+	st, err := s.OpenTCPStream("probe.internal.pixel", 36, timeout)
+	if err != nil {
+		if errors.Is(err, ErrMuxStreamReset) && !s.IsClosed() {
+			return nil
+		}
+		return fmt.Errorf("%w: %v", ErrTSPUFreeze16KB, err)
+	}
+
+	var timedOut atomic.Bool
+	timer := time.AfterFunc(timeout, func() {
+		timedOut.Store(true)
+		_ = st.Close()
+	})
+	defer timer.Stop()
+	defer func() { _ = st.Close() }()
+
+	buf := make([]byte, 16*1024)
+	totalRead := 0
+	for {
+		n, rerr := st.Read(buf)
+		if n > 0 {
+			totalRead += n
+		}
+		if rerr != nil {
+			if totalRead >= 36*1024 {
+				return nil
+			}
+			if totalRead == 0 && !timedOut.Load() && errors.Is(rerr, ErrMuxStreamReset) && !s.IsClosed() {
+				return nil
+			}
+			return fmt.Errorf("%w: received %d/36864 bytes (%v)", ErrTSPUFreeze16KB, totalRead, rerr)
+		}
 	}
 }
 

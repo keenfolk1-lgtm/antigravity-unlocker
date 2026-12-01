@@ -15,6 +15,7 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -40,7 +41,23 @@ const (
 	pwp4RekeySaltLen        = 32
 	PWP4RekeyFrameThreshold = uint64(1 << 28)
 	PWP4RekeyByteThreshold  = uint64(4 * 1024 * 1024 * 1024)
+	wsVerifiedCacheTTL      = 10 * time.Minute
 )
+
+var defaultCloudflareAnycastFallbackIPs = []string{
+	"188.114.97.7",
+	"188.114.96.3",
+	"162.159.135.42",
+	"104.17.175.85",
+	"104.18.2.2",
+	"141.101.90.96",
+}
+
+type wsCleanEndpoint struct {
+	ip         string
+	forceTLS12 bool
+	verifiedAt time.Time
+}
 
 var (
 	ErrPWP4FrameTooLarge    = errors.New("pwp4 frame payload exceeds 32768 bytes")
@@ -485,7 +502,10 @@ type MuxManager struct {
 	connectGen       atomic.Uint64
 
 	// Optional hook to customize dialing in unit tests without live network.
-	dialNodeOverride func(ctx context.Context, node NodeConfig, forcePWP3 bool) (*ClientMuxSession, string, error)
+	dialNodeOverride          func(ctx context.Context, node NodeConfig, forcePWP3 bool) (*ClientMuxSession, string, error)
+	wsAntiFreezeProbeOverride func(*ClientMuxSession) error
+	wsFallbackIPsOverride     []string
+	wsVerifiedIPs             map[string]wsCleanEndpoint
 
 	wakeMu           sync.Mutex
 	lastWakeAt       time.Time
@@ -525,6 +545,7 @@ func NewMuxManager(cfg *EngineConfig, resolver *DohResolver) *MuxManager {
 		autoTuner:        NewDPIAutoTuner(""),
 		sessions:         make(map[string]*ClientMuxSession),
 		nodeStatuses:     make(map[string]NodeProbeStatus),
+		wsVerifiedIPs:    make(map[string]wsCleanEndpoint),
 		selector:         sel,
 		mediaPool:        NewMediaSessionPool(),
 		activeProto:      "PWP-4",
@@ -816,7 +837,15 @@ func (m *MuxManager) OpenStream(ctx context.Context, role, targetHost string, ta
 		return nil, sess.Node().Name, serr
 	}
 
-	// If session died / SynAck+Ping stalled, promote pre-warmed standby immediately
+	// If session died / SynAck+Ping stalled, invalidate cached Cloudflare IP/DPI state and promote standby
+	if muxStalled && isWSHost(sess.Node()) {
+		m.invalidateWSVerifiedEndpoint(m.currentNetFingerprint(), sess.Node().Host)
+		if tuner := m.getAutoTuner(); tuner != nil {
+			if raddr := sess.RemoteAddrString(); raddr != "" {
+				tuner.Invalidate(m.currentNetFingerprint(), raddr)
+			}
+		}
+	}
 	_ = sess.Close()
 	if strings.EqualFold(role, "media") && m.mediaPool != nil {
 		m.mediaPool.PruneClosed()
@@ -1015,6 +1044,7 @@ func (m *MuxManager) TriggerInstantWake(reason string) (failoverMs int64, err er
 	m.lastWakeUnix = time.Now().Unix()
 	m.lastPingSess = nil
 	m.lastPingMs = 0
+	m.wsVerifiedIPs = make(map[string]wsCleanEndpoint)
 	var toClose []*ClientMuxSession
 	for k, s := range m.sessions {
 		if s != nil {
@@ -1040,7 +1070,7 @@ func (m *MuxManager) TriggerInstantWake(reason string) (failoverMs int64, err er
 	if baseCtx == nil {
 		baseCtx = context.Background()
 	}
-	wctx, cancel := context.WithTimeout(baseCtx, 6*time.Second)
+	wctx, cancel := context.WithTimeout(baseCtx, 12*time.Second)
 	defer cancel()
 	_, err = m.getOrConnectRole(wctx, "ai")
 	m.lastWakeAt = time.Now()
@@ -1626,78 +1656,154 @@ func (m *MuxManager) selectCandidateNodesLocked(role string) []NodeConfig {
 	return append(roleMatched, general...)
 }
 
-func (m *MuxManager) dialSessionWithFallback(ctx context.Context, node NodeConfig) (*ClientMuxSession, string, error) {
+func (m *MuxManager) getWSVerifiedEndpoint(netFP, host string) (wsCleanEndpoint, bool) {
+	key := netFP + "|" + strings.ToLower(strings.TrimSpace(host))
 	m.mu.Lock()
-	override := m.dialNodeOverride
-	cfg := m.cfg
-	rootCAs := m.rootCAs
-	insecure := m.insecureTest
+	defer m.mu.Unlock()
+	if m.wsVerifiedIPs == nil {
+		return wsCleanEndpoint{}, false
+	}
+	ent, ok := m.wsVerifiedIPs[key]
+	if !ok || ent.ip == "" || time.Since(ent.verifiedAt) > wsVerifiedCacheTTL {
+		delete(m.wsVerifiedIPs, key)
+		return wsCleanEndpoint{}, false
+	}
+	return ent, true
+}
+
+func (m *MuxManager) setWSVerifiedEndpoint(netFP, host, ip string, forceTLS12 bool) {
+	key := netFP + "|" + strings.ToLower(strings.TrimSpace(host))
+	m.mu.Lock()
+	if m.wsVerifiedIPs == nil {
+		m.wsVerifiedIPs = make(map[string]wsCleanEndpoint)
+	}
+	m.wsVerifiedIPs[key] = wsCleanEndpoint{
+		ip:         ip,
+		forceTLS12: forceTLS12,
+		verifiedAt: time.Now(),
+	}
 	m.mu.Unlock()
+}
 
-	if override != nil {
-		return override(ctx, node, isWSHost(node))
+func (m *MuxManager) invalidateWSVerifiedEndpoint(netFP, host string) {
+	key := netFP + "|" + strings.ToLower(strings.TrimSpace(host))
+	m.mu.Lock()
+	if m.wsVerifiedIPs != nil {
+		delete(m.wsVerifiedIPs, key)
 	}
+	m.mu.Unlock()
+}
 
-	uuid := node.UUID
-	if uuid == "" && cfg != nil {
-		uuid = cfg.ClientUUID
-	}
-	hwid := ""
-	if cfg != nil && cfg.DeviceHWID != "" {
-		hwid = cfg.DeviceHWID
-	} else {
-		hwid = ComputeDeviceHWID()
-	}
-	preferPWP4 := true
-	utlsProf := "chrome"
-	dpiProf := DPIProfile(node.FragProfile)
-	var pins []string
-	var decoySNIs []string
-	if cfg != nil {
-		preferPWP4 = cfg.V2.PreferPWP4
-		if cfg.V2.UTLSProfile != "" {
-			utlsProf = cfg.V2.UTLSProfile
-		}
-		if cfg.V2.DPIProfile > 0 {
-			dpiProf = DPIProfile(cfg.V2.DPIProfile)
-		}
-		pins = append(pins, cfg.PinnedSPKI...)
-		decoySNIs = append(decoySNIs, cfg.DecoySNIs...)
-	}
+func (m *MuxManager) collectWSCandidateIPs(
+	ctx context.Context,
+	dialHost, netFP string,
+	hasCustomRoots, insecure bool,
+	fallbackOverride []string,
+) ([]string, wsCleanEndpoint, bool, error) {
+	cachedEnt, hasCached := m.getWSVerifiedEndpoint(netFP, dialHost)
+	var v4s, v6s []string
+	var resolvedErr error
+	hasLoopback := false
 
-	// Resolve host strictly over DoH when node.Host is a domain name (zero ISP DNS fallback/leak).
-	dialHost := node.Host
-	if net.ParseIP(dialHost) == nil && m.resolver != nil {
+	if m.resolver != nil {
 		ips, rerr := m.resolver.LookupHost(ctx, dialHost)
 		if rerr != nil || len(ips) == 0 {
 			if rerr == nil {
 				rerr = errors.New("no DNS A/AAAA records")
 			}
-			return nil, "", fmt.Errorf("doh lookup %s: %w", dialHost, rerr)
+			resolvedErr = rerr
+		} else {
+			for _, ip := range ips {
+				if ip == nil {
+					continue
+				}
+				if ip.IsLoopback() {
+					hasLoopback = true
+				}
+				if ip.To4() != nil {
+					v4s = append(v4s, ip.String())
+				} else {
+					v6s = append(v6s, ip.String())
+				}
+			}
 		}
-		dialHost = ips[0].String()
 	}
-	port := node.Port
-	if port <= 0 {
-		port = 443
-	}
-	sni := node.SNI
-	if sni == "" {
-		sni = DefaultSNI
-	}
-	targetAddr := net.JoinHostPort(dialHost, strconv.Itoa(port))
-	tuner := m.getAutoTuner()
-	netFP := m.currentNetFingerprint()
-	allowDecoy := !isWSHost(node) && len(pins) > 0 && !insecure
 
-	// B2 fix: apply SPKI pinning ONLY for raw-IP or MaskedDecoySNI connections.
-	// Domain TLS nodes (ws.pixelstore.space, ai.pixelstore.space, *.pixelstore.space)
-	// use standard WebPKI + SNI so Cloudflare Universal SSL and freshly-issued
-	// Let's Encrypt certs on failover VPSes pass without ErrCertPinMismatch.
-	isDomainNode := net.ParseIP(strings.TrimSpace(node.Host)) == nil
-	requirePin := len(pins) > 0 && rootCAs == nil && !insecure && !isDomainNode
+	if resolvedErr != nil && !hasCached && len(fallbackOverride) == 0 {
+		return nil, wsCleanEndpoint{}, false, fmt.Errorf("doh lookup %s: %w", dialHost, resolvedErr)
+	}
 
+	const maxWSCandidates = 6
+	candidates := make([]string, 0, maxWSCandidates)
+	seen := make(map[string]struct{}, maxWSCandidates)
+	addCand := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" || len(candidates) >= maxWSCandidates {
+			return
+		}
+		if _, exists := seen[raw]; exists {
+			return
+		}
+		seen[raw] = struct{}{}
+		candidates = append(candidates, raw)
+	}
+
+	if hasCached {
+		addCand(cachedEnt.ip)
+	}
+	for _, ip := range v4s {
+		addCand(ip)
+	}
+	for _, ip := range v6s {
+		addCand(ip)
+	}
+	if len(fallbackOverride) > 0 {
+		for _, ip := range fallbackOverride {
+			addCand(ip)
+		}
+	} else if !insecure && !hasCustomRoots && !hasLoopback && os.Getenv("PIXEL_TEST_LOCAL_SANDBOX") != "1" {
+		for _, ip := range defaultCloudflareAnycastFallbackIPs {
+			addCand(ip)
+		}
+	}
+	if len(candidates) == 0 {
+		addCand(dialHost)
+	}
+	return candidates, cachedEnt, hasCached, nil
+}
+
+func (m *MuxManager) dialPWPOnEndpoint(
+	ctx context.Context,
+	node NodeConfig,
+	targetAddr, sni, uuid, hwid, utlsProf string,
+	dpiProf DPIProfile,
+	preferPWP4, allowDecoy, requirePin, forceTLS12, insecure bool,
+	pins, decoySNIs []string,
+	rootCAs *x509.CertPool,
+	tuner *DPIAutoTuner,
+	netFP string,
+) (*ClientMuxSession, string, error) {
 	dialOnceTLS := func() (*UTLSDialResult, error) {
+		if forceTLS12 {
+			stepTimeout := 3500 * time.Millisecond
+			stepCtx, stepCancel := context.WithTimeout(ctx, stepTimeout)
+			defer stepCancel()
+			return dialUTLSOnce(stepCtx, UTLSDialOptions{
+				Address:          targetAddr,
+				SNI:              sni,
+				Profile:          utlsProf,
+				DPIProfile:       DPIProfileTlsRecordSplit,
+				EnableSplit:      true,
+				Pins:             pins,
+				RequirePin:       requirePin,
+				RootCAs:          rootCAs,
+				ForceHTTP1ALPN:   true,
+				ForceTLS12:       true,
+				InsecureTestOnly: insecure,
+				ConnectTimeout:   stepTimeout,
+				DialControl:      m.getDialControl(),
+			}, utlsProf, stepTimeout)
+		}
 		res, _, derr := tuner.DialAdaptiveTLS(ctx, AdaptiveDialOptions{
 			Address:            targetAddr,
 			SNI:                sni,
@@ -1739,10 +1845,8 @@ func (m *MuxManager) dialSessionWithFallback(ctx context.Context, node NodeConfi
 				if !errors.Is(pErr, ErrLicenseRejected) && tuner != nil {
 					tuner.Invalidate(netFP, targetAddr)
 				}
-				// Non-version-mismatch error (e.g. license error)
 				return nil, "", pErr
 			}
-			// Fall back seamlessly to PWP-3 on this node (and stay on PWP-3 if clock resync retries).
 			usePWP4 = false
 		}
 
@@ -1764,6 +1868,162 @@ func (m *MuxManager) dialSessionWithFallback(ctx context.Context, node NodeConfi
 		return nil, "", pErr3
 	}
 	return nil, "", errors.New("mux connect attempts exhausted")
+}
+
+func (m *MuxManager) dialSessionWithFallback(ctx context.Context, node NodeConfig) (*ClientMuxSession, string, error) {
+	m.mu.Lock()
+	override := m.dialNodeOverride
+	probeOverride := m.wsAntiFreezeProbeOverride
+	fallbackOverride := append([]string(nil), m.wsFallbackIPsOverride...)
+	cfg := m.cfg
+	rootCAs := m.rootCAs
+	insecure := m.insecureTest
+	m.mu.Unlock()
+
+	if override != nil {
+		return override(ctx, node, isWSHost(node))
+	}
+
+	uuid := node.UUID
+	if uuid == "" && cfg != nil {
+		uuid = cfg.ClientUUID
+	}
+	hwid := ""
+	if cfg != nil && cfg.DeviceHWID != "" {
+		hwid = cfg.DeviceHWID
+	} else {
+		hwid = ComputeDeviceHWID()
+	}
+	preferPWP4 := true
+	utlsProf := "chrome"
+	dpiProf := DPIProfile(node.FragProfile)
+	var pins []string
+	var decoySNIs []string
+	if cfg != nil {
+		preferPWP4 = cfg.V2.PreferPWP4
+		if cfg.V2.UTLSProfile != "" {
+			utlsProf = cfg.V2.UTLSProfile
+		}
+		if cfg.V2.DPIProfile > 0 {
+			dpiProf = DPIProfile(cfg.V2.DPIProfile)
+		}
+		pins = append(pins, cfg.PinnedSPKI...)
+		decoySNIs = append(decoySNIs, cfg.DecoySNIs...)
+	}
+
+	port := node.Port
+	if port <= 0 {
+		port = 443
+	}
+	sni := node.SNI
+	if sni == "" {
+		sni = DefaultSNI
+	}
+	tuner := m.getAutoTuner()
+	netFP := m.currentNetFingerprint()
+	isDomainNode := net.ParseIP(strings.TrimSpace(node.Host)) == nil
+	allowDecoy := !isWSHost(node) && len(pins) > 0 && !insecure
+	// B2 fix: apply SPKI pinning ONLY for raw-IP or MaskedDecoySNI connections.
+	requirePin := len(pins) > 0 && rootCAs == nil && !insecure && !isDomainNode
+
+	if isWSHost(node) && isDomainNode {
+		candidates, cachedEnt, hasCached, cerr := m.collectWSCandidateIPs(ctx, node.Host, netFP, rootCAs != nil, insecure, fallbackOverride)
+		if cerr != nil {
+			return nil, "", cerr
+		}
+		runProbe := func(s *ClientMuxSession) error {
+			if probeOverride != nil {
+				return probeOverride(s)
+			}
+			return s.RunAntiFreezeProbe(2200 * time.Millisecond)
+		}
+
+		var lastErr error
+		for _, candIP := range candidates {
+			if ctx.Err() != nil {
+				if lastErr != nil {
+					return nil, "", lastErr
+				}
+				return nil, "", ctx.Err()
+			}
+			targetAddr := net.JoinHostPort(candIP, strconv.Itoa(port))
+			useCachedTLS12 := hasCached && candIP == cachedEnt.ip && cachedEnt.forceTLS12
+			shouldProbe := probeOverride != nil || (!insecure && rootCAs == nil && !isLoopbackHostOrIP(candIP) && (!hasCached || candIP != cachedEnt.ip))
+
+			sess, prof, err := m.dialPWPOnEndpoint(ctx, node, targetAddr, sni, uuid, hwid, utlsProf, dpiProf, false, false, false, useCachedTLS12, insecure, pins, decoySNIs, rootCAs, tuner, netFP)
+			if err != nil {
+				if errors.Is(err, ErrLicenseRejected) {
+					return nil, "", err
+				}
+				if useCachedTLS12 {
+					m.invalidateWSVerifiedEndpoint(netFP, node.Host)
+				}
+				lastErr = fmt.Errorf("Cloudflare %s: %w", candIP, err)
+				continue
+			}
+
+			if !shouldProbe {
+				return sess, prof, nil
+			}
+			perr := runProbe(sess)
+			if perr == nil {
+				m.setWSVerifiedEndpoint(netFP, node.Host, candIP, useCachedTLS12)
+				return sess, prof, nil
+			}
+			_ = sess.Close()
+			if useCachedTLS12 {
+				m.invalidateWSVerifiedEndpoint(netFP, node.Host)
+			}
+			if errors.Is(perr, ErrTSPUFreeze16KB) && !useCachedTLS12 && ctx.Err() == nil {
+				if tuner != nil {
+					tuner.Invalidate(netFP, targetAddr)
+				}
+				sess12, prof12, err12 := m.dialPWPOnEndpoint(ctx, node, targetAddr, sni, uuid, hwid, utlsProf, dpiProf, false, false, false, true, insecure, pins, decoySNIs, rootCAs, tuner, netFP)
+				if err12 != nil && errors.Is(err12, ErrLicenseRejected) {
+					return nil, "", err12
+				}
+				if err12 == nil {
+					perr12 := runProbe(sess12)
+					if perr12 == nil {
+						if tuner != nil {
+							tuner.RecordSuccess(netFP, targetAddr, DPIStrategy{
+								DPIProfile:   DPIProfileTlsRecordSplit,
+								UTLSProfile:  utlsProf,
+								DisableSplit: false,
+								ForceTLS12:   true,
+							}, true)
+						}
+						m.setWSVerifiedEndpoint(netFP, node.Host, candIP, true)
+						return sess12, prof12, nil
+					}
+					_ = sess12.Close()
+					perr = perr12
+				}
+				lastErr = fmt.Errorf("Cloudflare %s: %w", candIP, ErrTSPUFreeze16KB)
+				continue
+			}
+			lastErr = fmt.Errorf("Cloudflare %s: %w", candIP, perr)
+		}
+		if lastErr != nil {
+			return nil, "", lastErr
+		}
+		return nil, "", errors.New("cloudflare ws endpoints exhausted")
+	}
+
+	// Non-WS or explicit IP node: resolve host strictly over DoH when node.Host is a domain name.
+	dialHost := node.Host
+	if net.ParseIP(dialHost) == nil && m.resolver != nil {
+		ips, rerr := m.resolver.LookupHost(ctx, dialHost)
+		if rerr != nil || len(ips) == 0 {
+			if rerr == nil {
+				rerr = errors.New("no DNS A/AAAA records")
+			}
+			return nil, "", fmt.Errorf("doh lookup %s: %w", dialHost, rerr)
+		}
+		dialHost = ips[0].String()
+	}
+	targetAddr := net.JoinHostPort(dialHost, strconv.Itoa(port))
+	return m.dialPWPOnEndpoint(ctx, node, targetAddr, sni, uuid, hwid, utlsProf, dpiProf, preferPWP4, allowDecoy, requirePin, false, insecure, pins, decoySNIs, rootCAs, tuner, netFP)
 }
 
 func (m *MuxManager) recordNodeProbe(node NodeConfig, online bool, latMs int64, sess *ClientMuxSession) {

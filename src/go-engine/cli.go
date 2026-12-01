@@ -256,7 +256,7 @@ func runStartEngine(opts startEngineOptions) int {
 		// Initial manifest fetch + warm connect at startup.
 		fetchAndApplyManifest(bgCtx)
 		if !opts.SkipWarmConnect && bgCtx.Err() == nil {
-			wctx, wcancel := context.WithTimeout(bgCtx, 8*time.Second)
+			wctx, wcancel := context.WithTimeout(bgCtx, 15*time.Second)
 			_ = muxMgr.WarmConnect(wctx)
 			wcancel()
 		}
@@ -285,7 +285,7 @@ func runStartEngine(opts startEngineOptions) int {
 					fetchAndApplyManifest(bgCtx)
 					// Hot-merge refreshed nodes into mux candidate pool.
 					if !opts.SkipWarmConnect && bgCtx.Err() == nil {
-						wctx, wcancel := context.WithTimeout(bgCtx, 8*time.Second)
+						wctx, wcancel := context.WithTimeout(bgCtx, 15*time.Second)
 						_ = muxMgr.WarmConnect(wctx)
 						wcancel()
 					}

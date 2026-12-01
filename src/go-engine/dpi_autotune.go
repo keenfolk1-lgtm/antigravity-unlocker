@@ -29,6 +29,7 @@ type DPIStrategy struct {
 	DPIProfile   DPIProfile `json:"dpi_profile"`
 	UTLSProfile  string     `json:"utls_profile"`
 	DisableSplit bool       `json:"disable_split,omitempty"`
+	ForceTLS12   bool       `json:"force_tls12,omitempty"`
 	UseDecoySNI  bool       `json:"use_decoy_sni"`
 	DecoySNI     string     `json:"decoy_sni,omitempty"`
 }
@@ -42,6 +43,9 @@ func (s DPIStrategy) Label() string {
 	base := s.DPIProfile.String() + "/" + prof
 	if s.DisableSplit {
 		base = "nosplit/" + prof
+	}
+	if s.ForceTLS12 {
+		base += "/tls12"
 	}
 	if s.UseDecoySNI && strings.TrimSpace(s.DecoySNI) != "" {
 		return "decoy:" + strings.ToLower(strings.TrimSpace(s.DecoySNI)) + "+" + base
@@ -312,11 +316,35 @@ func (t *DPIAutoTuner) BuildAdaptiveLadder(opts AdaptiveDialOptions) ([]DPIStrat
 	}
 	extDesync := strings.TrimSpace(opts.ExternalDesyncTool) != ""
 
+	hadCached := false
+	cachedValid := func(c DPIStrategy) bool {
+		return !c.UseDecoySNI || (opts.AllowDecoySNI && len(opts.Pins) > 0 && !opts.InsecureTestOnly && strings.TrimSpace(c.DecoySNI) != "")
+	}
+
 	if !opts.EnableSplit && !opts.AllowDecoySNI {
-		return []DPIStrategy{
-			{DPIProfile: opts.BaseDPIProfile, UTLSProfile: primaryUTLS, DisableSplit: extDesync || !opts.EnableSplit},
-			{DPIProfile: opts.BaseDPIProfile, UTLSProfile: altUTLS, DisableSplit: extDesync || !opts.EnableSplit},
-		}, false
+		var wsLadder []DPIStrategy
+		wsSeen := make(map[string]struct{})
+		appendWS := func(s DPIStrategy) {
+			k := s.canonicalKey()
+			if _, ok := wsSeen[k]; ok {
+				return
+			}
+			wsSeen[k] = struct{}{}
+			wsLadder = append(wsLadder, s)
+		}
+		if cached, ok := t.Lookup(opts.NetFingerprint, opts.Address); ok && !cached.UseDecoySNI {
+			appendWS(cached)
+			hadCached = true
+		}
+		appendWS(DPIStrategy{DPIProfile: opts.BaseDPIProfile, UTLSProfile: primaryUTLS, DisableSplit: true})
+		appendWS(DPIStrategy{DPIProfile: opts.BaseDPIProfile, UTLSProfile: altUTLS, DisableSplit: true})
+		if !extDesync {
+			appendWS(DPIStrategy{DPIProfile: DPIProfileTlsRecordSplit, UTLSProfile: primaryUTLS, DisableSplit: false})
+			appendWS(DPIStrategy{DPIProfile: DPIProfileComboMultiRecord, UTLSProfile: primaryUTLS, DisableSplit: false})
+			appendWS(DPIStrategy{DPIProfile: DPIProfileSniMicroChunk, UTLSProfile: altUTLS, DisableSplit: false})
+			appendWS(DPIStrategy{DPIProfile: DPIProfileTlsRecordSplit, UTLSProfile: primaryUTLS, DisableSplit: false, ForceTLS12: true})
+		}
+		return wsLadder, hadCached
 	}
 
 	var ladder []DPIStrategy
@@ -330,9 +358,8 @@ func (t *DPIAutoTuner) BuildAdaptiveLadder(opts AdaptiveDialOptions) ([]DPIStrat
 		ladder = append(ladder, s)
 	}
 
-	hadCached := false
 	if cached, ok := t.Lookup(opts.NetFingerprint, opts.Address); ok {
-		if !cached.UseDecoySNI || (opts.AllowDecoySNI && len(opts.Pins) > 0 && !opts.InsecureTestOnly && strings.TrimSpace(cached.DecoySNI) != "") {
+		if cachedValid(cached) {
 			appendUnique(cached)
 			hadCached = true
 		}
@@ -491,7 +518,7 @@ func (t *DPIAutoTuner) DialAdaptiveTLS(ctx context.Context, opts AdaptiveDialOpt
 			maskedDecoy = true
 		}
 
-		enableSplit := !cand.DisableSplit && (opts.EnableSplit || idx > 0 || cand.UseDecoySNI)
+		enableSplit := !cand.DisableSplit && (opts.EnableSplit || idx > 0 || cand.UseDecoySNI || cand.DPIProfile != DPIProfileStandardSplit || cand.ForceTLS12)
 
 		stepCtx, stepCancel := context.WithTimeout(ctx, stepTimeout)
 		res, err := dialUTLSOnce(stepCtx, UTLSDialOptions{
@@ -505,6 +532,7 @@ func (t *DPIAutoTuner) DialAdaptiveTLS(ctx context.Context, opts AdaptiveDialOpt
 			RequirePin:       opts.RequirePin,
 			RootCAs:          opts.RootCAs,
 			ForceHTTP1ALPN:   opts.ForceHTTP1ALPN,
+			ForceTLS12:       cand.ForceTLS12,
 			InsecureTestOnly: opts.InsecureTestOnly,
 			ConnectTimeout:   stepTimeout,
 			DialControl:      opts.DialControl,

@@ -1616,10 +1616,18 @@ func TestWSHostSkipsPWP4AndPreHTTPEarlyAbort(t *testing.T) {
 	if preErr == nil {
 		t.Fatalf("expected dialSessionWithFallback to fail on TLS close")
 	}
-	// DialUTLS retries chrome+firefox on TLS handshake error (2 accepts), but dialSessionWithFallback
-	// must NOT call DialUTLS a second time for PWP-3 (which would produce 4 accepts).
-	if got := preHTTPDialAccepts.Load(); got != 2 {
-		t.Fatalf("expected pre-HTTP dialOnceTLS() error to abort immediately (1 DialUTLS = 2 accepts, not 4), got %d", got)
+	// DialAdaptiveTLS tries each ladder step once on TLS handshake error, but dialSessionWithFallback
+	// must NOT call DialAdaptiveTLS a second time for PWP-3 (which would double attempts).
+	expectedLadder, _ := mux.getAutoTuner().BuildAdaptiveLadder(AdaptiveDialOptions{
+		Address:         fmt.Sprintf("127.0.0.1:%d", rcPort),
+		SNI:             failNode.SNI,
+		BaseUTLSProfile: "chrome",
+		EnableSplit:     false,
+		AllowDecoySNI:   false,
+		NetFingerprint:  mux.currentNetFingerprint(),
+	})
+	if got, want := preHTTPDialAccepts.Load(), int32(len(expectedLadder)); got != want {
+		t.Fatalf("expected pre-HTTP dialOnceTLS() error to abort immediately (1 DialAdaptiveTLS = %d accepts, not %d), got %d", want, want*2, got)
 	}
 }
 

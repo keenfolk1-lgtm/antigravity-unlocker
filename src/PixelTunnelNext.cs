@@ -36,8 +36,8 @@ using ShapePath = System.Windows.Shapes.Path;
 [assembly: AssemblyTrademark("")]
 [assembly: AssemblyCulture("")]
 [assembly: ComVisible(false)]
-[assembly: AssemblyVersion("2.2.3.0")]
-[assembly: AssemblyFileVersion("2.2.3.0")]
+[assembly: AssemblyVersion("2.2.4.0")]
+[assembly: AssemblyFileVersion("2.2.4.0")]
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8", FrameworkDisplayName = ".NET Framework 4.8")]
 
 namespace PixelTunnel
@@ -641,7 +641,7 @@ namespace PixelTunnel
         public static string GetFreeModeSentinelUri() { return "pwp3://free@ai.pixelstore.space:443#PixelTunnel-Free"; }
         private static string GetDefaultClusterHost() { return "ai.pixelstore.space"; }
 
-        public const string APP_VERSION = "2.2.3";
+        public const string APP_VERSION = "2.2.4";
         public const string IPC_PIPE_NAME = "Local\\PixelTunnel_IPC_v2";
         private const int LOCAL_MIXED_PORT = 17890;
         internal static volatile bool _isConfigGenMode = false;
@@ -11364,7 +11364,17 @@ namespace PixelTunnel
                                 ResetButtonState(false);
                                 if (!ApplyLicenseErrorToUi(diagLicErr))
                                 {
-                                    SetStatus(ColAmber, "Прямой интернет защищён (Нужен свежий ключ)", "Туннель отключён, чтобы не блокировать сеть. Возьмите новый ключ в боте.");
+                                    bool isTspuFreeze = !PixelCoreService.LastAntiFreezeProbePassed ||
+                                        (!string.IsNullOrEmpty(diagGoReason) && diagGoReason.IndexOf("16kb", StringComparison.OrdinalIgnoreCase) >= 0) ||
+                                        (!string.IsNullOrEmpty(diagNodeMatrix) && diagNodeMatrix.IndexOf("[FAIL]", StringComparison.OrdinalIgnoreCase) >= 0);
+                                    if (isTspuFreeze)
+                                    {
+                                        SetStatus(ColAmber, "Прямой интернет защищён (ТСПУ/DPI провайдера)", "Провайдер ограничивает канал после 16 КБ (ТСПУ). Попробуйте другую сеть или отправьте отчёт в поддержку.");
+                                    }
+                                    else
+                                    {
+                                        SetStatus(ColAmber, "Прямой интернет защищён (Узел недоступен)", "Туннель временно отключён, чтобы не блокировать сеть. Повторите попытку или отправьте отчёт в поддержку.");
+                                    }
                                 }
                             });
                         }
@@ -11621,6 +11631,10 @@ namespace PixelTunnel
                 if (staleAgCount > 0)
                 {
                     report.AppendLine(string.Format("  {0}. Нажмите «Рестарт IDE» в главном окне PixelTunnel, чтобы Antigravity IDE перечитала AG_LS_PROXY.", recNum++));
+                }
+                if (!channelsOk && string.IsNullOrEmpty(diagLicErrSummary) && !diagForeignKey)
+                {
+                    report.AppendLine(string.Format("  {0}. Провайдер ограничивает канал к Cloudflare (ТСПУ 16 КБ фриз). Попробуйте другую сеть (Wi-Fi / мобильный интернет) или отправьте отчёт диагностики в поддержку {1}.", recNum++, GetTelegramBotHandle()));
                 }
                 if (recNum == 1)
                 {

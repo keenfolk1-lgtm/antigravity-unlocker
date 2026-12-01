@@ -345,6 +345,9 @@ namespace PixelTunnel
         public bool ProbeVerified = false;
         public int LatencyMs = 20;
         public int FailCount = 0;
+        public string ResolvedConnectIp = null;
+        public bool ForceTls12 = false;
+        public int PreferredDpiProfile = -1;
         public DateTime LastHealthMeasuredUtc = DateTime.MinValue;
     }
 
@@ -994,6 +997,15 @@ namespace PixelTunnel
         private const string DEFAULT_PINNED_SPKI_SHA256 = "057ab81186e5e5beae4ac0fade013988ca7abfa9d69dafe3bfb548f94ec434f0";
         private const string CLOUDFLARE_WE1_SPKI_SHA256 = "908769e8d34477cc2cba0632c88605b22d7294c0840f78596d247c645b1afc0e";
         private const string CLOUDFLARE_GTSR4_SPKI_SHA256 = "9847e5653e5e9e847516e5cb818606aa7544a19be67fd7366d506988e8d84347";
+        private static readonly string[] CLOUDFLARE_ANYCAST_FALLBACK_IPS = new string[]
+        {
+            "188.114.97.7",
+            "188.114.96.3",
+            "162.159.135.42",
+            "104.17.175.85",
+            "104.18.2.2",
+            "141.101.90.96"
+        };
 
         private static string _manifestPubKeyB64 = DEFAULT_MANIFEST_PUBKEY_B64;
         private static string _manifestAesHex = DEFAULT_MANIFEST_AES_HEX;
@@ -2488,7 +2500,7 @@ namespace PixelTunnel
                     int port = ExtractJsonInt(item, "port", 443);
                     bool tls = ExtractJsonBool(item, "tls", true);
                     bool mux = ExtractJsonBool(item, "mux", true);
-                    bool frag = ExtractJsonBool(item, "frag", true);
+                    bool frag = ExtractJsonBool(item, "frag", !host.StartsWith("ws.", StringComparison.OrdinalIgnoreCase));
 
                     if (string.IsNullOrEmpty(host) || port <= 0) continue;
                     if (!tls && !IsLoopbackHostString(host)) continue;
@@ -2649,13 +2661,20 @@ namespace PixelTunnel
             catch { }
         }
 
+        private sealed class ManifestFetchCandidate
+        {
+            public int Version;
+            public int Priority;
+            public string SourceLabel;
+            public string Envelope;
+        }
+
         private static void RefreshRemoteManifestInBackground()
         {
             if (!_enableRemoteManifestFetch) return;
 
-            // B3 fix: Fetch ALL sources in parallel and pick the envelope with the HIGHEST valid version.
-            // Previous "exit on first valid response" strategy caused stale GitHub (v179550003) to silently
-            // win over fresh DoH TXT (v179578210) because GitHub responds faster.
+            // B3 fix: Fetch ALL sources in parallel and pick the envelope with the HIGHEST valid version
+            // (breaking equal-version ties by full edge > github > stripped doh_txt).
             string rawEdge   = null;
             string rawWsEdge = null;
             string rawGh     = null;
@@ -2684,18 +2703,26 @@ namespace PixelTunnel
             };
             System.Threading.Tasks.Task.WaitAll(tasks, 6000);
 
-            // Collect signed envelopes with their decoded/verified version for best-ver selection
-            var candidates = new System.Collections.Generic.List<KeyValuePair<int, string>>();
-            Action<string> addCandidate = (raw) =>
+            var candidates = new System.Collections.Generic.List<ManifestFetchCandidate>();
+            Action<string, int, string> addCandidate = (raw, prio, srcLabel) =>
             {
                 if (string.IsNullOrEmpty(raw)) return;
                 int v = ExtractVerifiedManifestVersion(raw);
-                if (v > 0) candidates.Add(new KeyValuePair<int, string>(v, raw));
+                if (v > 0)
+                {
+                    candidates.Add(new ManifestFetchCandidate
+                    {
+                        Version = v,
+                        Priority = prio,
+                        SourceLabel = srcLabel,
+                        Envelope = raw
+                    });
+                }
             };
 
-            addCandidate(rawEdge);
-            addCandidate(rawWsEdge);
-            addCandidate(rawGh);
+            addCandidate(rawEdge, 3, "edge");
+            addCandidate(rawWsEdge, 3, "edge");
+            addCandidate(rawGh, 2, "github");
 
             // Extract PTM3 envelopes embedded in DoH TXT JSON responses
             foreach (string dohJson in new[] { rawDoh1, rawDoh2 })
@@ -2707,17 +2734,21 @@ namespace PixelTunnel
                     string rawVal = mData.Groups[1].Value;
                     if (rawVal.IndexOf("PTM3.", StringComparison.Ordinal) < 0) continue;
                     string cleaned = rawVal.Replace("\\\"", "").Replace(" ", "");
-                    addCandidate(cleaned);
+                    addCandidate(cleaned, 1, "doh_txt");
                 }
             }
 
             if (candidates.Count == 0) return;
 
-            // Sort descending by verified version and apply the highest valid one
-            candidates.Sort((a, b) => b.Key.CompareTo(a.Key));
-            foreach (var kv in candidates)
+            candidates.Sort((a, b) =>
             {
-                if (TryApplySignedManifestEnvelope(kv.Value, "RemoteBestVer", true) && HasAnyNodeWithSecret())
+                int cmp = b.Version.CompareTo(a.Version);
+                if (cmp != 0) return cmp;
+                return b.Priority.CompareTo(a.Priority);
+            });
+            foreach (var cand in candidates)
+            {
+                if (TryApplySignedManifestEnvelope(cand.Envelope, cand.SourceLabel, true) && HasAnyNodeWithSecret())
                     return;
             }
         }
@@ -3088,138 +3119,177 @@ namespace PixelTunnel
         {
             if (connectTimeoutMs <= 0) connectTimeoutMs = 2400;
             Exception lastErr = null;
+            bool hitFreeze = false;
             bool runProbe = _enableAntiFreezeProbe &&
                             node.UseTls &&
                             !node.ProbeVerified;
 
             bool hasExtDesync = !string.IsNullOrEmpty(DetectExternalDesyncProcess());
-            int maxAttempts = ((_enableDpiFragment && node.EnableDpiSplit && node.UseTls) || hasExtDesync) ? 2 : 1;
-            for (int attempt = 0; attempt < maxAttempts; attempt++)
+            List<string> targets = node.IsCloudflareWs ? ResolveBenchmarkConnectTargets(node) : new List<string> { ResolveBenchmarkConnectTarget(node.Host) };
+            int maxAttemptsPerTarget = node.IsCloudflareWs ? 2 : (((_enableDpiFragment && node.EnableDpiSplit && node.UseTls) || hasExtDesync) ? 2 : 1);
+
+            for (int ti = 0; ti < targets.Count; ti++)
             {
-                bool disableSplitThisAttempt = hasExtDesync && attempt == 0;
-                TcpClient tcp = new TcpClient();
-                Pwp3MuxClient mux = null;
-                try
+                string connectHost = targets[ti];
+                bool escalateTls12Next = false;
+                for (int attempt = 0; attempt < maxAttemptsPerTarget; attempt++)
                 {
-                    tcp.NoDelay = true;
-                    tcp.ReceiveTimeout = 12000;
-                    tcp.SendTimeout = 12000;
-
-                    int profileToUse = _activeDpiProfile;
-                    string effectiveSni = ResolveEffectiveSni(node, _sniRotationIndex);
-
-                    Stopwatch sw = Stopwatch.StartNew();
-                    IAsyncResult ar = tcp.BeginConnect(node.Host, node.Port, null, null);
-                    WaitHandle wh = ar.AsyncWaitHandle;
+                    bool tryForceTls12 = node.ForceTls12 || escalateTls12Next;
+                    bool disableSplitThisAttempt = hasExtDesync || (!node.EnableDpiSplit && !tryForceTls12 && attempt == 0 && node.PreferredDpiProfile < 0);
+                    int profileToUse = escalateTls12Next ? 2 : (node.PreferredDpiProfile >= 0 ? node.PreferredDpiProfile : _activeDpiProfile);
+                    TcpClient tcp = new TcpClient();
+                    Pwp3MuxClient mux = null;
                     try
                     {
-                        if (!wh.WaitOne(connectTimeoutMs))
+                        tcp.NoDelay = true;
+                        tcp.ReceiveTimeout = 12000;
+                        tcp.SendTimeout = 12000;
+
+                        string effectiveSni = ResolveEffectiveSni(node, _sniRotationIndex);
+
+                        Stopwatch sw = Stopwatch.StartNew();
+                        IAsyncResult ar = tcp.BeginConnect(connectHost, node.Port, null, null);
+                        WaitHandle wh = ar.AsyncWaitHandle;
+                        try
                         {
+                            if (!wh.WaitOne(connectTimeoutMs))
+                            {
+                                try { tcp.Close(); } catch { }
+                                try { ((IDisposable)tcp).Dispose(); } catch { }
+                                throw new TimeoutException("Mux connect timeout to " + node.Name);
+                            }
+                            tcp.EndConnect(ar);
+                        }
+                        finally
+                        {
+                            try { wh.Close(); } catch { }
+                        }
+                        EnableTcpKeepAlive(tcp.Client);
+
+                        PixelStreamCipher enc;
+                        PixelStreamCipher dec;
+                        bool nativeTlsBulk;
+                        bool negotiatedMuxV3;
+                        Stream transport = HandshakeWithServer(
+                            tcp, node, true,
+                            out enc, out dec, out nativeTlsBulk, out negotiatedMuxV3,
+                            effectiveSni, profileToUse, disableSplitThisAttempt, tryForceTls12);
+                        sw.Stop();
+
+                        if (!negotiatedMuxV3)
+                        {
+                            node.SupportsMuxV3 = false;
+                            try { transport.Close(); } catch { }
                             try { tcp.Close(); } catch { }
-                            try { ((IDisposable)tcp).Dispose(); } catch { }
-                            throw new TimeoutException("Mux connect timeout to " + node.Name);
+                            return null;
                         }
-                        tcp.EndConnect(ar);
-                    }
-                    finally
-                    {
-                        try { wh.Close(); } catch { }
-                    }
-                    EnableTcpKeepAlive(tcp.Client);
 
-                    PixelStreamCipher enc;
-                    PixelStreamCipher dec;
-                    bool nativeTlsBulk;
-                    bool negotiatedMuxV3;
-                    Stream transport = HandshakeWithServer(
-                        tcp, node, true,
-                        out enc, out dec, out nativeTlsBulk, out negotiatedMuxV3,
-                        effectiveSni, profileToUse, disableSplitThisAttempt);
-                    sw.Stop();
+                        int measuredRtt = (int)Math.Max(1L, sw.ElapsedMilliseconds / 2);
+                        mux = new Pwp3MuxClient(laneName, node, tcp, transport, enc, dec, nativeTlsBulk);
 
-                    if (!negotiatedMuxV3)
-                    {
-                        // Узел поддерживает только PWP-2 (например старый порт 2087) -> помечаем для PWP-2 фоллбэка
-                        node.SupportsMuxV3 = false;
-                        try { transport.Close(); } catch { }
-                        try { tcp.Close(); } catch { }
-                        return null;
-                    }
-
-                    int measuredRtt = (int)Math.Max(1L, sw.ElapsedMilliseconds / 2);
-                    mux = new Pwp3MuxClient(laneName, node, tcp, transport, enc, dec, nativeTlsBulk);
-
-                    if (runProbe)
-                    {
-                        bool probeOk = Run32KbAntiFreezeProbeAsync(mux, 3200).GetAwaiter().GetResult();
-                        LastAntiFreezeProbePassed = probeOk;
-                        if (!probeOk)
+                        if (runProbe || node.IsCloudflareWs)
                         {
-                            mux.Dispose();
-                            mux = null;
-                            throw new IOException("TSPU 16KB stream freeze detected on " + node.Name + " (" + effectiveSni + ")");
+                            bool probeOk = Run32KbAntiFreezeProbeAsync(mux, 2400).GetAwaiter().GetResult();
+                            if (!probeOk)
+                            {
+                                hitFreeze = true;
+                                mux.Dispose();
+                                mux = null;
+                                throw new IOException("TSPU 16KB stream freeze detected on " + node.Name + " (" + connectHost + ")");
+                            }
+                            LastAntiFreezeProbePassed = true;
+                            node.ProbeVerified = true;
                         }
-                        node.ProbeVerified = true;
-                    }
 
-                    ActiveEffectiveSni = effectiveSni;
-                    lock (_nodesLock)
-                    {
-                        node.IsOnline = true;
-                        node.FailCount = 0;
-                        node.LatencyMs = measuredRtt;
-                        node.LastHealthMeasuredUtc = DateTime.UtcNow;
-                        SnapshotNodeHealthLocked(node);
+                        ActiveEffectiveSni = effectiveSni;
+                        lock (_nodesLock)
+                        {
+                            node.ResolvedConnectIp = connectHost;
+                            node.ForceTls12 = tryForceTls12;
+                            node.PreferredDpiProfile = profileToUse;
+                            node.IsOnline = true;
+                            node.FailCount = 0;
+                            node.LatencyMs = measuredRtt;
+                            node.LastHealthMeasuredUtc = DateTime.UtcNow;
+                            SnapshotNodeHealthLocked(node);
+                        }
+                        return mux;
                     }
-                    return mux;
-                }
-                catch (UnauthorizedAccessException)
-                {
-                    if (mux != null) mux.Dispose();
-                    try { tcp.Close(); } catch { }
-                    try { ((IDisposable)tcp).Dispose(); } catch { }
-                    throw;
-                }
-                catch (TimeoutException tex)
-                {
-                    lastErr = tex;
-                    if (mux != null) mux.Dispose();
-                    try { tcp.Close(); } catch { }
-                    try { ((IDisposable)tcp).Dispose(); } catch { }
-                    lock (_nodesLock)
+                    catch (UnauthorizedAccessException)
                     {
-                        node.IsOnline = false;
-                        node.ProbeVerified = false;
-                        node.FailCount++;
-                        node.LatencyMs = 9999;
-                        node.LastHealthMeasuredUtc = DateTime.UtcNow;
-                        SnapshotNodeHealthLocked(node);
+                        if (mux != null) mux.Dispose();
+                        try { tcp.Close(); } catch { }
+                        try { ((IDisposable)tcp).Dispose(); } catch { }
+                        throw;
                     }
-                    break;
-                }
-                catch (Exception ex)
-                {
-                    lastErr = ex;
-                    if (mux != null) mux.Dispose();
-                    try { tcp.Close(); } catch { }
-                    try { ((IDisposable)tcp).Dispose(); } catch { }
+                    catch (TimeoutException tex)
+                    {
+                        lastErr = tex;
+                        if (mux != null) mux.Dispose();
+                        try { tcp.Close(); } catch { }
+                        try { ((IDisposable)tcp).Dispose(); } catch { }
+                        if (!node.IsCloudflareWs)
+                        {
+                            lock (_nodesLock)
+                            {
+                                node.IsOnline = false;
+                                node.ProbeVerified = false;
+                                node.FailCount++;
+                                node.LatencyMs = 9999;
+                                node.LastHealthMeasuredUtc = DateTime.UtcNow;
+                                SnapshotNodeHealthLocked(node);
+                            }
+                        }
+                        break;
+                    }
+                    catch (Exception ex)
+                    {
+                        lastErr = ex;
+                        if (mux != null) mux.Dispose();
+                        try { tcp.Close(); } catch { }
+                        try { ((IDisposable)tcp).Dispose(); } catch { }
 
-                    if (ex.Message != null && ex.Message.IndexOf("CLOCK_RESYNCED", StringComparison.OrdinalIgnoreCase) >= 0)
-                    {
-                        if (maxAttempts < 2) maxAttempts = 2;
-                        continue;
-                    }
+                        if (ex.Message != null && ex.Message.IndexOf("CLOCK_RESYNCED", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            if (attempt == 0 && maxAttemptsPerTarget < 2) maxAttemptsPerTarget = 2;
+                            continue;
+                        }
 
-                    // Эскалация Anti-DPI Shield v2: меняем профиль фрагментации ClientHello + вращаем SNI
-                    if (_enableDpiFragment && node.EnableDpiSplit && node.UseTls)
-                    {
-                        _activeDpiProfile = (_activeDpiProfile + 1) % 3;
-                        Interlocked.Increment(ref _sniRotationIndex);
-                        AntiFreezeEscalations++;
+                        if (node.IsCloudflareWs && !tryForceTls12 && ex.Message != null && ex.Message.IndexOf("16KB", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            escalateTls12Next = true;
+                            AntiFreezeEscalations++;
+                            continue;
+                        }
+
+                        if (_enableDpiFragment && node.EnableDpiSplit && node.UseTls)
+                        {
+                            _activeDpiProfile = (_activeDpiProfile + 1) % 3;
+                            Interlocked.Increment(ref _sniRotationIndex);
+                            AntiFreezeEscalations++;
+                        }
+                        else if (node.IsCloudflareWs)
+                        {
+                            break;
+                        }
                     }
                 }
             }
 
+            if (hitFreeze)
+            {
+                LastAntiFreezeProbePassed = false;
+                lock (_nodesLock)
+                {
+                    node.ResolvedConnectIp = null;
+                    node.IsOnline = false;
+                    node.ProbeVerified = false;
+                    node.FailCount++;
+                    node.LatencyMs = 9999;
+                    node.LastHealthMeasuredUtc = DateTime.UtcNow;
+                    SnapshotNodeHealthLocked(node);
+                }
+            }
             if (lastErr != null) throw lastErr;
             return null;
         }
@@ -4961,13 +5031,15 @@ namespace PixelTunnel
             out bool negotiatedMuxV3,
             string overrideSni = null,
             int dpiProfile = -1,
-            bool disableDpiSplit = false)
+            bool disableDpiSplit = false,
+            bool forceTls12 = false)
         {
             string sniHost = string.IsNullOrEmpty(overrideSni) ? node.Sni : overrideSni;
             int prof = (dpiProfile >= 0) ? dpiProfile : _activeDpiProfile;
 
             DpiFragmentingStream fragStream = new DpiFragmentingStream(serverTcp.GetStream(), sniHost, prof);
-            fragStream.FragmentActive = !disableDpiSplit && _enableDpiFragment && node.EnableDpiSplit;
+            bool splitWanted = !disableDpiSplit && ((_enableDpiFragment && node.EnableDpiSplit) || forceTls12 || (prof == 2 && node.IsCloudflareWs));
+            fragStream.FragmentActive = splitWanted;
             Stream transportStream = fragStream;
 
             if (node.UseTls)
@@ -4987,17 +5059,24 @@ namespace PixelTunnel
                     return _allowSelfSignedFallback;
                 });
 
-                try
-                {
-                    ssl.AuthenticateAsClient(sniHost, null, (SslProtocols)12288 | SslProtocols.Tls12, false);
-                }
-                catch (ArgumentException)
+                if (forceTls12 || node.ForceTls12)
                 {
                     ssl.AuthenticateAsClient(sniHost, null, SslProtocols.Tls12, false);
                 }
-                catch (NotSupportedException)
+                else
                 {
-                    ssl.AuthenticateAsClient(sniHost, null, SslProtocols.Tls12, false);
+                    try
+                    {
+                        ssl.AuthenticateAsClient(sniHost, null, (SslProtocols)12288 | SslProtocols.Tls12, false);
+                    }
+                    catch (ArgumentException)
+                    {
+                        ssl.AuthenticateAsClient(sniHost, null, SslProtocols.Tls12, false);
+                    }
+                    catch (NotSupportedException)
+                    {
+                        ssl.AuthenticateAsClient(sniHost, null, SslProtocols.Tls12, false);
+                    }
                 }
 
                 fragStream.FragmentActive = false;
@@ -5677,6 +5756,51 @@ namespace PixelTunnel
             return false;
         }
 
+        private static List<string> ResolveBenchmarkConnectTargets(PixelServerNode node)
+        {
+            var result = new List<string>();
+            if (node == null || string.IsNullOrEmpty(node.Host)) return result;
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            Action<string> addTarget = (t) =>
+            {
+                if (string.IsNullOrEmpty(t) || result.Count >= 6) return;
+                if (seen.Add(t)) result.Add(t);
+            };
+
+            IPAddress parsedIp;
+            if (IPAddress.TryParse(node.Host, out parsedIp))
+            {
+                addTarget(node.Host);
+                return result;
+            }
+            if (!string.IsNullOrEmpty(node.ResolvedConnectIp))
+            {
+                addTarget(node.ResolvedConnectIp);
+            }
+            try
+            {
+                IPAddress[] addrs = Dns.GetHostAddresses(node.Host);
+                if (addrs != null)
+                {
+                    foreach (IPAddress addr in addrs)
+                    {
+                        if (addr.AddressFamily == AddressFamily.InterNetwork)
+                            addTarget(addr.ToString());
+                    }
+                }
+            }
+            catch { }
+            if (node.IsCloudflareWs)
+            {
+                foreach (string cfIp in CLOUDFLARE_ANYCAST_FALLBACK_IPS)
+                {
+                    addTarget(cfIp);
+                }
+            }
+            if (result.Count == 0) addTarget(node.Host);
+            return result;
+        }
+
         private static string ResolveBenchmarkConnectTarget(string host)
         {
             if (string.IsNullOrEmpty(host)) return host;
@@ -5696,6 +5820,105 @@ namespace PixelTunnel
             }
             catch { }
             return host;
+        }
+
+        private sealed class BenchProbeAttemptResult
+        {
+            public bool Ok;
+            public bool AntiFreezeOk;
+            public bool IsFreeze;
+            public bool IsClockResync;
+            public bool IsFatalLicense;
+            public bool SupportsMuxV3;
+            public int HandshakeMs;
+            public string Error;
+        }
+
+        private static BenchProbeAttemptResult RunSingleBenchmarkProbe(
+            PixelServerNode node,
+            string connectTarget,
+            string effectiveSni,
+            int timeoutMs,
+            int dpiProfile,
+            bool disableSplit,
+            bool forceTls12)
+        {
+            var outRes = new BenchProbeAttemptResult { SupportsMuxV3 = node.SupportsMuxV3 };
+            TcpClient tcp = new TcpClient();
+            Pwp3MuxClient tempMux = null;
+            try
+            {
+                tcp.NoDelay = true;
+                tcp.ReceiveTimeout = timeoutMs;
+                tcp.SendTimeout = timeoutMs;
+
+                Stopwatch sw = Stopwatch.StartNew();
+                IAsyncResult ar = tcp.BeginConnect(connectTarget, node.Port, null, null);
+                WaitHandle wh = ar.AsyncWaitHandle;
+                try
+                {
+                    if (!wh.WaitOne(Math.Min(timeoutMs, 2400)))
+                    {
+                        outRes.Error = "TCP таймаут";
+                        return outRes;
+                    }
+                    tcp.EndConnect(ar);
+                }
+                finally
+                {
+                    try { wh.Close(); } catch { }
+                }
+
+                PixelStreamCipher enc;
+                PixelStreamCipher dec;
+                bool nativeBulk;
+                bool muxOk;
+                Stream tr = HandshakeWithServer(tcp, node, node.SupportsMuxV3, out enc, out dec, out nativeBulk, out muxOk, effectiveSni, dpiProfile, disableSplit, forceTls12);
+                sw.Stop();
+                outRes.HandshakeMs = (int)Math.Max(1L, sw.ElapsedMilliseconds);
+
+                if (muxOk)
+                {
+                    tempMux = new Pwp3MuxClient("DiagBench", node, tcp, tr, enc, dec, nativeBulk);
+                    bool freezeOk = (node.UseTls && _enableAntiFreezeProbe)
+                        ? Run32KbAntiFreezeProbeAsync(tempMux, 2400).GetAwaiter().GetResult()
+                        : true;
+                    outRes.AntiFreezeOk = freezeOk;
+                    if (!freezeOk)
+                    {
+                        outRes.IsFreeze = true;
+                        outRes.Error = "ТСПУ 16KB фриз";
+                        return outRes;
+                    }
+                    outRes.Ok = true;
+                    return outRes;
+                }
+
+                outRes.SupportsMuxV3 = false;
+                outRes.AntiFreezeOk = true;
+                outRes.Ok = true;
+                try { tr.Close(); } catch { }
+                return outRes;
+            }
+            catch (Exception ex)
+            {
+                if (ex is UnauthorizedAccessException || !string.IsNullOrEmpty(LastLicenseError))
+                {
+                    outRes.IsFatalLicense = true;
+                }
+                if (ex.Message != null && ex.Message.IndexOf("CLOCK_RESYNCED", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    outRes.IsClockResync = true;
+                }
+                outRes.Error = ex.Message;
+                return outRes;
+            }
+            finally
+            {
+                if (tempMux != null) tempMux.Dispose();
+                try { tcp.Close(); } catch { }
+                try { ((IDisposable)tcp).Dispose(); } catch { }
+            }
         }
 
         /// <summary>
@@ -5718,6 +5941,7 @@ namespace PixelTunnel
                 PixelServerNode node = snapshot[i];
                 tasks[i] = Task.Run(() =>
                 {
+                    int baseProf = node.PreferredDpiProfile >= 0 ? node.PreferredDpiProfile : _activeDpiProfile;
                     var res = new NodeBenchmarkResult
                     {
                         Name = node.Name,
@@ -5730,140 +5954,111 @@ namespace PixelTunnel
                         EffectiveSni = ResolveEffectiveSni(node, _sniRotationIndex)
                     };
 
-                    string connectTarget = ResolveBenchmarkConnectTarget(node.Host);
-                    for (int benchAttempt = 0; benchAttempt < 2; benchAttempt++)
+                    List<string> targets = ResolveBenchmarkConnectTargets(node);
+                    bool anyFreeze = false;
+                    BenchProbeAttemptResult winningProbe = null;
+                    string winningIp = null;
+                    bool winningTls12 = node.ForceTls12;
+                    int winningProf = baseProf;
+                    BenchProbeAttemptResult lastProbe = null;
+
+                    for (int ti = 0; ti < targets.Count; ti++)
                     {
-                        TcpClient tcp = new TcpClient();
-                        Pwp3MuxClient tempMux = null;
-                        try
+                        string connectTarget = targets[ti];
+                        bool initialDisableSplit = !node.EnableDpiSplit && node.PreferredDpiProfile < 0 && !node.ForceTls12;
+                        BenchProbeAttemptResult p = null;
+                        for (int cRetry = 0; cRetry < 2; cRetry++)
                         {
-                            tcp.NoDelay = true;
-                            tcp.ReceiveTimeout = timeoutMs;
-                            tcp.SendTimeout = timeoutMs;
-
-                            Stopwatch sw = Stopwatch.StartNew();
-                            IAsyncResult ar = tcp.BeginConnect(connectTarget, node.Port, null, null);
-                            WaitHandle wh = ar.AsyncWaitHandle;
-                            try
-                            {
-                                if (!wh.WaitOne(Math.Min(timeoutMs, 2400)))
-                                {
-                                    try { tcp.Close(); } catch { }
-                                    try { ((IDisposable)tcp).Dispose(); } catch { }
-                                    if (benchAttempt == 0)
-                                    {
-                                        continue;
-                                    }
-                                    res.Ok = false;
-                                    res.Error = "TCP таймаут";
-                                    lock (_nodesLock)
-                                    {
-                                        node.IsOnline = false;
-                                        node.ProbeVerified = false;
-                                        node.FailCount++;
-                                        node.LatencyMs = 9999;
-                                        node.LastHealthMeasuredUtc = DateTime.UtcNow;
-                                        SnapshotNodeHealthLocked(node);
-                                    }
-                                    return res;
-                                }
-                                tcp.EndConnect(ar);
-                            }
-                            finally
-                            {
-                                try { wh.Close(); } catch { }
-                            }
-
-                            PixelStreamCipher enc;
-                            PixelStreamCipher dec;
-                            bool nativeBulk;
-                            bool muxOk;
-                            Stream tr = HandshakeWithServer(tcp, node, node.SupportsMuxV3, out enc, out dec, out nativeBulk, out muxOk, res.EffectiveSni, _activeDpiProfile);
-                            sw.Stop();
-                            res.HandshakeMs = (int)Math.Max(1L, sw.ElapsedMilliseconds);
-
-                            if (muxOk)
-                            {
-                                tempMux = new Pwp3MuxClient("DiagBench", node, tcp, tr, enc, dec, nativeBulk);
-                                if (node.UseTls && _enableAntiFreezeProbe)
-                                {
-                                    res.AntiFreezeOk = Run32KbAntiFreezeProbeAsync(tempMux, 2400).GetAwaiter().GetResult();
-                                }
-                                else
-                                {
-                                    res.AntiFreezeOk = true;
-                                }
-
-                                if (!res.AntiFreezeOk)
-                                {
-                                    res.Ok = false;
-                                    res.Error = "ТСПУ 16KB фриз";
-                                    lock (_nodesLock)
-                                    {
-                                        node.ProbeVerified = false;
-                                        node.IsOnline = false;
-                                        node.FailCount++;
-                                        node.LatencyMs = 9999;
-                                        node.LastHealthMeasuredUtc = DateTime.UtcNow;
-                                        SnapshotNodeHealthLocked(node);
-                                    }
-                                    return res;
-                                }
-
-                                res.Ok = true;
-                                res.Error = null;
-                                lock (_nodesLock)
-                                {
-                                    node.IsOnline = true;
-                                    node.ProbeVerified = true;
-                                    node.FailCount = 0;
-                                    node.LatencyMs = Math.Max(1, res.HandshakeMs / 2);
-                                    node.LastHealthMeasuredUtc = DateTime.UtcNow;
-                                    SnapshotNodeHealthLocked(node);
-                                }
-                            }
-                            else
-                            {
-                                // PWP-2 fallback node
-                                res.Ok = true;
-                                res.Error = null;
-                                res.AntiFreezeOk = true;
-                                lock (_nodesLock)
-                                {
-                                    node.IsOnline = true;
-                                    node.FailCount = 0;
-                                    node.LatencyMs = Math.Max(1, res.HandshakeMs / 2);
-                                    node.LastHealthMeasuredUtc = DateTime.UtcNow;
-                                    SnapshotNodeHealthLocked(node);
-                                }
-                                try { tr.Close(); } catch { }
-                            }
-                            break;
-                        }
-                        catch (Exception ex)
-                        {
-                            if (benchAttempt == 0 && ex.Message != null && ex.Message.IndexOf("CLOCK_RESYNCED", StringComparison.OrdinalIgnoreCase) >= 0)
+                            p = RunSingleBenchmarkProbe(node, connectTarget, res.EffectiveSni, timeoutMs, baseProf, initialDisableSplit, node.ForceTls12);
+                            lastProbe = p;
+                            if (p.Ok || p.IsFatalLicense || p.IsFreeze) break;
+                            if (p.IsClockResync || !node.IsCloudflareWs)
                             {
                                 continue;
                             }
-                            res.Ok = false;
-                            res.Error = ex.Message;
-                            lock (_nodesLock)
-                            {
-                                node.IsOnline = false;
-                                node.ProbeVerified = false;
-                                node.FailCount++;
-                                node.LatencyMs = 9999;
-                                node.LastHealthMeasuredUtc = DateTime.UtcNow;
-                                SnapshotNodeHealthLocked(node);
-                            }
                             break;
                         }
-                        finally
+                        if (p != null && p.IsFatalLicense)
                         {
-                            if (tempMux != null) tempMux.Dispose();
-                            try { tcp.Close(); } catch { }
-                            try { ((IDisposable)tcp).Dispose(); } catch { }
+                            res.Ok = false;
+                            res.Error = p.Error;
+                            break;
+                        }
+                        if (p != null && p.Ok)
+                        {
+                            winningProbe = p;
+                            winningIp = connectTarget;
+                            winningTls12 = node.ForceTls12;
+                            winningProf = baseProf;
+                            break;
+                        }
+                        if (p != null && p.IsFreeze)
+                        {
+                            anyFreeze = true;
+                            if (node.IsCloudflareWs && !node.ForceTls12)
+                            {
+                                BenchProbeAttemptResult p12 = RunSingleBenchmarkProbe(node, connectTarget, res.EffectiveSni, timeoutMs, 2, false, true);
+                                lastProbe = p12;
+                                if (p12.IsFatalLicense)
+                                {
+                                    res.Ok = false;
+                                    res.Error = p12.Error;
+                                    break;
+                                }
+                                if (p12.Ok)
+                                {
+                                    winningProbe = p12;
+                                    winningIp = connectTarget;
+                                    winningTls12 = true;
+                                    winningProf = 2;
+                                    AntiFreezeEscalations++;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    if (winningProbe != null)
+                    {
+                        res.Ok = true;
+                        res.Error = null;
+                        res.HandshakeMs = winningProbe.HandshakeMs;
+                        res.AntiFreezeOk = winningProbe.AntiFreezeOk;
+                        res.SupportsMuxV3 = winningProbe.SupportsMuxV3;
+                        if (winningTls12) res.DpiProfile = "TlsRecordSplit/TLS1.2";
+                        LastAntiFreezeProbePassed = true;
+                        lock (_nodesLock)
+                        {
+                            node.ResolvedConnectIp = winningIp;
+                            node.ForceTls12 = winningTls12;
+                            node.PreferredDpiProfile = winningProf;
+                            node.SupportsMuxV3 = winningProbe.SupportsMuxV3;
+                            node.IsOnline = true;
+                            node.ProbeVerified = winningProbe.SupportsMuxV3;
+                            node.FailCount = 0;
+                            node.LatencyMs = Math.Max(1, winningProbe.HandshakeMs / 2);
+                            node.LastHealthMeasuredUtc = DateTime.UtcNow;
+                            SnapshotNodeHealthLocked(node);
+                        }
+                    }
+                    else
+                    {
+                        res.Ok = false;
+                        res.AntiFreezeOk = !anyFreeze;
+                        res.Error = anyFreeze ? "ТСПУ 16KB фриз" : (lastProbe != null && !string.IsNullOrEmpty(lastProbe.Error) ? lastProbe.Error : "недоступен");
+                        if (anyFreeze)
+                        {
+                            LastAntiFreezeProbePassed = false;
+                        }
+                        lock (_nodesLock)
+                        {
+                            node.ResolvedConnectIp = null;
+                            node.IsOnline = false;
+                            node.ProbeVerified = false;
+                            node.FailCount++;
+                            node.LatencyMs = 9999;
+                            node.LastHealthMeasuredUtc = DateTime.UtcNow;
+                            SnapshotNodeHealthLocked(node);
                         }
                     }
                     return res;
