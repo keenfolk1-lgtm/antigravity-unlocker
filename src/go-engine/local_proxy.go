@@ -185,8 +185,13 @@ func (s *LocalProxyServer) syncTUNState() {
 	cur := s.tun.Status()
 	if want {
 		if !cur.Active {
-			if err := s.tun.Start(); err == nil && s.resolver != nil {
-				s.resolver.CloseIdleConnections()
+			if err := s.tun.Start(); err == nil {
+				if s.resolver != nil {
+					s.resolver.CloseIdleConnections()
+				}
+				if s.mux != nil {
+					s.mux.OnTUNStateChanged()
+				}
 			}
 		}
 		return
@@ -195,6 +200,9 @@ func (s *LocalProxyServer) syncTUNState() {
 		_ = s.tun.Stop()
 		if s.resolver != nil {
 			s.resolver.CloseIdleConnections()
+		}
+		if s.mux != nil {
+			s.mux.OnTUNStateChanged()
 		}
 	}
 }
@@ -230,6 +238,26 @@ func (s *LocalProxyServer) collectBypassNodeIPs() []net.IP {
 		}
 		seen[key] = struct{}{}
 		out = append(out, v4)
+	}
+	for _, cfIP := range defaultCloudflareAnycastFallbackIPs {
+		if ip := net.ParseIP(cfIP); ip != nil {
+			addIP(ip)
+		}
+	}
+	if cfg != nil {
+		for _, vt := range cfg.V5Transports {
+			ep := strings.TrimSpace(vt.Endpoint)
+			if ep == "" {
+				continue
+			}
+			if h, _, err := net.SplitHostPort(ep); err == nil {
+				ep = h
+			}
+			ep = strings.Trim(ep, "[]")
+			if ip := net.ParseIP(ep); ip != nil {
+				addIP(ip)
+			}
+		}
 	}
 	for _, h := range hosts {
 		h = strings.TrimSpace(h)
@@ -1564,6 +1592,10 @@ func (s *LocalProxyServer) handleSOCKS5UDPAssociate(tcpCtrl net.Conn, isWSL bool
 		return
 	}
 
+	if s.mux.ActivePWP5SessionOnlyCheck() {
+		_, _ = tcpCtrl.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		return
+	}
 	sessCtx, cancelSess := context.WithTimeout(context.Background(), 10*time.Second)
 	sess, err := s.mux.GetOrConnectSession(sessCtx, "ai")
 	cancelSess()
@@ -1716,7 +1748,9 @@ func (s *LocalProxyServer) dialUpstreamTCPDetailedWithClient(ctx context.Context
 
 	if decision.Action == "PROXY" && s.mux != nil {
 		var initialData []byte
-		if clientPtr != nil && *clientPtr != nil && s.mux.SupportsPWP5ZeroRTT() && IsPWP5AIDomain(host) && (port == 443 || port == 8443) {
+		if clientPtr != nil && *clientPtr != nil && s.mux.SupportsPWP5ZeroRTT() &&
+			((IsPWP5AIDomain(host) && (port == 443 || port == 8443)) ||
+				(IsPWP5TelegramTarget(host) && (port == 443 || port == 80 || port == 5222))) {
 			initialData, *clientPtr = peek0RTTPayload(*clientPtr, 4096, 8*time.Millisecond)
 		}
 		return s.mux.OpenStreamWithPayload(ctx, decision.Role, host, port, initialData)

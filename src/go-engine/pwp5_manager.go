@@ -378,9 +378,23 @@ func (m *MuxManager) markNetwork16KBClamped(netFP, reason string) {
 	}
 }
 
+// ActivePWP5SessionOnlyCheck reports whether a live PWP-5 session is currently attached.
 func (m *MuxManager) ActivePWP5SessionOnlyCheck() bool {
 	s, _ := m.ActivePWP5Session()
 	return s != nil
+}
+
+// OnTUNStateChanged flushes pre-dialed Hydra-16 sockets so future sockets bind to the updated NIC routing.
+func (m *MuxManager) OnTUNStateChanged() {
+	if m == nil {
+		return
+	}
+	m.pwp5Mu.Lock()
+	h := m.pwp5Hydra
+	m.pwp5Mu.Unlock()
+	if h != nil {
+		h.FlushPreDialPool()
+	}
 }
 
 func (m *MuxManager) shouldPreferPWP5Primary(cfg *EngineConfig) bool {
@@ -684,23 +698,24 @@ func (m *MuxManager) getOrConnectPWP5SessionWithMode(ctx context.Context, role s
 				}
 			}
 			res, err := DialHydra16(dCtx, Hydra16ClientConfig{
-				SNI:              sni,
-				AnycastIPs:       anycast,
-				SyncPath:         syncPath,
-				UUID:             uuid,
-				HWID:             hwid,
-				EdgeSecret:       sec,
-				UTLSProfile:      utlsProf,
-				DPIProfile:       DPIProfile(cfg.V2.DPIProfile),
-				EnableSplit:      n.Frag,
-				Pins:             cfg.PinnedSPKI,
-				RequirePin:       requirePin,
-				RootCAs:          rootCAs,
-				InsecureTestOnly: insecure,
-				Workers:          Hydra16DefaultWorkers,
-				CanaryInterval:   3 * time.Minute,
-				CanaryProbeFunc:  canaryFn,
-				DialControl:      dialCtrl,
+				SNI:                 sni,
+				AnycastIPs:          anycast,
+				SyncPath:            syncPath,
+				UUID:                uuid,
+				HWID:                hwid,
+				EdgeSecret:          sec,
+				UTLSProfile:         utlsProf,
+				DPIProfile:          DPIProfile(cfg.V2.DPIProfile),
+				EnableSplit:         n.Frag,
+				Pins:                cfg.PinnedSPKI,
+				RequirePin:          requirePin,
+				RootCAs:             rootCAs,
+				InsecureTestOnly:    insecure,
+				Workers:             Hydra16DefaultWorkers,
+				CanaryInterval:      3 * time.Minute,
+				CanaryProbeFunc:     canaryFn,
+				DialControl:         dialCtrl,
+				DialControlProvider: m.getDialControl,
 			})
 			cancel()
 			if err == nil && res != nil && res.Carrier != nil {
@@ -766,6 +781,10 @@ func (m *MuxManager) getOrConnectPWP5SessionWithMode(ctx context.Context, role s
 	}
 
 	scheme, _ := ParsePaddingScheme(shaperSpec)
+	dynShaper := NewDynamicShaper(scheme)
+	if carrier.Name() == "hydra-16" {
+		dynShaper.SetPassthrough(true)
+	}
 	sessCfg := PWP5SessionConfig{
 		SessionID:      respFields.SessionID,
 		IsServer:       false,
@@ -775,7 +794,7 @@ func (m *MuxManager) getOrConnectPWP5SessionWithMode(ctx context.Context, role s
 		ResumeTicket:   append([]byte(nil), respFields.ResumeTicket[:]...),
 		MaxReplayBytes: PWP5DefaultClientReplayBytes,
 		MaxQueueBytes:  PWP5DefaultClientQueueBytes,
-		Shaper:         NewDynamicShaper(scheme),
+		Shaper:         dynShaper,
 		OnMigration: func(oldC, newC string, replayed int) {
 			m.PublishXRayEvent(XRayEvent{
 				Kind:    "migration",
@@ -888,19 +907,20 @@ func (m *MuxManager) migratePWP5Session(sess *PWP5Session, failed PWP5Carrier, r
 			sec = edgeSecret
 		}
 		res, err := DialHydra16Resume(ctx, Hydra16ClientConfig{
-			SNI:              sni,
-			AnycastIPs:       anycast,
-			SyncPath:         syncPath,
-			UUID:             uuid,
-			HWID:             hwid,
-			EdgeSecret:       sec,
-			UTLSProfile:      utlsProf,
-			EnableSplit:      n.Frag,
-			Pins:             cfg.PinnedSPKI,
-			RootCAs:          rootCAs,
-			InsecureTestOnly: insecure,
-			Workers:          Hydra16DefaultWorkers,
-			DialControl:      dialCtrl,
+			SNI:                 sni,
+			AnycastIPs:          anycast,
+			SyncPath:            syncPath,
+			UUID:                uuid,
+			HWID:                hwid,
+			EdgeSecret:          sec,
+			UTLSProfile:         utlsProf,
+			EnableSplit:         n.Frag,
+			Pins:                cfg.PinnedSPKI,
+			RootCAs:             rootCAs,
+			InsecureTestOnly:    insecure,
+			Workers:             Hydra16DefaultWorkers,
+			DialControl:         dialCtrl,
+			DialControlProvider: m.getDialControl,
 		}, sid, ackBase, sackMask, ticket)
 		if err == nil && res != nil && res.Carrier != nil {
 			if sErr := sess.SwitchCarrierWithPeerAck(res.Carrier, 0, 0, false); sErr == nil {

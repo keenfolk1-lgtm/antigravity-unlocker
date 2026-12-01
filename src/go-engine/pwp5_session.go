@@ -78,6 +78,44 @@ func IsPWP5AIDomain(hostPort string) bool {
 	return false
 }
 
+// IsPWP5TelegramTarget reports whether hostPort targets Telegram domains or official MTProto DC IPs.
+func IsPWP5TelegramTarget(hostPort string) bool {
+	host := strings.TrimSpace(hostPort)
+	if host == "" {
+		return false
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if host == "" {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return IsTelegramDCIP(ip)
+	}
+	tgSuffixes := []string{
+		"telegram.org",
+		"t.me",
+		"tx.me",
+		"tdesktop.com",
+		"telegram-cdn.org",
+		"cdn-telegram.org",
+	}
+	for _, suf := range tgSuffixes {
+		if host == suf || strings.HasSuffix(host, "."+suf) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsPWP5RealtimeTarget reports whether hostPort targets latency-sensitive AI or Telegram endpoints.
+func IsPWP5RealtimeTarget(hostPort string) bool {
+	return IsPWP5AIDomain(hostPort) || IsPWP5TelegramTarget(hostPort)
+}
+
 // PWP5PriorityClass orders outbound PWP-5 frames (Control > AI Realtime > Interactive > Bulk).
 type PWP5PriorityClass int
 
@@ -866,13 +904,14 @@ func (a pwp5Addr) String() string  { return string(a) }
 
 // PWP5Stream is a bidirectional, shaped, flow-controlled stream inside a PWP5Session.
 type PWP5Stream struct {
-	id         uint32
-	targetAddr string
-	isAI       atomic.Bool
+	id          uint32
+	targetAddr  string
+	isAI        atomic.Bool
+	isTelegram  atomic.Bool
 	bulkDemoted atomic.Bool
 	txBytesSent atomic.Int64
-	sess       *PWP5Session
-	shaper     *StreamShaper
+	sess        *PWP5Session
+	shaper      *StreamShaper
 
 	rxMu       sync.Mutex
 	rxChunks   [][]byte
@@ -911,7 +950,23 @@ func newPWP5Stream(id uint32, targetAddr string, initialSendWin int64, sess *PWP
 	if IsPWP5AIDomain(targetAddr) {
 		st.isAI.Store(true)
 	}
+	if IsPWP5TelegramTarget(targetAddr) {
+		st.isTelegram.Store(true)
+	}
 	return st
+}
+
+func (s *PWP5Stream) prioFlags() (isRealtime bool, isBulk bool) {
+	if s.IsAI() {
+		return true, false
+	}
+	if s.isTelegram.Load() {
+		if s.bulkDemoted.Load() {
+			return false, true
+		}
+		return s.txBytesSent.Load() < 131072, false
+	}
+	return false, s.bulkDemoted.Load()
 }
 
 func (s *PWP5Stream) ID() uint32           { return s.id }
@@ -1097,6 +1152,7 @@ func (s *PWP5Stream) Write(p []byte) (int, error) {
 		s.txMu.Unlock()
 
 		isAI := s.IsAI()
+		isTG := s.isTelegram.Load()
 		toSend := stepBuf[:allowed]
 		segments := s.shaper.ShapeNextWrite(toSend)
 		for _, seg := range segments {
@@ -1105,7 +1161,7 @@ func (s *PWP5Stream) Write(p []byte) (int, error) {
 					Type:     PWP5FrameWaste,
 					StreamID: 0,
 					PadLen:   seg.PadLen,
-				}, isAI, false)
+				}, isAI || isTG, false)
 				continue
 			}
 			// Keep every segment <= PWP5MaxFramePayload.
@@ -1116,17 +1172,23 @@ func (s *PWP5Stream) Write(p []byte) (int, error) {
 				if take == len(part) {
 					pad = seg.PadLen
 				}
-				isBulk := !isAI && s.bulkDemoted.Load()
+				isRT, isBulk := s.prioFlags()
 				if err := s.sess.enqueueStreamFrame(s.closedCh, deadline, PWP5Frame{
 					Type:     PWP5FrameData,
 					StreamID: s.id,
 					Payload:  bytes.Clone(part[:take]),
 					PadLen:   pad,
-				}, isAI, isBulk); err != nil {
+				}, isRT, isBulk); err != nil {
 					return totalWritten, err
 				}
-				if !isAI && !isBulk && take > 0 && s.txBytesSent.Add(int64(take)) >= 65536 {
-					s.bulkDemoted.Store(true)
+				if !isAI && !isBulk && take > 0 {
+					demoteAt := int64(65536)
+					if isTG {
+						demoteAt = 262144
+					}
+					if s.txBytesSent.Add(int64(take)) >= demoteAt {
+						s.bulkDemoted.Store(true)
+					}
 				}
 				totalWritten += take
 				part = part[take:]
@@ -1200,12 +1262,11 @@ func (s *PWP5Stream) CloseWrite() error {
 	deadline := s.txDeadline
 	s.txMu.Unlock()
 	signalPWP5NonBlocking(s.txWinNotify)
-	isAI := s.IsAI()
-	isBulk := !isAI && s.bulkDemoted.Load()
+	isRT, isBulk := s.prioFlags()
 	return s.sess.enqueueStreamFrame(s.closedCh, deadline, PWP5Frame{
 		Type:     PWP5FrameFin,
 		StreamID: s.id,
-	}, isAI, isBulk)
+	}, isRT, isBulk)
 }
 
 func (s *PWP5Stream) Close() error {
@@ -1215,13 +1276,12 @@ func (s *PWP5Stream) Close() error {
 		needFin := !s.txClosed && !s.txReset
 		s.txClosed = true
 		s.txMu.Unlock()
-		isAI := s.IsAI()
-		isBulk := !isAI && s.bulkDemoted.Load()
+		isRT, isBulk := s.prioFlags()
 		if needFin {
 			if err := s.sess.enqueueStreamFrame(nil, time.Now().Add(2*time.Second), PWP5Frame{
 				Type:     PWP5FrameFin,
 				StreamID: s.id,
-			}, isAI, isBulk); err != nil {
+			}, isRT, isBulk); err != nil {
 				_ = s.sess.enqueueFrame(PWP5Frame{
 					Type:     PWP5FrameRst,
 					StreamID: s.id,
@@ -1337,6 +1397,9 @@ func NewPWP5Session(parentCtx context.Context, initialCarrier PWP5Carrier, cfg P
 	}
 	if cfg.Shaper == nil {
 		cfg.Shaper = NewDynamicShaper(nil)
+		if initialCarrier != nil && initialCarrier.Name() == "hydra-16" {
+			cfg.Shaper.SetPassthrough(true)
+		}
 	}
 
 	ctx, cancel := context.WithCancel(parentCtx)
@@ -1442,6 +1505,9 @@ func (s *PWP5Session) SwitchCarrierWithPeerAck(newCarrier PWP5Carrier, peerAckBa
 
 	if old != nil && old != newCarrier {
 		_ = old.Close()
+	}
+	if s.shaper != nil {
+		s.shaper.SetPassthrough(newCarrier.Name() == "hydra-16")
 	}
 	go s.runCarrierReader(newCarrier, gen)
 
@@ -1634,8 +1700,8 @@ func (s *PWP5Session) maintenanceLoop() {
 				// did not run server-side RTO retransmission: PWP5FrameMigrate prompts immediate
 				// replay of only the peer's unacked frames (AckBase/SackMask are stamped on send).
 				if !s.cfg.IsServer {
-					if gapAge := s.reliability.OutOfOrderGapAge(now); gapAge >= 1200*time.Millisecond &&
-						(lastGapMigrateAt.IsZero() || now.Sub(lastGapMigrateAt) >= 1500*time.Millisecond) {
+					if gapAge := s.reliability.OutOfOrderGapAge(now); gapAge >= 900*time.Millisecond &&
+						(lastGapMigrateAt.IsZero() || now.Sub(lastGapMigrateAt) >= 1200*time.Millisecond) {
 						lastGapMigrateAt = now
 						_ = s.enqueueFrame(PWP5Frame{Type: PWP5FrameMigrate}, false, false)
 					}

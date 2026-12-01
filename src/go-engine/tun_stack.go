@@ -1469,6 +1469,13 @@ func (p *TUNPacketProcessor) sendProxyUDP(flow *tunUDPFlow, targetHost string, d
 	assocID := flow.assocID
 	if sess == nil || sess.IsClosed() || assocID == 0 {
 		flow.mu.Unlock()
+		if p.mux.ActivePWP5SessionOnlyCheck() {
+			if recordRadar {
+				seq := p.recordTUNRoute("TUN-UDP", targetHost, dstPort, decision, "", time.Since(t0).Milliseconds(), int64(len(payload)), "udp unavailable over hydra-16")
+				flow.primaryRadarSeq.CompareAndSwap(0, seq)
+			}
+			return
+		}
 		sctx, cancel := context.WithTimeout(p.ctx, 8*time.Second)
 		newSess, err := p.mux.GetOrConnectSession(sctx, flow.role)
 		cancel()

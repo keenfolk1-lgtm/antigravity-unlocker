@@ -196,7 +196,24 @@ func (ps *PaddingScheme) ShapePacket(pktIndex int, data []byte) []ShapedSegment 
 
 // DynamicShaper holds an atomically swappable PaddingScheme updated via server FramePolicyUpdate.
 type DynamicShaper struct {
-	current atomic.Pointer[PaddingScheme]
+	current     atomic.Pointer[PaddingScheme]
+	passthrough atomic.Bool
+}
+
+// SetPassthrough toggles zero-overhead passthrough shaping (used on Hydra-16 sub-16KB HTTP chunks).
+func (ds *DynamicShaper) SetPassthrough(enabled bool) {
+	if ds == nil {
+		return
+	}
+	ds.passthrough.Store(enabled)
+}
+
+// IsPassthrough reports whether passthrough shaping mode is enabled.
+func (ds *DynamicShaper) IsPassthrough() bool {
+	if ds == nil {
+		return false
+	}
+	return ds.passthrough.Load()
 }
 
 // NewDynamicShaper creates a DynamicShaper initialized with scheme (or DefaultPaddingScheme if nil).
@@ -261,6 +278,9 @@ func NewStreamShaper(dyn *DynamicShaper) *StreamShaper {
 
 // ShapeNextWrite transforms an application write into one or more ShapedSegments.
 func (ss *StreamShaper) ShapeNextWrite(data []byte) []ShapedSegment {
+	if ss.dyn != nil && ss.dyn.IsPassthrough() {
+		return []ShapedSegment{{Payload: data}}
+	}
 	ss.mu.Lock()
 	idx := ss.writeIdx
 	ss.writeIdx++

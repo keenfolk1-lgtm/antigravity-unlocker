@@ -2,7 +2,7 @@
   <img src="docs/avatar.png" alt="PixelTunnel" width="68" />
 </p>
 
-# PixelTunnel v3.0.1 — Open-Source AI & IDE Unlocker (Antigravity, Cursor, Claude Code, Windsurf)
+# PixelTunnel v3.0.2 — Open-Source AI & IDE Unlocker (Antigravity, Cursor, Claude Code, Windsurf)
 
 [![Release](https://img.shields.io/github/v/release/keenfolk1-lgtm/antigravity-unlocker?label=release&color=2ea44f)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-blue)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
@@ -17,10 +17,10 @@
 - 📢 **Telegram-канал по обходу (обновления, гайды и помощь)**: [t.me/pixel_antigravity_fix](https://t.me/pixel_antigravity_fix)
 - 🌐 **Официальный сайт / Статус проекта**: [pixelstore.space](https://pixelstore.space/)
 - 💖 **Поддержать бесплатные серверы (Донат)**: [ai.pixelstore.space/donate](https://ai.pixelstore.space/donate)
-- 📦 **Скачать готовый билд**: [GitHub Releases (v3.0.1)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
+- 📦 **Скачать готовый билд**: [GitHub Releases (v3.0.2)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
 
 <p align="center">
-  <img src="docs/ui.png" alt="PixelTunnel v3.0.1 UI — Obsidian Precision + PRISM ASCII" width="760" />
+  <img src="docs/ui.png" alt="PixelTunnel v3.0.2 UI — Obsidian Precision + PRISM ASCII" width="760" />
   <br />
   <sub>Интерфейс PixelTunnel (Obsidian Precision · PRISM ASCII · Windows WPF + встроенное Go uTLS ядро)</sub>
 </p>
@@ -33,6 +33,10 @@
 </table>
 
 ![Схема маршрутизации PixelTunnel](docs/architecture.png)
+
+## Что нового в v3.0.2
+- **Ускорение PWP-5 / Hydra-16 при 16 КБ ТСПУ-блокировке**: добавлен пул прогретых TLS 1.3 соединений (`PreDialPool`, до 8 сокетов с прозрачным повтором при протухшем сокете), параллельная гонка RTT по Cloudflare Anycast IP (выбор самого быстрого IP), до 6 параллельных воркеров (`Hydra16DefaultWorkers=6`), адаптивное «тёплое» окно опроса (`35–65 мс` в первые 12 с после активности) и режим passthrough-шейпера без лишнего раздувания кадров внутри Hydra-16.
+- **Быстрый и стабильный Telegram + TUN поверх Hydra-16**: выделенный приоритетный класс трафика и 0-RTT старт для Telegram DC (`443/80/5222`), мгновенный отказ UDP при активной Hydra-16 без таймаутов, динамическая привязка `IP_UNICAST_IF` со сбросом pre-dial пула при переключении TUN и автоматический bypass всех Cloudflare Anycast IP.
 
 ## Что нового в v3.0.1
 - **Адаптивный выбор транспорта (полнодуплексный PWP-4/WS первым + мгновенный авто-фоллбэк на Hydra-16 при 16 КБ ТСПУ)**: на провайдерах без 16 КБ фриза Cloudflare используется быстрый полнодуплексный `PWP-4/WS` (низкий пинг, полная скорость YouTube/Telegram и пул `mediaPool`); при обнаружении 16 КБ ТСПУ-заморозки (`RunAntiFreezeProbe`) клиент автоматически переключается на `PWP-5 / Hydra-16`, кэширует профиль сети на 10 минут и сбрасывает кэш при смене сети (`Instant Wake`).

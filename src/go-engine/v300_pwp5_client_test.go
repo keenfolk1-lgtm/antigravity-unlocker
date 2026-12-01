@@ -962,17 +962,16 @@ func TestV301Hydra16TightBackpressureAndMultiWorkerDownlink(t *testing.T) {
 	defer c.closeTransportsOnly()
 
 	chunk := bytes.Repeat([]byte("B"), 12*1024)
-	if err := c.SendFrameRecord(context.Background(), chunk); err != nil {
-		t.Fatalf("first 12KB SendFrameRecord: %v", err)
+	for i := 0; i < 4; i++ {
+		if err := c.SendFrameRecord(context.Background(), chunk); err != nil {
+			t.Fatalf("SendFrameRecord(%d) 12KB: %v", i, err)
+		}
 	}
-	if err := c.SendFrameRecord(context.Background(), chunk); err != nil {
-		t.Fatalf("second 12KB SendFrameRecord: %v", err)
-	}
-	// Third 12KB frame exceeds 24KB Hydra16ClientMaxTxQueueBytes and MUST block (backpressure into PWP5PriorityScheduler).
+	// Fifth 12KB frame exceeds 48KB Hydra16ClientMaxTxQueueBytes and MUST block (backpressure into PWP5PriorityScheduler).
 	shortCtx, shortCancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
 	defer shortCancel()
 	if err := c.SendFrameRecord(shortCtx, chunk); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("expected tight 24KB Hydra-16 TX queue backpressure, got err=%v", err)
+		t.Fatalf("expected tight 48KB Hydra-16 TX queue backpressure, got err=%v", err)
 	}
 
 	// 2. Active multi-worker downlink striping: 4 workers pull downlink chunks concurrently when server has queued data.
@@ -1075,5 +1074,237 @@ func TestV301Hydra16TightBackpressureAndMultiWorkerDownlink(t *testing.T) {
 	}
 	if maxInflight.Load() < 2 {
 		t.Fatalf("expected multi-worker parallel downlink striping (maxInflight>=2), got %d", maxInflight.Load())
+	}
+}
+
+func TestV302Hydra16PreDialPoolAndStaleRetry(t *testing.T) {
+	const edgeSecret = "hydra16-predial-secret"
+
+	var recMu sync.Mutex
+	var syncAddrs []string
+	var closeFlags []bool
+
+	ts, err := startMockHydra16Server(t, edgeSecret, func(remoteAddr string, reqClose bool, _ uint32) {
+		recMu.Lock()
+		syncAddrs = append(syncAddrs, remoteAddr)
+		closeFlags = append(closeFlags, reqClose)
+		recMu.Unlock()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ts.Close()
+
+	liveAddr := ts.Listener.Addr().String()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	res, err := DialHydra16(ctx, Hydra16ClientConfig{
+		BaseURL:          ts.URL,
+		AnycastIPs:       []string{liveAddr},
+		SNI:              "ws.pixelstore.space",
+		EdgeSecret:       edgeSecret,
+		UUID:             "free",
+		HWID:             "test-hwid-predial",
+		InsecureTestOnly: true,
+		Workers:          2,
+		DisablePreDial:   false,
+	})
+	if err != nil {
+		t.Fatalf("DialHydra16 pre-dial test failed: %v", err)
+	}
+
+	// Wait briefly for background pre-dial pool to warm at least 1 TLS socket.
+	deadline := time.Now().Add(2 * time.Second)
+	for len(res.Carrier.preDialCh) == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	for i := 0; i < 4; i++ {
+		payload := []byte(fmt.Sprintf("predial-echo-%d-%s", i, strings.Repeat("P", 64)))
+		if err := res.Carrier.SendFrameRecord(ctx, payload); err != nil {
+			_ = res.Carrier.Close()
+			t.Fatalf("SendFrameRecord(%d): %v", i, err)
+		}
+		got, err := res.Carrier.RecvFrameRecord(ctx)
+		if err != nil {
+			_ = res.Carrier.Close()
+			t.Fatalf("RecvFrameRecord(%d): %v", i, err)
+		}
+		if !bytes.Equal(got, payload) {
+			_ = res.Carrier.Close()
+			t.Fatalf("echoed payload %d mismatch", i)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	stats := res.Carrier.Stats()
+	_ = res.Carrier.Close()
+
+	if stats.PreDialHits < 1 {
+		t.Fatalf("expected PreDialHits >= 1, got %d", stats.PreDialHits)
+	}
+	recMu.Lock()
+	syncAddrsCopy := append([]string(nil), syncAddrs...)
+	closeFlagsCopy := append([]bool(nil), closeFlags...)
+	recMu.Unlock()
+	if len(syncAddrsCopy) < 4 {
+		t.Fatalf("expected >=4 sync calls, got %d", len(syncAddrsCopy))
+	}
+	unique := make(map[string]struct{}, len(syncAddrsCopy))
+	for i, addr := range syncAddrsCopy {
+		if !closeFlagsCopy[i] {
+			t.Fatalf("sync call %d missing Connection: close", i)
+		}
+		unique[addr] = struct{}{}
+	}
+	if len(unique) != len(syncAddrsCopy) {
+		t.Fatalf("expected fresh TCP RemoteAddr per pre-dialed request: unique=%d total=%d", len(unique), len(syncAddrsCopy))
+	}
+
+	// Part 2: Inject a closed stale pre-dialed socket and verify transparent single retry with 0 errors.
+	res2, err := DialHydra16(ctx, Hydra16ClientConfig{
+		BaseURL:          ts.URL,
+		AnycastIPs:       []string{liveAddr},
+		SNI:              "ws.pixelstore.space",
+		EdgeSecret:       edgeSecret,
+		UUID:             "free",
+		HWID:             "test-hwid-stale-retry",
+		InsecureTestOnly: true,
+		Workers:          1,
+		DisablePreDial:   true,
+	})
+	if err != nil {
+		t.Fatalf("DialHydra16 stale retry setup failed: %v", err)
+	}
+	defer res2.Carrier.Close()
+
+	c1, c2 := net.Pipe()
+	_ = c1.Close()
+	_ = c2.Close()
+	res2.Carrier.preDialCh <- hydra16PreDialConn{
+		conn:      c1,
+		dialAddr:  liveAddr,
+		epoch:     res2.Carrier.preDialEpoch.Load(),
+		createdAt: time.Now(),
+	}
+
+	stalePayload := []byte("stale-predial-retry-ok")
+	if err := res2.Carrier.SendFrameRecord(ctx, stalePayload); err != nil {
+		t.Fatalf("SendFrameRecord after stale pre-dial: %v", err)
+	}
+	got2, err := res2.Carrier.RecvFrameRecord(ctx)
+	if err != nil || !bytes.Equal(got2, stalePayload) {
+		t.Fatalf("expected stale pre-dial socket to transparently retry and echo %q, got %q err=%v", stalePayload, got2, err)
+	}
+	st2 := res2.Carrier.Stats()
+	if st2.PreDialHits < 1 || st2.ConsecutiveErrs != 0 {
+		t.Fatalf("expected PreDialHits>=1 and ConsecutiveErrs==0 after stale retry, got %+v", st2)
+	}
+}
+
+func TestV302Hydra16AnycastRTTRanking(t *testing.T) {
+	deadLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedAddr := deadLn.Addr().String()
+	_ = deadLn.Close()
+
+	liveLn1, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer liveLn1.Close()
+	go func() {
+		for {
+			c, err := liveLn1.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	liveLn2, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer liveLn2.Close()
+	go func() {
+		for {
+			c, err := liveLn2.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	live1 := liveLn1.Addr().String()
+	live2 := liveLn2.Addr().String()
+	ranked := rankHydra16AnycastIPs(context.Background(), []string{closedAddr, live1, live2}, nil)
+	if len(ranked) != 3 {
+		t.Fatalf("expected 3 ranked addresses, got %v", ranked)
+	}
+	if ranked[0] != live1 && ranked[0] != live2 {
+		t.Fatalf("expected live address at index 0, got %v", ranked)
+	}
+	if ranked[2] != closedAddr {
+		t.Fatalf("expected closed address demoted to tail (index 2), got %v", ranked)
+	}
+}
+
+func TestV302TelegramDC0RTTAndHydra16PassthroughShaper(t *testing.T) {
+	for _, tc := range []struct {
+		target string
+		want   bool
+	}{
+		{"149.154.167.50:443", true},
+		{"91.108.56.130:443", true},
+		{"web.telegram.org:443", true},
+		{"t.me:443", true},
+		{"example.com:443", false},
+	} {
+		if got := IsPWP5TelegramTarget(tc.target); got != tc.want {
+			t.Fatalf("IsPWP5TelegramTarget(%q) = %v, want %v", tc.target, got, tc.want)
+		}
+	}
+
+	dyn := NewDynamicShaper(DefaultPaddingScheme())
+	ss := NewStreamShaper(dyn)
+
+	// Build a synthetic >96B TLS ClientHello record to ensure passthrough bypasses LooksLikeInnerTLSHandshake too.
+	fakeHello := make([]byte, 200)
+	fakeHello[0] = 0x16
+	fakeHello[1] = 0x03
+	fakeHello[2] = 0x01
+	fakeHello[5] = 0x01
+	mtproto := bytes.Repeat([]byte{0x42}, 64)
+
+	dyn.SetPassthrough(true)
+	if segs := ss.ShapeNextWrite(mtproto); len(segs) != 1 || segs[0].PadLen != 0 || segs[0].IsWaste || !bytes.Equal(segs[0].Payload, mtproto) {
+		t.Fatalf("expected unsplit zero-pad passthrough for 64B MTProto payload, got %+v", segs)
+	}
+	if segs := ss.ShapeNextWrite(fakeHello); len(segs) != 1 || segs[0].PadLen != 0 || segs[0].IsWaste || !bytes.Equal(segs[0].Payload, fakeHello) {
+		t.Fatalf("expected unsplit zero-pad passthrough for 200B TLS ClientHello, got %+v", segs)
+	}
+
+	dyn.SetPassthrough(false)
+	if segs := ss.ShapeNextWrite(fakeHello); len(segs) < 2 {
+		t.Fatalf("expected splitting when passthrough is disabled, got %d segment(s)", len(segs))
+	}
+
+	srv := NewLocalProxyServer(LocalProxyOptions{Config: DefaultEngineConfig()})
+	bypassIPs := srv.collectBypassNodeIPs()
+	foundCF := false
+	for _, ip := range bypassIPs {
+		if ip.String() == "188.114.96.3" {
+			foundCF = true
+			break
+		}
+	}
+	if !foundCF {
+		t.Fatalf("expected collectBypassNodeIPs() to include Cloudflare Anycast IP 188.114.96.3, got %v", bypassIPs)
 	}
 }

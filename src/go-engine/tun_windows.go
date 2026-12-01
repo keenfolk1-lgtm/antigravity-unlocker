@@ -587,7 +587,9 @@ func (c *TUNController) handleRelayTCPConn(clientConn net.Conn) {
 	var err error
 	if strings.EqualFold(decision.Action, "PROXY") && c.opts.Mux != nil {
 		var initialData []byte
-		if c.opts.Mux.SupportsPWP5ZeroRTT() && IsPWP5AIDomain(host) && (port == 443 || port == 8443) {
+		if c.opts.Mux.SupportsPWP5ZeroRTT() &&
+			((IsPWP5AIDomain(host) && (port == 443 || port == 8443)) ||
+				(IsPWP5TelegramTarget(host) && (port == 443 || port == 80 || port == 5222))) {
 			initialData, clientConn = peek0RTTPayload(clientConn, 4096, 8*time.Millisecond)
 		}
 		upstream, nodeUsed, err = c.opts.Mux.OpenStreamWithPayload(dialCtx, decision.Role, host, port, initialData)
