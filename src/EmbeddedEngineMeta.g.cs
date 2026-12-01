@@ -3,8 +3,8 @@ namespace PixelTunnel
 {
     internal static class EmbeddedEngineMeta
     {
-        public const string ExpectedSha256 = "a955f56983e02f38f3cd1bd1b693e632ce0f95065012d27ebde4ee34461757b1";
-        public const string EngineVersion = "2.2.4";
+        public const string ExpectedSha256 = "35a5915c855f1aa3beae214ce8f4659aa1e3dacad3c1610a4ddb7c4ce4c1eb78";
+        public const string EngineVersion = "3.0.0";
         public const string ResourceName = "PixelTunnel.pixelcore_utls.gz";
     }
 }

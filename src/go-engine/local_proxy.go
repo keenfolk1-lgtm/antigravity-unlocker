@@ -820,6 +820,53 @@ func (s *LocalProxyServer) handleV4API(w http.ResponseWriter, r *http.Request) {
 		}
 		s.handleActivateKeyAPI(w, r)
 
+	case "/__pixelcore/v4/events":
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		s.handleXRayEventsSSE(w, r)
+
+	case "/__pixelcore/v4/heal-mcp":
+		if r.Method == http.MethodGet {
+			ver, supportsEnv, warning := DetectNodeVersion()
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":                      true,
+				"node_version":            ver,
+				"node_supports_env_proxy": supportsEnv,
+				"node_needs_upgrade":      ver != "" && !supportsEnv,
+				"node_warning":            warning,
+				"paths":                   DefaultMCPConfigPaths(""),
+			})
+			return
+		}
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		s.handleHealMCPAPI(w, r)
+
+	case "/__pixelcore/v4/patch-tiers":
+		if r.Method == http.MethodGet {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":   true,
+				"scan": ScanLanguageServerGeoError(),
+			})
+			return
+		}
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		summary := PatchAntigravityLanguageServers(AntigravityPatchOptions{
+			TiersOnly:        true,
+			RestartProcesses: true,
+		})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"summary": summary,
+		})
+
 	default:
 		http.NotFound(w, r)
 	}
@@ -1160,6 +1207,110 @@ func (s *LocalProxyServer) handleActivateKeyAPI(w http.ResponseWriter, r *http.R
 	})
 }
 
+func (s *LocalProxyServer) handleXRayEventsSSE(w http.ResponseWriter, r *http.Request) {
+	flusher, _ := w.(http.Flusher)
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache, no-store")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	writeSSE := func(ev XRayEvent) bool {
+		b, err := json.Marshal(ev)
+		if err != nil {
+			return false
+		}
+		evKind := strings.TrimSpace(ev.Kind)
+		if evKind == "" {
+			evKind = "xray"
+		}
+		if _, err := fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev.Seq, evKind, b); err != nil {
+			return false
+		}
+		if flusher != nil {
+			flusher.Flush()
+		}
+		return true
+	}
+
+	if s.mux == nil {
+		_, _ = io.WriteString(w, ": mux unavailable\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+		<-r.Context().Done()
+		return
+	}
+
+	recent, ch, unsub := s.mux.EventsBus().Subscribe()
+	defer unsub()
+
+	for _, ev := range recent {
+		if !writeSSE(ev) {
+			return
+		}
+	}
+	if flusher != nil {
+		flusher.Flush()
+	}
+
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-ticker.C:
+			if _, err := io.WriteString(w, ": ping\n\n"); err != nil {
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		case ev, ok := <-ch:
+			if !ok {
+				return
+			}
+			if !writeSSE(ev) {
+				return
+			}
+		}
+	}
+}
+
+func (s *LocalProxyServer) handleHealMCPAPI(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Action string `json:"action"`
+	}
+	_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body)
+	if strings.EqualFold(strings.TrimSpace(body.Action), "rollback") {
+		n, err := RollbackMCPConfigs()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		if s.mux != nil {
+			s.mux.PublishXRayEvent(XRayEvent{
+				Kind:   "mcp_rollback",
+				Detail: fmt.Sprintf("Rolled back %d MCP config file(s)", n),
+			})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "restored": n})
+		return
+	}
+	rep := HealMCPConfigs(s.HTTPPort())
+	if s.mux != nil {
+		s.mux.PublishXRayEvent(XRayEvent{
+			Kind:   "mcp_heal",
+			Detail: fmt.Sprintf("MCP heal: %d servers updated in %d files", rep.ServersHealed, len(rep.UpdatedFiles)),
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"report": rep,
+	})
+}
+
 func (s *LocalProxyServer) handleHTTPConnect(w http.ResponseWriter, r *http.Request, isWSL bool) {
 	host, portStr, err := net.SplitHostPort(r.Host)
 	port := 443
@@ -1497,7 +1648,7 @@ func (s *LocalProxyServer) bridgeTCPConnection(ctx context.Context, client net.C
 	decision := s.matcher.Classify(host)
 	pid, proc := LookupProcessForConnection(client.RemoteAddr(), s.HTTPPort(), s.SOCKSPort())
 	t0 := time.Now()
-	upstream, nodeUsed, err := s.dialUpstreamTCPDetailed(ctx, &decision, host, port, isWSL)
+	upstream, nodeUsed, err := s.dialUpstreamTCPDetailedWithClient(ctx, &decision, host, port, isWSL, &client)
 	lat := time.Since(t0).Milliseconds()
 	errStr := ""
 	if err != nil {
@@ -1529,6 +1680,10 @@ func (s *LocalProxyServer) dialUpstreamTCP(ctx context.Context, decision RuleAct
 }
 
 func (s *LocalProxyServer) dialUpstreamTCPDetailed(ctx context.Context, decision *RuleAction, host string, port int, isWSL bool) (net.Conn, string, error) {
+	return s.dialUpstreamTCPDetailedWithClient(ctx, decision, host, port, isWSL, nil)
+}
+
+func (s *LocalProxyServer) dialUpstreamTCPDetailedWithClient(ctx context.Context, decision *RuleAction, host string, port int, isWSL bool, clientPtr *net.Conn) (net.Conn, string, error) {
 	if decision == nil {
 		decision = &RuleAction{Action: "DIRECT", Rule: "empty", Role: "ai"}
 	}
@@ -1560,7 +1715,11 @@ func (s *LocalProxyServer) dialUpstreamTCPDetailed(ctx context.Context, decision
 	}
 
 	if decision.Action == "PROXY" && s.mux != nil {
-		return s.mux.OpenStream(ctx, decision.Role, host, port)
+		var initialData []byte
+		if clientPtr != nil && *clientPtr != nil && s.mux.SupportsPWP5ZeroRTT() && IsPWP5AIDomain(host) && (port == 443 || port == 8443) {
+			initialData, *clientPtr = peek0RTTPayload(*clientPtr, 4096, 8*time.Millisecond)
+		}
+		return s.mux.OpenStreamWithPayload(ctx, decision.Role, host, port, initialData)
 	}
 
 	// Direct outbound: strictly resolve hostnames via DoH without falling back to OS DNS,

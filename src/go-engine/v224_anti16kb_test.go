@@ -23,6 +23,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -484,4 +485,247 @@ func TestMuxManagerWSRotatesOn16KBFreeze(t *testing.T) {
 		t.Fatalf("expected cached clean WS endpoint 127.0.0.2 (forceTLS12=false), got ok=%v ent=%+v", ok, ent)
 	}
 	_ = sess.Close()
+}
+
+func TestFirstByteSniSplitClientHello(t *testing.T) {
+	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "1")
+
+	short := []byte{0x16, 0x03, 0x01, 0x00, 0x05}
+	if segs := FirstByteSniSplitClientHello(short, "ws.pixelstore.space"); len(segs) != 1 || !bytes.Equal(segs[0], short) {
+		t.Fatalf("expected short ClientHello untouched, got %+v", segs)
+	}
+
+	sni := "ws.pixelstore.space"
+	raw := append([]byte{0x16, 0x03, 0x01, 0x00, 0x40}, bytes.Repeat([]byte{0xAA}, 24)...)
+	raw = append(raw, []byte(sni)...)
+	raw = append(raw, bytes.Repeat([]byte{0xBB}, 21)...)
+
+	segs := FirstByteSniSplitClientHello(raw, sni)
+	if len(segs) != 3 {
+		t.Fatalf("expected 3 TCP segments, got %d", len(segs))
+	}
+	if len(segs[0]) != 1 || segs[0][0] != 0x16 {
+		t.Fatalf("expected 1-byte 0x16 first segment, got %x", segs[0])
+	}
+	if bytes.Contains(segs[1], []byte(sni)) || bytes.Contains(segs[2], []byte(sni)) {
+		t.Fatalf("expected SNI split across segment boundary, got seg1=%q seg2=%q", string(segs[1]), string(segs[2]))
+	}
+	if reassembled := bytes.Join(segs, nil); !bytes.Equal(reassembled, raw) {
+		t.Fatalf("expected lossless reassembly, len=%d want=%d", len(reassembled), len(raw))
+	}
+}
+
+func TestBuildCloudflareWSMatrixDiversity(t *testing.T) {
+	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "1")
+
+	cands := append([]string{"172.67.216.63"}, defaultCloudflareAnycastFallbackIPs...)
+	targets := buildCloudflareWSMatrix(cands, 443, "ws.pixelstore.space", "chrome")
+	if len(targets) != 16 {
+		t.Fatalf("expected 16 matrix targets, got %d", len(targets))
+	}
+
+	ipSet := make(map[string]struct{})
+	portSet := make(map[int]struct{})
+	sniSet := make(map[string]struct{})
+	dpiSet := make(map[DPIProfile]struct{})
+	utlsSet := make(map[string]struct{})
+	hasTLS12 := false
+	hasTLS13 := false
+
+	type uniqKey struct {
+		ip          string
+		port        int
+		sni         string
+		utlsProfile string
+		dpiProfile  DPIProfile
+		enableSplit bool
+		forceTLS12  bool
+	}
+	uniq := make(map[uniqKey]struct{})
+
+	for _, tg := range targets {
+		ipSet[tg.ip] = struct{}{}
+		portSet[tg.port] = struct{}{}
+		sniSet[tg.sni] = struct{}{}
+		dpiSet[tg.dpiProfile] = struct{}{}
+		utlsSet[tg.utlsProfile] = struct{}{}
+		if tg.forceTLS12 {
+			hasTLS12 = true
+		} else {
+			hasTLS13 = true
+		}
+		if tg.port == 2083 && strings.EqualFold(tg.sni, "ai.pixelstore.space") {
+			t.Fatalf("matrix must never pair ai.pixelstore.space with port 2083: %+v", tg)
+		}
+		k := uniqKey{
+			ip:          tg.ip,
+			port:        tg.port,
+			sni:         tg.sni,
+			utlsProfile: tg.utlsProfile,
+			dpiProfile:  tg.dpiProfile,
+			enableSplit: tg.enableSplit,
+			forceTLS12:  tg.forceTLS12,
+		}
+		if _, dup := uniq[k]; dup {
+			t.Fatalf("duplicate target in matrix: %+v", tg)
+		}
+		uniq[k] = struct{}{}
+	}
+
+	if len(ipSet) < 12 {
+		t.Fatalf("expected >=12 distinct Cloudflare IPs, got %d", len(ipSet))
+	}
+	for _, wantPort := range []int{443, 2087, 2083} {
+		if _, ok := portSet[wantPort]; !ok {
+			t.Fatalf("expected port %d in matrix, got %v", wantPort, portSet)
+		}
+	}
+	if _, ok := sniSet["ws.pixelstore.space"]; !ok {
+		t.Fatalf("expected ws.pixelstore.space in SNIs, got %v", sniSet)
+	}
+	if _, ok := sniSet["ai.pixelstore.space"]; !ok {
+		t.Fatalf("expected ai.pixelstore.space in SNIs, got %v", sniSet)
+	}
+	for _, wantProf := range []DPIProfile{DPIProfileFirstByteSniSplit, DPIProfileSniMicroChunk, DPIProfileTlsRecordSplit, DPIProfileComboMultiRecord} {
+		if _, ok := dpiSet[wantProf]; !ok {
+			t.Fatalf("expected DPI profile %s in matrix, got %v", wantProf.String(), dpiSet)
+		}
+	}
+	if !hasTLS12 || !hasTLS13 {
+		t.Fatalf("expected both TLS 1.2 and TLS 1.3 in matrix (tls12=%v tls13=%v)", hasTLS12, hasTLS13)
+	}
+	if len(utlsSet) < 2 {
+		t.Fatalf("expected both chrome and firefox uTLS profiles, got %v", utlsSet)
+	}
+}
+
+func TestRaceWSCandidatesParallelWinnerAndCleanup(t *testing.T) {
+	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "1")
+
+	t.Run("fast_winner_cancels_losers_and_closes_extra_sessions", func(t *testing.T) {
+		targets := []wsDialTarget{
+			{ip: "104.18.2.2", port: 2087, sni: "ws.pixelstore.space", label: "slow-cancel"},
+			{ip: "141.101.90.96", port: 2083, sni: "ws.pixelstore.space", label: "fast-winner"},
+			{ip: "172.64.155.209", port: 2087, sni: "ai.pixelstore.space", label: "late-loser"},
+			{ip: "162.159.192.1", port: 443, sni: "ws.pixelstore.space", label: "freeze-loser"},
+			{ip: "104.19.192.102", port: 443, sni: "ws.pixelstore.space", label: "wave2-unreached"},
+		}
+
+		var mu sync.Mutex
+		var cleanups []func()
+		defer func() {
+			mu.Lock()
+			list := append([]func(){}, cleanups...)
+			mu.Unlock()
+			for _, fn := range list {
+				fn()
+			}
+		}()
+
+		var slowCanceled atomic.Bool
+		var wave2Called atomic.Bool
+		var lateSess *ClientMuxSession
+
+		sess, prof, winner, err := raceWSCandidates(context.Background(), targets, func(ctx context.Context, tgt wsDialTarget) (*ClientMuxSession, string, error) {
+			switch tgt.ip {
+			case "141.101.90.96":
+				time.Sleep(15 * time.Millisecond)
+				s, cl := startLocalPWP3ProbeSession(t, "ok36")
+				mu.Lock()
+				cleanups = append(cleanups, cl)
+				mu.Unlock()
+				return s, "HelloChrome_Auto", nil
+			case "104.18.2.2":
+				<-ctx.Done()
+				slowCanceled.Store(true)
+				return nil, "", ctx.Err()
+			case "172.64.155.209":
+				time.Sleep(55 * time.Millisecond)
+				s, cl := startLocalPWP3ProbeSession(t, "ok36")
+				mu.Lock()
+				lateSess = s
+				cleanups = append(cleanups, cl)
+				mu.Unlock()
+				return s, "HelloChrome_Auto", nil
+			case "162.159.192.1":
+				time.Sleep(35 * time.Millisecond)
+				return nil, "", ErrTSPUFreeze16KB
+			default:
+				wave2Called.Store(true)
+				return nil, "", errors.New("unexpected wave 2 call")
+			}
+		})
+		if err != nil {
+			t.Fatalf("raceWSCandidates failed: %v", err)
+		}
+		if sess == nil || sess.IsClosed() || winner.ip != "141.101.90.96" || prof != "HelloChrome_Auto" {
+			t.Fatalf("unexpected winner result: sess=%v winner=%+v prof=%q", sess, winner, prof)
+		}
+		if wave2Called.Load() {
+			t.Fatalf("expected wave 2 not to run after wave 1 winner")
+		}
+
+		deadline := time.Now().Add(800 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			mu.Lock()
+			ls := lateSess
+			mu.Unlock()
+			if slowCanceled.Load() && (ls == nil || ls.IsClosed()) {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !slowCanceled.Load() {
+			t.Fatalf("expected slow wave goroutine to observe canceled ctx")
+		}
+		mu.Lock()
+		ls := lateSess
+		mu.Unlock()
+		if ls != nil && !ls.IsClosed() {
+			t.Fatalf("expected late losing session to be closed automatically")
+		}
+	})
+
+	t.Run("license_rejected_short_circuits_without_wave2", func(t *testing.T) {
+		targets := []wsDialTarget{
+			{ip: "104.18.2.2", port: 443, sni: "ws.pixelstore.space", label: "lic-fail"},
+			{ip: "141.101.90.96", port: 2087, sni: "ws.pixelstore.space", label: "slow"},
+			{ip: "172.64.155.209", port: 2083, sni: "ws.pixelstore.space", label: "slow2"},
+			{ip: "162.159.192.1", port: 2087, sni: "ai.pixelstore.space", label: "slow3"},
+			{ip: "104.19.192.102", port: 443, sni: "ws.pixelstore.space", label: "wave2"},
+		}
+		var wave2Called atomic.Bool
+		_, _, _, err := raceWSCandidates(context.Background(), targets, func(ctx context.Context, tgt wsDialTarget) (*ClientMuxSession, string, error) {
+			if tgt.ip == "104.19.192.102" {
+				wave2Called.Store(true)
+			}
+			if tgt.ip == "104.18.2.2" {
+				return nil, "", fmt.Errorf("%w: KEY_EXPIRED", ErrLicenseRejected)
+			}
+			<-ctx.Done()
+			return nil, "", ctx.Err()
+		})
+		if !errors.Is(err, ErrLicenseRejected) {
+			t.Fatalf("expected ErrLicenseRejected, got %v", err)
+		}
+		if wave2Called.Load() {
+			t.Fatalf("expected ErrLicenseRejected to skip wave 2")
+		}
+	})
+
+	t.Run("all_freeze_preserves_ErrTSPUFreeze16KB_and_byte_counts", func(t *testing.T) {
+		targets := []wsDialTarget{
+			{ip: "104.18.2.2", port: 443, sni: "ws.pixelstore.space", label: "w1-1"},
+			{ip: "141.101.90.96", port: 2087, sni: "ws.pixelstore.space", label: "w1-2"},
+		}
+		_, _, _, err := raceWSCandidates(context.Background(), targets, func(ctx context.Context, tgt wsDialTarget) (*ClientMuxSession, string, error) {
+			return nil, "", fmt.Errorf("Cloudflare %s:%d [%s]: %w: received 16384/36864 bytes (timeout)", tgt.ip, tgt.port, tgt.label, ErrTSPUFreeze16KB)
+		})
+		if !errors.Is(err, ErrTSPUFreeze16KB) {
+			t.Fatalf("expected ErrTSPUFreeze16KB preserved, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "16384/36864") || !strings.Contains(err.Error(), "2/2 froze16kb") {
+			t.Fatalf("expected byte-count and freeze summary in error, got %q", err.Error())
+		}
+	})
 }

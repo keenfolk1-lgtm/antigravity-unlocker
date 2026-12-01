@@ -345,12 +345,16 @@ func UpdateIPv4UDPChecksums(pkt []byte) bool {
 	return SetIPv4Checksum(pkt) && SetUDPChecksum(pkt)
 }
 
-// TUNNATEntry records the original destination for an active kernel-assisted TCP NAT port.
+// TUNNATEntry records the original destination and pre-NAT process attribution for an active TCP NAT port.
 type TUNNATEntry struct {
 	ClientIP    net.IP
 	ClientPort  int
 	OrigDstIP   net.IP
 	OrigDstPort int
+	PID         int
+	Process     string
+	IsAIProcess bool
+	RootIDE     string
 	LastSeen    time.Time
 	elem        *list.Element
 }
@@ -665,6 +669,48 @@ func (t *TUNNATTable) LookupOriginalTargetForAddr(origDstIP net.IP, clientPort i
 	return t.resolveEntryTarget(&cp)
 }
 
+// SetEntryProcess attaches pre-NAT PID / process / AI-IDE inheritance metadata to a NAT entry.
+func (t *TUNNATTable) SetEntryProcess(origDstIP net.IP, clientPort, pid int, proc string, isAI bool, rootIDE string) {
+	if t == nil || clientPort <= 0 || pid <= 0 {
+		return
+	}
+	t.mu.Lock()
+	var ent *TUNNATEntry
+	if peerKey, kOk := makeNATKey(origDstIP, clientPort); kOk {
+		ent = t.byRelayPeer[peerKey]
+	}
+	if ent == nil {
+		ent = t.byPort[clientPort]
+	}
+	if ent != nil {
+		ent.PID = pid
+		ent.Process = proc
+		ent.IsAIProcess = isAI
+		ent.RootIDE = rootIDE
+	}
+	t.mu.Unlock()
+}
+
+// LookupProcessForAddr returns the pre-NAT process attribution stored at SYN time for an accepted relay peer.
+func (t *TUNNATTable) LookupProcessForAddr(origDstIP net.IP, clientPort int) (pid int, proc string, isAI bool, rootIDE string) {
+	if t == nil || clientPort <= 0 {
+		return 0, "", false, ""
+	}
+	t.mu.Lock()
+	var ent *TUNNATEntry
+	if peerKey, kOk := makeNATKey(origDstIP, clientPort); kOk {
+		ent = t.byRelayPeer[peerKey]
+	}
+	if ent == nil {
+		ent = t.byPort[clientPort]
+	}
+	if ent != nil {
+		pid, proc, isAI, rootIDE = ent.PID, ent.Process, ent.IsAIProcess, ent.RootIDE
+	}
+	t.mu.Unlock()
+	return pid, proc, isAI, rootIDE
+}
+
 type udpFlowKey struct {
 	clientIP   [4]byte
 	clientPort uint16
@@ -744,6 +790,7 @@ type TUNPacketProcessor struct {
 	radar                *RouteRadar
 	relayHandlesTCPRadar atomic.Bool
 	writePkt             func([]byte) error
+	tupleLookupFn        func(proto string, srcIP net.IP, srcPort int, dstIP net.IP, dstPort int) (int, string, bool, string)
 
 	dialCtrlMu        sync.RWMutex
 	directDialControl func(network, address string, c syscall.RawConn) error
@@ -778,6 +825,7 @@ func NewTUNPacketProcessor(opts TUNOptions, relayIP net.IP, relayPort int, write
 		mux:                opts.Mux,
 		radar:              opts.Radar,
 		writePkt:           writePkt,
+		tupleLookupFn:      LookupProcessByTuple,
 		udpFlows:           make(map[udpFlowKey]*tunUDPFlow),
 		udpLRU:             list.New(),
 		quicICMPAt:         make(map[string]time.Time),
@@ -1002,8 +1050,19 @@ func (p *TUNPacketProcessor) ProcessPacket(pkt []byte) {
 		}
 		isPureSYN := (pkt[ihl+13]&tcpFlagSYN) != 0 && (pkt[ihl+13]&tcpFlagACK) == 0
 		srcIP := net.IPv4(pkt[12], pkt[13], pkt[14], pkt[15])
+		dstIP := net.IPv4(pkt[16], pkt[17], pkt[18], pkt[19])
 		srcPort := int(binary.BigEndian.Uint16(pkt[ihl : ihl+2]))
+		dstPort := int(binary.BigEndian.Uint16(pkt[ihl+2 : ihl+4]))
+		var prePID int
+		var preProc, preRoot string
+		var preIsAI bool
+		if isPureSYN && p.tupleLookupFn != nil {
+			prePID, preProc, preIsAI, preRoot = p.tupleLookupFn("tcp", srcIP, srcPort, dstIP, dstPort)
+		}
 		if out, ok := p.NAT.TranslateOutbound(pkt[:totalLen]); ok {
+			if isPureSYN && prePID > 0 {
+				p.NAT.SetEntryProcess(dstIP, srcPort, prePID, preProc, preIsAI, preRoot)
+			}
 			p.emitPacket(out)
 			if isPureSYN && p.radar != nil && !p.relayHandlesTCPRadar.Load() {
 				p.recordOutboundTCPSYN(srcIP, srcPort)
@@ -2033,4 +2092,33 @@ func PeekConnTLSClientHelloSNI(conn net.Conn, timeout time.Duration) (string, ne
 		prefix: buf[:total],
 	}
 	return ExtractTLSClientHelloSNI(buf[:total]), wrapped
+}
+
+// peek0RTTPayload performs an optional bounded non-blocking/short-deadline read (e.g. 8ms, 4096B)
+// to bundle the first TLS ClientHello / HTTP bytes into 0-RTT SYN+DATA without stalling server-speaks-first flows.
+func peek0RTTPayload(conn net.Conn, maxBytes int, wait time.Duration) ([]byte, net.Conn) {
+	if conn == nil || maxBytes <= 0 {
+		return nil, conn
+	}
+	if rc, ok := conn.(*replayConn); ok && len(rc.prefix) > 0 {
+		take := minInt(len(rc.prefix), maxBytes)
+		init := make([]byte, take)
+		copy(init, rc.prefix[:take])
+		rc.prefix = rc.prefix[take:]
+		if len(rc.prefix) == 0 {
+			return init, rc.Conn
+		}
+		return init, rc
+	}
+	if wait <= 0 {
+		wait = 8 * time.Millisecond
+	}
+	buf := make([]byte, maxBytes)
+	_ = conn.SetReadDeadline(time.Now().Add(wait))
+	n, _ := conn.Read(buf)
+	_ = conn.SetReadDeadline(time.Time{})
+	if n > 0 {
+		return buf[:n], conn
+	}
+	return nil, conn
 }

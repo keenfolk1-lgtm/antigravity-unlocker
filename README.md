@@ -2,39 +2,47 @@
   <img src="docs/avatar.png" alt="PixelTunnel" width="68" />
 </p>
 
-# PixelTunnel v2.2.3 — Open-Source AI & IDE Unlocker (Antigravity, Cursor, Claude Code, Windsurf)
+# PixelTunnel v3.0.0 — Open-Source AI & IDE Unlocker (Antigravity, Cursor, Claude Code, Windsurf)
 
 [![Release](https://img.shields.io/github/v/release/keenfolk1-lgtm/antigravity-unlocker?label=release&color=2ea44f)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-blue)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
 [![Microsoft WDSI](https://img.shields.io/badge/Microsoft%20Defender-WDSI%20Verified%20Clean%20(v2.1.3)-2ea44f)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/tag/v2.1.3)
 [![Website](https://img.shields.io/badge/site-pixelstore.space-111827)](https://pixelstore.space/)
 [![Telegram Channel](https://img.shields.io/badge/Channel-@pixel__antigravity__fix-26A5E4)](https://t.me/pixel_antigravity_fix)
-[![Telegram Bot](https://img.shields.io/badge/VPN%20Bot-@p1xivpn__bot-26A5E4)](https://t.me/p1xivpn_bot)
 
-**Open-source cross-platform split-tunneling proxy & region unlocker** for **Windows**, **macOS**, and **Linux**. Fixes `location is not supported`, OAuth2 login, MCP servers, and API timeouts in **Google Antigravity 2.0 / IDE**, **Google AI Studio**, **Cursor**, **Claude Code**, **Gemini CLI**, **Codex CLI**, **Windsurf**, **ChatGPT**, and **Claude** using a native **Chrome uTLS** Go engine, **PWP-4 AEAD** transport, and **Zero-DNS Smart PAC** — without breaking local Russian/CIS sites or conflicting with **Zapret (`winws`)** / **GoodbyeDPI**.
+**Open-source cross-platform split-tunneling proxy & region unlocker** for **Windows**, **macOS**, and **Linux**. Fixes `location is not supported`, OAuth2 login, MCP servers, and API timeouts in **Google Antigravity 2.0 / IDE**, **Google AI Studio**, **Cursor**, **Claude Code**, **Gemini CLI**, **Codex CLI**, **Windsurf**, **ChatGPT**, and **Claude** using a native **Chrome uTLS** Go engine, **PWP-5 / Hydra-16** anti-16KB TSPU transport (with automatic **PWP-4 AEAD** fallback), and **Zero-DNS Smart PAC** — without breaking local Russian/CIS sites or conflicting with **Zapret (`winws`)** / **GoodbyeDPI**.
 
-Лёгкий и полностью открытый клиент для **Windows**, **macOS** и **Linux** с точечной маршрутизацией трафика (Smart PAC / Split-Tunneling), нативным движком **Chrome uTLS** и шифрованным мультиплексированным транспортом **PWP-4 AEAD**.
+Лёгкий и полностью открытый клиент для **Windows**, **macOS** и **Linux** с точечной маршрутизацией трафика (Smart PAC / Split-Tunneling), нативным движком **Chrome uTLS** и шифрованным мультиплексированным транспортом **PWP-5 / Hydra-16**.
 
 - 📢 **Telegram-канал по обходу (обновления, гайды и помощь)**: [t.me/pixel_antigravity_fix](https://t.me/pixel_antigravity_fix)
-- 🌐 **Официальный сайт / Подписки**: [pixelstore.space](https://pixelstore.space/)
-- 🤖 **Telegram-бот (PRO-ключи, YouTube, Discord, iOS/Android)**: [@p1xivpn_bot](https://t.me/p1xivpn_bot)
-- 📦 **Скачать готовый билд**: [GitHub Releases (v2.2.3)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
+- 🌐 **Официальный сайт / Статус проекта**: [pixelstore.space](https://pixelstore.space/)
+- 💖 **Поддержать бесплатные серверы (Донат)**: [ai.pixelstore.space/donate](https://ai.pixelstore.space/donate)
+- 📦 **Скачать готовый билд**: [GitHub Releases (v3.0.0)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
 
 <p align="center">
-  <img src="docs/ui.png" alt="PixelTunnel v2.2.0 UI — Obsidian Precision + PRISM ASCII" width="760" />
+  <img src="docs/ui.png" alt="PixelTunnel v3.0.0 UI — Obsidian Precision + PRISM ASCII" width="760" />
   <br />
-  <sub>Интерфейс PixelTunnel v2.2.0 (Obsidian Precision · PRISM ASCII · Windows WPF + встроенное Go uTLS ядро)</sub>
+  <sub>Интерфейс PixelTunnel (Obsidian Precision · PRISM ASCII · Windows WPF + встроенное Go uTLS ядро)</sub>
 </p>
 
 <table>
   <tr>
-    <td align="center" width="33%"><img src="docs/ui-light.png" alt="Светлая тема v2.2.0" /><br /><sub>Адаптивная светлая тема</sub></td>
-    <td align="center" width="33%"><img src="docs/ui-vpn.png" alt="Выбор VPN — ASCII-таблетки" /><br /><sub>Наш VPN · 3D ASCII-капсулы</sub></td>
-    <td align="center" width="33%"><img src="docs/ui-diag.png" alt="Умная диагностика — ASCII-сканер" /><br /><sub>Диагностика · 5-узловой ASCII-сканер</sub></td>
+    <td align="center" width="50%"><img src="docs/ui-light.png" alt="Светлая тема" /><br /><sub>Адаптивная светлая тема</sub></td>
+    <td align="center" width="50%"><img src="docs/ui-diag.png" alt="Умная диагностика — ASCII-сканер" /><br /><sub>Диагностика · 5-узловой ASCII-сканер</sub></td>
   </tr>
 </table>
 
 ![Схема маршрутизации PixelTunnel](docs/architecture.png)
+
+## Что нового в v3.0.0
+- **Hydra-16 — обход жёсткой 16 КБ ТСПУ-заморозки на Cloudflare CDN**: каждый chunk-запрос (`≤ 8.2 КБ` / до `11.5 КБ` за кадр) отправляется по свежему TCP-соединению (`Connection: close` + TLS 1.3 PSK session resumption) с ротацией по пулу Anycast IP и failover рукопожатия до 5 адресов, исключая накопление счётчика ТСПУ на одном TCP-сокете.
+- **Протокол PWP-5 (0-RTT + Session Resume + `Phantom-TLS`)**: 0-RTT открытие AI-потоков и бесшовная миграция сессии при обрыве несущего канала без `EOF` для активных запросов.
+- **Обновлённый чистый интерфейс AI & IDE Unlocker**: из главного окна убраны рекламные VPN-кнопки и упоминания VPN-ботов; сохранён удобный доступ к бесплатным серверам, кнопка **«Поддержать проект» (Донат)** и компактная панель **«Ключ»** для владельцев ранее активированных PRO-ключей.
+- **Диагностика 4.0 поверх PWP-5 + кроссплатформенный TUN (`macOS`/`Linux`) + Tray HUD + IDE MCP Healer**: сквозной тест `ECHO_META / 64KB DL / 32KB UL` работает поверх активного канала Hydra-16/PWP-5, добавлены системный трей с Edge App HUD, L3 TUN для macOS `utun` / Linux `/dev/net/tun` и исправление прокси в MCP-конфигах IDE.
+
+## Что нового в v2.2.4
+- **Удаление ECH (`0xfe0d`) и постквантовых shares (`X25519MLKEM768`) из Cloudflare uTLS ClientHello** + 36 КБ живая проверка канала при старте.
+- **Приоритет полного манифеста и честная диагностика 16 КБ фриза**: при равной версии предпочтение всегда отдаётся полному JSON-манифесту edge/GitHub.
 
 ## Что нового в v2.2.3
 - **Исправлена потеря рабочего Cloudflare-маршрута при переподключении и нажатии «Починить автоматически»**: разделены счётчик телеметрии Go-ядра (`ManifestVersion`) и реально применённая версия узлов в C# (`_csharpAppliedManifestVersion`), а `LoadCompatibleJsonString()` больше не сбрасывает загруженные узлы манифеста на старые fallback-IP.
@@ -52,7 +60,7 @@
 - **Проброс `AG_LS_PROXY` и проверка в Diagnostics 4.0**: `pixeltunnel env` теперь экспортирует `AG_LS_PROXY`, на Linux дополнительно обновляется `dbus-update-activation-environment --systemd AG_LS_PROXY`, а `pixeltunnel doctor` (`cardIDESockets`) проверяет наличие и состояние патча `language_server`.
 
 ## Что нового в v2.2.0
-- **Новый интерфейс Obsidian Precision v2.2 + PRISM ASCII**: двухколоночное окно без пустых зазоров, живая переливающаяся ASCII-эмблема Google Antigravity, адаптивная светлая/тёмная тема (`#FAFBFD` / `#08090D`), 3D ASCII-капсулы выбора VPN в «Наш VPN» и живой 5-узловой ASCII-сканер (`uTLS · PWP4 · PAC · IDE · AI`) в «Умной диагностике».
+- **Новый интерфейс Obsidian Precision v2.2 + PRISM ASCII**: двухколоночное окно без пустых зазоров, живая переливающаяся ASCII-эмблема Google Antigravity, адаптивная светлая/тёмная тема (`#FAFBFD` / `#08090D`) и живой 5-узловой ASCII-сканер (`uTLS · PWP4 · PAC · IDE · AI`) в «Умной диагностике».
 - **Улучшения Smart PAC и правил маршрутизации (Go-ядро)**: мгновенная санитизация и корректный откат при удалении пользовательских доменов, поддержка временных прокси-правил с авто-истечением по TTL без записи на диск и единый список системных прямых исключений.
 - **Стабильность TUN/UDP, NAT и Instant Wake**: 2-секундная дедупликация пробуждения `Instant Wake`, неблокирующая очередь приёма UDP в TUN, строгая изоляция NAT по паре `(srcIP, srcPort)` и коалесинг UDP-событий в RouteRadar.
 
@@ -63,7 +71,7 @@
 
 ## Что нового в v2.1.3
 - **Совместимость с `zapret` (`winws.exe`), `GoodbyeDPI` и `ByeDPI`**: автоматическое обнаружение активных WinDivert/DPI-утилит и переключение TLS-рукопожатия в режим `No-Split` без двойной фрагментации пакетов (шаг адаптации увеличен до `3500 мс`).
-- **Корректная работа со всеми ключами `@p1xivpn_bot` и чужих VPN**: полная нормализация Reality-ключей `node.pixelstore.space`, мгновенный возврат понятных ошибок лицензии (`DEVICE_LIMIT`, `KEY_EXPIRED`, `INVALID_KEY`) и защита от чужих ключей (`vmess://`, `ss://`, сторонний `vless://`) с кнопкой «Сбросить на FREE».
+- **Корректная работа с PRO-ключами и защита от чужих VPN**: полная нормализация Reality-ключей `node.pixelstore.space`, мгновенный возврат понятных ошибок лицензии (`DEVICE_LIMIT`, `KEY_EXPIRED`, `INVALID_KEY`) и защита от чужих ключей (`vmess://`, `ss://`, сторонний `vless://`) с кнопкой «Сбросить на FREE».
 - **Оптимизация ОЗУ и проверка Microsoft Defender**: жёсткий лимит памяти Go-ядра (`GOMEMLIMIT=96MiB`), увеличенный таймаут запуска под облачной проверкой Defender (`8 с`), устранена реентерабельность фонового цикла и случайное включение TUN без PRO-подписки. Заявка на сборку `v2.1.3` проверена Microsoft Security Intelligence (`Submission Completed — детект удалён`).
 - **Встроенная диагностика без `curl.exe`**: HTTP-зонды работают напрямую через `HttpWebRequest`, подписанный офлайн-манифест `nodes_v3.enc` вшит в сборку, а в конце отчёта выводится готовый список **«Рекомендации (что сделать сейчас)»**.
 
@@ -74,14 +82,14 @@
 - **Диагностика 4.0 «Сетевой Рентген»**: неразрушающие проверки по 6 карточкам (провайдер и Hosts, тест ТСПУ 64 КБ DL / 32 КБ MTU UL, Chrome uTLS и антивирусный SSL MITM, матрица узлов и горячий резерв, сокеты IDE по PID, живой «Пульс AI» для Gemini / Claude / OpenAI), «Живой радар» маршрутов с добавлением доменов в 1 клик и полностью локальный отчёт.
 - **Instant Wake & Zero-Drop Hot-Failover**: отслеживание пробуждения после сна и смены сети, предварительно прогретая резервная сессия и мгновенное переключение при зависании канала.
 - **Мост для WSL2 и CLI-агентов**: безопасная привязка только к подсети адаптера `vEthernet (WSL)` (`172.16.0.0/12`, без `0.0.0.0`) и готовый вывод переменных `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY=socks5h://` для Claude Code, Codex CLI, Gemini CLI и терминалов IDE.
-- **macOS, Linux и активация PRO в 1 клик**: нативный CLI + тёмный локальный Web-UI (`/ui` с cookie + CSRF-защитой) и поддержка deep-link `pixeltunnel://activate?key=...` из [@p1xivpn_bot](https://t.me/p1xivpn_bot).
+- **macOS, Linux и локальный Web-UI**: нативный CLI + тёмный локальный Web-UI (`/ui` с cookie + CSRF-защитой) и поддержка deep-link `pixeltunnel://activate?key=...`.
 
 ## Быстрая установка
 
 ### Windows (x64)
 1. Скачайте **`PixelTunnel.exe`** со страницы [GitHub Releases](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest).
-2. Запустите файл (установка не требуется).
-3. Для PRO-доступа нажмите **«⚡ Активировать PRO в 1 клик»** в [@p1xivpn_bot](https://t.me/p1xivpn_bot) или вставьте свой ключ/ссылку в окне программы.
+2. Запустите файл и нажмите **«Запустить»** (установка не требуется — все основные сервисы уже работают бесплатно).
+3. Если у вас уже есть действующий PRO-ключ, вставьте его через кнопку **«Ключ»** в главном окне.
 
 ### macOS (Apple Silicon M1–M4 / Intel) и Linux (x64 / ARM64)
 Установка одной командой (определяет архитектуру, проверяет `SHA256SUMS.txt` и регистрирует `pixeltunnel://`):
@@ -93,7 +101,7 @@ curl -fsSL https://raw.githubusercontent.com/keenfolk1-lgtm/antigravity-unlocker
 Запуск и управление:
 ```sh
 pixeltunnel start            # запуск туннеля и вывод ссылки панели http://127.0.0.1:17890/ui?t=...
-pixeltunnel activate <ключ>  # активация PRO-ключа (UUID, vless://, pwp4:// или подписка)
+pixeltunnel activate <ключ>  # активация ранее выданного ключа (если есть)
 pixeltunnel status           # статус подключения и узлов
 pixeltunnel doctor           # консольная диагностика Network X-Ray 4.0
 eval "$(pixeltunnel env)"    # экспорт прокси-переменных для CLI-агентов в текущей оболочке
@@ -105,7 +113,7 @@ eval "$(pixeltunnel env)"    # экспорт прокси-переменных 
 - **Telegram, Spotify и соцсети** — Telegram (включая настройку SOCKS5 в 1 клик), Spotify, Instagram, X, LinkedIn, Canva
 - **Совместимость с Zapret / GoodbyeDPI** — в бесплатном режиме домены YouTube и Discord идут напрямую (`DIRECT`) и не конфликтуют со сторонними обходами
 
-Для **YouTube & Discord** без сторонних утилит и полноценного VPN на **iPhone / Android / ПК / Mac / Linux** можно подключить персональный PRO-ключ из [@p1xivpn_bot](https://t.me/p1xivpn_bot).
+> **Примечание:** выдача новых VPN-ключей закрыта — все основные AI/IDE и социальные сервисы работают бесплатно без ключа. Действующие PRO-ключи, активированные ранее, продолжают поддерживаться через кнопку **«Ключ»** и `pixeltunnel activate <ключ>`. Поддержать работу бесплатных серверов можно на странице [ai.pixelstore.space/donate](https://ai.pixelstore.space/donate).
 
 ## Сборка из исходников
 

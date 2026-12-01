@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -40,6 +41,7 @@ func defaultManifestVerPath() string {
 }
 
 func runCLI(args []string) int {
+	debug.SetMemoryLimit(192 << 20)
 	if len(args) == 0 {
 		printCLIUsage()
 		return 0
@@ -81,6 +83,10 @@ func runCLI(args []string) int {
 		return cmdEnv(rest)
 	case "patch":
 		return cmdPatch(rest)
+	case "patch-tiers":
+		return cmdPatch(append([]string{"--tiers-only"}, rest...))
+	case "heal-mcp":
+		return cmdHealMCP(rest)
 	case "activate":
 		return cmdActivate(rest)
 	default:
@@ -94,12 +100,14 @@ func printCLIUsage() {
 	fmt.Printf(`PixelTunnel %s (%s/%s)
 
 Usage:
-  pixeltunnel start [--config <path>] [--headless] [--no-system-proxy] [--watch-stdin] [--tun]
+  pixeltunnel start [--config <path>] [--headless] [--tray] [--no-system-proxy] [--watch-stdin] [--tun]
   pixeltunnel stop
   pixeltunnel status
   pixeltunnel doctor [--json]
   pixeltunnel env [--ps]
+  pixeltunnel heal-mcp [--port <port>] [--rollback]
   pixeltunnel patch [--check] [--tiers-only] [--path <binary>]
+  pixeltunnel patch-tiers [--check] [--path <binary>]
   pixeltunnel activate <key-or-uri>
 `, EngineVersion, runtime.GOOS, runtime.GOARCH)
 }
@@ -108,6 +116,7 @@ type startEngineOptions struct {
 	Config          *EngineConfig
 	ConfigPath      string
 	Headless        bool
+	Tray            bool
 	NoSysProxy      bool
 	WatchStdin      bool
 	TunMode         bool
@@ -124,6 +133,7 @@ func cmdStart(args []string) int {
 	fs := flag.NewFlagSet("start", flag.ContinueOnError)
 	cfgPath := fs.String("config", "", "Path to active_config.json or standalone config.json")
 	headless := fs.Bool("headless", false, "Run headless without Web-UI or OS proxy mutation")
+	trayMode := fs.Bool("tray", false, "Run lightweight system tray icon and Edge --app HUD")
 	noSysProxy := fs.Bool("no-system-proxy", false, "Skip OS PAC/IDE proxy configuration")
 	watchStdin := fs.Bool("watch-stdin", false, "Exit when stdin pipe closes (disabled by default for -H=windowsgui safety)")
 	tunMode := fs.Bool("tun", false, "Enable system-wide Wintun TUN mode (requires Administrator on Windows)")
@@ -162,6 +172,7 @@ func cmdStart(args []string) int {
 		Config:          cfg,
 		ConfigPath:      resolvedCfgPath,
 		Headless:        *headless,
+		Tray:            *trayMode && !*headless,
 		NoSysProxy:      *noSysProxy,
 		WatchStdin:      *watchStdin,
 		TunMode:         *tunMode || cfg.V2.TunMode,
@@ -303,11 +314,8 @@ func runStartEngine(opts startEngineOptions) int {
 			pacURL := fmt.Sprintf("http://127.0.0.1:%d/proxy.pac?r=%d", httpPort, proxySrv.PACRev())
 			_ = ConfigureSystemProxy(pacURL, httpPort, false)
 			HealIDEConfigurations(httpPort, true, false)
-			if ShouldAutoPatchAntigravity() {
-				patchSummary := PatchAntigravityLanguageServers(AntigravityPatchOptions{RestartProcesses: true})
-				if hint := FormatAntigravityPatchHint(patchSummary); hint != "" {
-					fmt.Println(hint)
-				}
+			if geoScan := ScanLanguageServerGeoError(); geoScan.Detected {
+				fmt.Printf("Hint: Antigravity geo restriction (%s) detected in %s; run 'pixeltunnel patch-tiers' if IDE fails.\n", geoScan.MatchToken, geoScan.LogFile)
 			}
 		}
 		_ = writeRuntimeMeta(&runtimeMetadata{
@@ -321,6 +329,19 @@ func runStartEngine(opts startEngineOptions) int {
 		fmt.Printf("  HTTP/CONNECT : http://127.0.0.1:%d\n", httpPort)
 		fmt.Printf("  SOCKS5h      : socks5h://127.0.0.1:%d\n", socksPort)
 		fmt.Printf("  Web-UI       : %s\n", uiURL)
+	}
+
+	trayQuitCh := make(chan struct{})
+	if opts.Tray && !opts.Headless {
+		go func() {
+			_ = RunSystemTray(bgCtx, uiURL, httpPort, muxMgr, func() {
+				select {
+				case <-trayQuitCh:
+				default:
+					close(trayQuitCh)
+				}
+			})
+		}()
 	}
 
 	if opts.OnStarted != nil {
@@ -351,6 +372,7 @@ func runStartEngine(opts startEngineOptions) int {
 	case <-sigCh:
 	case <-parentExitCh:
 	case <-opts.StopCh:
+	case <-trayQuitCh:
 	}
 
 	bgCancel()
@@ -572,6 +594,38 @@ func cmdActivate(args []string) int {
 		}
 	}
 	fmt.Printf("Activated PRO license (%s)\n", pk.Format)
+	return 0
+}
+
+func cmdHealMCP(args []string) int {
+	fs := flag.NewFlagSet("heal-mcp", flag.ContinueOnError)
+	httpPort := fs.Int("port", 0, "Local proxy port to inject (defaults to running runtime or 17890)")
+	rollback := fs.Bool("rollback", false, "Restore pre-heal MCP configs from backup")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *rollback {
+		n, err := RollbackMCPConfigs()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "MCP rollback failed: %v\n", err)
+			return 1
+		}
+		fmt.Printf("Restored %d MCP configuration file(s).\n", n)
+		return 0
+	}
+	port := *httpPort
+	if port <= 0 {
+		port = DefaultHTTPPort
+		if rm, err := readRuntimeMeta(); err == nil && rm.HTTPPort > 0 {
+			port = rm.HTTPPort
+		}
+	}
+	rep := HealMCPConfigs(port)
+	if rep.NodeWarning != "" {
+		fmt.Fprintf(os.Stderr, "WARNING: %s\n", rep.NodeWarning)
+	}
+	b, _ := json.MarshalIndent(rep, "", "  ")
+	fmt.Println(string(b))
 	return 0
 }
 

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 var lsScanChunkSize = 4 * 1024 * 1024
@@ -519,4 +520,146 @@ func FormatAntigravityPatchHint(summary AntigravityPatchSummary) string {
 		lines = append(lines, fmt.Sprintf("  Run once with sudo to unlock Antigravity location bypass: sudo %s patch", exe))
 	}
 	return strings.Join(lines, "\n")
+}
+
+// LanguageServerGeoScan describes whether Antigravity logs actually report a geo-tier restriction.
+type LanguageServerGeoScan struct {
+	Detected   bool   `json:"detected"`
+	LogFile    string `json:"log_file,omitempty"`
+	MatchToken string `json:"match_token,omitempty"`
+}
+
+// ScanLanguageServerGeoError checks recent language_server log files (max 512 KiB tail each)
+// for explicit ineligible_tiers / geo-restriction errors so UI only offers --tiers-only when needed.
+// Walks are strictly bounded by time, depth, entry count, and skipped heavy directories so UI/health
+// probes never stall on user profile directories (e.g. ~/.gemini/antigravity/brain).
+func ScanLanguageServerGeoError(logDirs ...string) LanguageServerGeoScan {
+	dirs := logDirs
+	if len(dirs) == 0 {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			dirs = append(dirs,
+				filepath.Join(home, ".gemini", "antigravity"),
+				filepath.Join(home, ".config", "Antigravity", "logs"),
+				filepath.Join(home, "Library", "Application Support", "Antigravity", "logs"),
+			)
+		}
+		if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
+			dirs = append(dirs, filepath.Join(appData, "Antigravity", "logs"))
+		}
+	}
+
+	skipDirs := map[string]bool{
+		"brain":                true,
+		"browser_recordings":   true,
+		"cache":                true,
+		"cacheddata":           true,
+		"code cache":           true,
+		"gpucache":             true,
+		"conversations":        true,
+		"annotations":          true,
+		"chapter_titles":       true,
+		"code_tracker":         true,
+		"implicit":             true,
+		"knowledge":            true,
+		"lib":                  true,
+		"bin":                  true,
+		"builtin":              true,
+		"mcp":                  true,
+		"persistent_terminals": true,
+		"plugin_data":          true,
+		"presence":             true,
+		"scratch":              true,
+		"sidecar_data":         true,
+		"voice_chats":          true,
+		"worktrees":            true,
+		"node_modules":         true,
+		".git":                 true,
+		"extensions":           true,
+		"globalstorage":        true,
+		"workspacestorage":     true,
+	}
+
+	const (
+		maxDepth        = 3
+		maxEntries      = 512
+		maxFilesScanned = 32
+	)
+	deadline := time.Now().Add(800 * time.Millisecond)
+
+	markers := []string{"ineligible_tiers", "ineligibleTiers", "PRECONDITION_FAILED: ineligible", "region is not eligible"}
+	for _, dir := range dirs {
+		if time.Now().After(deadline) {
+			break
+		}
+		dir = strings.TrimSpace(dir)
+		if dir == "" {
+			continue
+		}
+		var found LanguageServerGeoScan
+		entriesVisited := 0
+		filesScanned := 0
+		_ = filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+			if time.Now().After(deadline) || entriesVisited >= maxEntries || filesScanned >= maxFilesScanned {
+				return io.EOF
+			}
+			entriesVisited++
+			if err != nil || d == nil {
+				return nil
+			}
+			if d.IsDir() {
+				if path == dir {
+					return nil
+				}
+				if skipDirs[strings.ToLower(d.Name())] {
+					return filepath.SkipDir
+				}
+				if rel, rErr := filepath.Rel(dir, path); rErr == nil {
+					if strings.Count(rel, string(filepath.Separator)) >= maxDepth {
+						return filepath.SkipDir
+					}
+				}
+				return nil
+			}
+			lowName := strings.ToLower(d.Name())
+			isTextLog := strings.HasSuffix(lowName, ".log") || strings.HasSuffix(lowName, ".txt")
+			if !isTextLog && !strings.Contains(lowName, "language_server") {
+				return nil
+			}
+			for _, badExt := range []string{".exe", ".dll", ".so", ".dylib", ".db", ".pb", ".gz", ".zip"} {
+				if strings.HasSuffix(lowName, badExt) {
+					return nil
+				}
+			}
+			filesScanned++
+			f, oErr := os.Open(path)
+			if oErr != nil {
+				return nil
+			}
+			info, sErr := f.Stat()
+			if sErr == nil && info.Size() > 512*1024 {
+				_, _ = f.Seek(info.Size()-512*1024, 0)
+			}
+			tail, rErr := io.ReadAll(io.LimitReader(f, 512*1024))
+			_ = f.Close()
+			if rErr != nil {
+				return nil
+			}
+			text := string(tail)
+			for _, m := range markers {
+				if strings.Contains(text, m) {
+					found = LanguageServerGeoScan{
+						Detected:   true,
+						LogFile:    path,
+						MatchToken: m,
+					}
+					return io.EOF
+				}
+			}
+			return nil
+		})
+		if found.Detected {
+			return found
+		}
+	}
+	return LanguageServerGeoScan{}
 }

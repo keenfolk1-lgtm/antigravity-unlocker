@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-// SocketProcessInfo represents an active TCP socket owned by a local process.
+// SocketProcessInfo represents an active TCP/UDP socket owned by a local process.
 type SocketProcessInfo struct {
 	PID        int    `json:"pid"`
 	Process    string `json:"process"`
@@ -18,6 +18,143 @@ type SocketProcessInfo struct {
 	RemoteIP   string `json:"remote_ip"`
 	RemotePort int    `json:"remote_port"`
 	State      string `json:"state"`
+}
+
+// ProcessTreeNode represents one live process snapshot entry for PPID inheritance tracking.
+type ProcessTreeNode struct {
+	PID     int
+	PPID    int
+	ExeName string
+}
+
+var aiProcessKeywords = []string{
+	"antigravity",
+	"language_server",
+	"cursor",
+	"claude",
+	"codex",
+	"gemini",
+}
+
+// IsAIProcessName checks whether an executable name belongs to a supported AI IDE / agent binary.
+func IsAIProcessName(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	if low == "" {
+		return false
+	}
+	for _, kw := range aiProcessKeywords {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// ResolveAIProcessAncestor walks parent PIDs (max depth 8, cycle-guarded) to identify
+// child processes (e.g. node, python, uvx, npx) launched by an AI IDE / MCP host.
+func ResolveAIProcessAncestor(pid int, leafName string, tree map[int]ProcessTreeNode) (bool, string) {
+	if IsAIProcessName(leafName) {
+		return true, leafName
+	}
+	if pid <= 0 || len(tree) == 0 {
+		return false, ""
+	}
+	seen := make(map[int]struct{}, 8)
+	cur := pid
+	for depth := 0; depth < 8; depth++ {
+		if cur <= 0 {
+			break
+		}
+		if _, dup := seen[cur]; dup {
+			break
+		}
+		seen[cur] = struct{}{}
+		node, ok := tree[cur]
+		if !ok {
+			break
+		}
+		if IsAIProcessName(node.ExeName) {
+			return true, node.ExeName
+		}
+		if node.PPID <= 0 || node.PPID == cur {
+			break
+		}
+		cur = node.PPID
+	}
+	return false, ""
+}
+
+// LookupProcessByTuple resolves a pre-NAT 5-tuple (proto, srcIP, srcPort, dstIP, dstPort) to
+// its owning PID, executable name, and AI IDE ancestor inheritance BEFORE TUN NAT rewrite.
+func LookupProcessByTuple(proto string, srcIP net.IP, srcPort int, dstIP net.IP, dstPort int) (pid int, proc string, isAI bool, rootIDE string) {
+	if srcPort <= 0 {
+		return 0, "", false, ""
+	}
+	srcStr := ""
+	if srcIP != nil {
+		if v4 := srcIP.To4(); v4 != nil {
+			srcStr = v4.String()
+		} else {
+			srcStr = srcIP.String()
+		}
+	}
+	dstStr := ""
+	if dstIP != nil {
+		if v4 := dstIP.To4(); v4 != nil {
+			dstStr = v4.String()
+		} else {
+			dstStr = dstIP.String()
+		}
+	}
+
+	var bestPID int
+	var bestProc string
+	if strings.EqualFold(proto, "udp") {
+		socks := ListActiveUDPSockets()
+		for _, s := range socks {
+			if s.LocalPort == srcPort && (srcStr == "" || s.LocalAddr == srcStr || s.LocalAddr == "0.0.0.0") {
+				bestPID, bestProc = s.PID, s.Process
+				if s.LocalAddr == srcStr {
+					break
+				}
+			}
+		}
+	} else {
+		socks := ListActiveTCPSockets()
+		// Pass 1: exact 5-tuple match (catches both ESTABLISHED and SYN_SENT sockets).
+		for _, s := range socks {
+			if s.LocalPort == srcPort && (dstPort <= 0 || s.RemotePort == dstPort) &&
+				(dstStr == "" || s.RemoteIP == dstStr) &&
+				(srcStr == "" || s.LocalAddr == srcStr) {
+				bestPID, bestProc = s.PID, s.Process
+				break
+			}
+		}
+		// Pass 2: (srcPort, dstPort) match.
+		if bestPID == 0 && dstPort > 0 {
+			for _, s := range socks {
+				if s.LocalPort == srcPort && s.RemotePort == dstPort {
+					bestPID, bestProc = s.PID, s.Process
+					break
+				}
+			}
+		}
+		// Pass 3: srcPort match.
+		if bestPID == 0 {
+			for _, s := range socks {
+				if s.LocalPort == srcPort {
+					bestPID, bestProc = s.PID, s.Process
+					break
+				}
+			}
+		}
+	}
+	if bestPID == 0 {
+		return 0, "", false, ""
+	}
+	tree := SnapshotProcessTree()
+	isAI, rootIDE = ResolveAIProcessAncestor(bestPID, bestProc, tree)
+	return bestPID, bestProc, isAI, rootIDE
 }
 
 // ProxyRollbackState tracks OS proxy changes so stop/SIGINT/crash always restores clean settings.

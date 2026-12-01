@@ -45,6 +45,17 @@ type PlatformAsset struct {
 	SHA256 string `json:"sha256"`
 }
 
+// V5TransportEntry describes a PWP-5 carrier transport endpoint (uses "endpoint", never "host",
+// so legacy v2.2.x regex node parsers ignore it cleanly).
+type V5TransportEntry struct {
+	ID       string   `json:"id"`
+	Carrier  string   `json:"carrier"`
+	Endpoint string   `json:"endpoint"`
+	SNI      string   `json:"sni,omitempty"`
+	Pub      string   `json:"pub,omitempty"`
+	Roles    []string `json:"roles,omitempty"`
+}
+
 // ManifestDocument mirrors PixelStore signed manifest JSON v2/v3 payload.
 type ManifestDocument struct {
 	Ver            int64                    `json:"ver"`
@@ -61,6 +72,7 @@ type ManifestDocument struct {
 	DecoySNIs      []string                 `json:"decoy_snis,omitempty"`
 	PlatformAssets map[string]PlatformAsset `json:"platform_assets,omitempty"`
 	Nodes          []NodeConfig             `json:"nodes"`
+	V5Transports   []V5TransportEntry       `json:"v5_transports,omitempty"`
 }
 
 // UnmarshalJSON accepts both "ver" and legacy/shared "version" (taking max/non-zero)
@@ -349,6 +361,15 @@ func ApplyManifestToConfig(cfg *EngineConfig, doc *ManifestDocument) {
 	}
 	if len(doc.DecoySNIs) > 0 {
 		cfg.DecoySNIs = append([]string(nil), doc.DecoySNIs...)
+	}
+	if len(doc.V5Transports) > 0 {
+		cfg.V5Transports = make([]V5TransportEntry, len(doc.V5Transports))
+		for i, vt := range doc.V5Transports {
+			cfg.V5Transports[i] = vt
+			if len(vt.Roles) > 0 {
+				cfg.V5Transports[i].Roles = append([]string(nil), vt.Roles...)
+			}
+		}
 	}
 
 	doc.normalize()

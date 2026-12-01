@@ -339,6 +339,8 @@ namespace PixelTunnel
         public string UpgradePath = "/api/v3/telemetry/mux";
         public bool UseTls = true;
         public bool SupportsMuxV3 = true;
+        public bool SupportsPwp5 = false;
+        public string Hydra16Path = "";
         public bool EnableDpiSplit = true;
         public bool IsCloudflareWs = false;
         public bool IsOnline = true;
@@ -999,12 +1001,21 @@ namespace PixelTunnel
         private const string CLOUDFLARE_GTSR4_SPKI_SHA256 = "9847e5653e5e9e847516e5cb818606aa7544a19be67fd7366d506988e8d84347";
         private static readonly string[] CLOUDFLARE_ANYCAST_FALLBACK_IPS = new string[]
         {
+            "104.18.2.2",
+            "141.101.90.96",
+            "162.159.192.1",
+            "172.64.155.209",
+            "104.19.192.102",
+            "104.16.248.249",
+            "104.20.1.1",
+            "104.24.1.1",
+            "104.26.1.1",
+            "172.66.1.1",
+            "188.114.99.1",
             "188.114.97.7",
             "188.114.96.3",
             "162.159.135.42",
-            "104.17.175.85",
-            "104.18.2.2",
-            "141.101.90.96"
+            "104.17.175.85"
         };
 
         private static string _manifestPubKeyB64 = DEFAULT_MANIFEST_PUBKEY_B64;
@@ -1229,7 +1240,19 @@ namespace PixelTunnel
         public static bool IsGoEngineAlive() { return NativeUtlsEngineHost.IsAlive(); }
         public static string LastUsedEngineLabel { get { return _lastUsedEngineLabel; } private set { _lastUsedEngineLabel = value ?? ""; } }
         public static string LastGoEngineFailureReason { get { return _lastGoEngineFailureReason; } private set { _lastGoEngineFailureReason = value ?? ""; } }
-        public static string ActiveEngineLabel { get { return UsingGoEngine ? ("Go uTLS (Chrome v" + ENGINE_VERSION + ")") : ("C# Fallback (v" + ENGINE_VERSION + ")"); } }
+        public static string ActiveEngineLabel
+        {
+            get
+            {
+                if (UsingGoEngine) return "Go uTLS (Chrome v" + ENGINE_VERSION + ")";
+                if (!IsRunning)
+                {
+                    string last = string.IsNullOrEmpty(LastUsedEngineLabel) ? ("Go uTLS v" + ENGINE_VERSION) : LastUsedEngineLabel;
+                    return "Остановлен (последнее: " + last + ")";
+                }
+                return "C# Fallback (v" + ENGINE_VERSION + ")";
+            }
+        }
         public static string ActiveLocalControlToken { get { return _localControlToken ?? ""; } }
         public static int ActivePacRevision { get { return _pacRevision; } }
         public static string ActiveWslBridgeIp { get; private set; }
@@ -1801,7 +1824,7 @@ namespace PixelTunnel
                         string pwp4Path = n.SupportsMuxV3 ? "/api/v4/telemetry/events" : "";
                         string name = string.IsNullOrWhiteSpace(n.Name) ? n.Host.Trim() : n.Name.Trim();
 
-                        nodes.Add(new Dictionary<string, object>
+                        var nodeDict = new Dictionary<string, object>
                         {
                             { "name", name },
                             { "region", region },
@@ -1814,7 +1837,10 @@ namespace PixelTunnel
                             { "tls", n.UseTls },
                             { "mux", n.SupportsMuxV3 },
                             { "frag", n.EnableDpiSplit }
-                        });
+                        };
+                        if (n.SupportsPwp5) nodeDict["pwp5"] = true;
+                        if (!string.IsNullOrEmpty(n.Hydra16Path)) nodeDict["hydra16"] = n.Hydra16Path.Trim();
+                        nodes.Add(nodeDict);
                     }
                 }
             }
@@ -2501,6 +2527,8 @@ namespace PixelTunnel
                     bool tls = ExtractJsonBool(item, "tls", true);
                     bool mux = ExtractJsonBool(item, "mux", true);
                     bool frag = ExtractJsonBool(item, "frag", !host.StartsWith("ws.", StringComparison.OrdinalIgnoreCase));
+                    bool pwp5 = ExtractJsonBool(item, "pwp5", false);
+                    string hydra16 = ExtractJsonStr(item, "hydra16");
 
                     if (string.IsNullOrEmpty(host) || port <= 0) continue;
                     if (!tls && !IsLoopbackHostString(host)) continue;
@@ -2520,6 +2548,8 @@ namespace PixelTunnel
                         UpgradePath = string.IsNullOrEmpty(path) ? (mux ? "/api/v3/telemetry/mux" : "/api/v2/telemetry/stream") : path,
                         UseTls = tls,
                         SupportsMuxV3 = mux,
+                        SupportsPwp5 = pwp5,
+                        Hydra16Path = hydra16 ?? "",
                         EnableDpiSplit = frag,
                         IsCloudflareWs = host.StartsWith("ws.", StringComparison.OrdinalIgnoreCase),
                         LatencyMs = 22
@@ -5167,7 +5197,16 @@ namespace PixelTunnel
                 {
                     throw new IOException("CLOCK_RESYNCED on " + node.Name);
                 }
-                throw new Exception("Handshake rejected by " + node.Name);
+                string firstStatusLine = "";
+                if (!string.IsNullOrEmpty(respHeaders))
+                {
+                    int nlIdx = respHeaders.IndexOf('\n');
+                    firstStatusLine = (nlIdx >= 0 ? respHeaders.Substring(0, nlIdx) : respHeaders).Trim();
+                    if (firstStatusLine.Length > 48) firstStatusLine = firstStatusLine.Substring(0, 48);
+                }
+                throw new Exception(string.IsNullOrEmpty(firstStatusLine)
+                    ? ("Handshake rejected by " + node.Name)
+                    : ("Handshake rejected by " + node.Name + " (" + firstStatusLine + ")"));
             }
 
             LastLicenseError = "";
@@ -5763,7 +5802,7 @@ namespace PixelTunnel
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             Action<string> addTarget = (t) =>
             {
-                if (string.IsNullOrEmpty(t) || result.Count >= 6) return;
+                if (string.IsNullOrEmpty(t) || result.Count >= 12) return;
                 if (seen.Add(t)) result.Add(t);
             };
 
@@ -5958,9 +5997,11 @@ namespace PixelTunnel
                     bool anyFreeze = false;
                     BenchProbeAttemptResult winningProbe = null;
                     string winningIp = null;
+                    int winningPort = node.Port;
                     bool winningTls12 = node.ForceTls12;
                     int winningProf = baseProf;
                     BenchProbeAttemptResult lastProbe = null;
+                    bool fatalLicErr = false;
 
                     for (int ti = 0; ti < targets.Count; ti++)
                     {
@@ -5980,6 +6021,7 @@ namespace PixelTunnel
                         }
                         if (p != null && p.IsFatalLicense)
                         {
+                            fatalLicErr = true;
                             res.Ok = false;
                             res.Error = p.Error;
                             break;
@@ -5988,6 +6030,7 @@ namespace PixelTunnel
                         {
                             winningProbe = p;
                             winningIp = connectTarget;
+                            winningPort = node.Port;
                             winningTls12 = node.ForceTls12;
                             winningProf = baseProf;
                             break;
@@ -6001,6 +6044,7 @@ namespace PixelTunnel
                                 lastProbe = p12;
                                 if (p12.IsFatalLicense)
                                 {
+                                    fatalLicErr = true;
                                     res.Ok = false;
                                     res.Error = p12.Error;
                                     break;
@@ -6009,6 +6053,7 @@ namespace PixelTunnel
                                 {
                                     winningProbe = p12;
                                     winningIp = connectTarget;
+                                    winningPort = node.Port;
                                     winningTls12 = true;
                                     winningProf = 2;
                                     AntiFreezeEscalations++;
@@ -6018,10 +6063,85 @@ namespace PixelTunnel
                         }
                     }
 
+                    if (winningProbe == null && !fatalLicErr && node.IsCloudflareWs && node.Port == 443 && string.IsNullOrEmpty(LastLicenseError))
+                    {
+                        string[] altIps = new[] { "104.18.2.2", "141.101.90.96", "172.64.155.209" };
+                        int[] altPorts = new[] { 2087, 2083 };
+                        bool initialDisableSplit = !node.EnableDpiSplit && node.PreferredDpiProfile < 0 && !node.ForceTls12;
+                        foreach (int altPort in altPorts)
+                        {
+                            if (winningProbe != null || fatalLicErr) break;
+                            var altNode = new PixelServerNode
+                            {
+                                Name = node.Name,
+                                Region = node.Region,
+                                Host = node.Host,
+                                Port = altPort,
+                                Secret = node.Secret,
+                                Sni = node.Sni,
+                                UpgradePath = node.UpgradePath,
+                                UseTls = node.UseTls,
+                                SupportsMuxV3 = node.SupportsMuxV3,
+                                EnableDpiSplit = node.EnableDpiSplit,
+                                IsCloudflareWs = node.IsCloudflareWs,
+                                ForceTls12 = node.ForceTls12,
+                                PreferredDpiProfile = node.PreferredDpiProfile
+                            };
+                            foreach (string altIp in altIps)
+                            {
+                                BenchProbeAttemptResult ap = RunSingleBenchmarkProbe(altNode, altIp, res.EffectiveSni, timeoutMs, baseProf, initialDisableSplit, altNode.ForceTls12);
+                                lastProbe = ap;
+                                if (ap.IsFatalLicense)
+                                {
+                                    fatalLicErr = true;
+                                    res.Ok = false;
+                                    res.Error = ap.Error;
+                                    break;
+                                }
+                                if (ap.Ok)
+                                {
+                                    winningProbe = ap;
+                                    winningIp = altIp;
+                                    winningPort = altPort;
+                                    winningTls12 = altNode.ForceTls12;
+                                    winningProf = baseProf;
+                                    break;
+                                }
+                                if (ap.IsFreeze)
+                                {
+                                    anyFreeze = true;
+                                    if (!altNode.ForceTls12)
+                                    {
+                                        BenchProbeAttemptResult ap12 = RunSingleBenchmarkProbe(altNode, altIp, res.EffectiveSni, timeoutMs, 2, false, true);
+                                        lastProbe = ap12;
+                                        if (ap12.IsFatalLicense)
+                                        {
+                                            fatalLicErr = true;
+                                            res.Ok = false;
+                                            res.Error = ap12.Error;
+                                            break;
+                                        }
+                                        if (ap12.Ok)
+                                        {
+                                            winningProbe = ap12;
+                                            winningIp = altIp;
+                                            winningPort = altPort;
+                                            winningTls12 = true;
+                                            winningProf = 2;
+                                            AntiFreezeEscalations++;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     if (winningProbe != null)
                     {
                         res.Ok = true;
                         res.Error = null;
+                        res.Port = winningPort;
                         res.HandshakeMs = winningProbe.HandshakeMs;
                         res.AntiFreezeOk = winningProbe.AntiFreezeOk;
                         res.SupportsMuxV3 = winningProbe.SupportsMuxV3;

@@ -539,6 +539,7 @@ func (c *TUNController) handleRelayTCPConn(clientConn net.Conn) {
 	if !found || host == "" || port <= 0 || port > 65535 {
 		return
 	}
+	prePID, preProc, preIsAI, preRoot := c.processor.NAT.LookupProcessForAddr(tcpAddr.IP, tcpAddr.Port)
 
 	decision := RuleAction{Action: "PROXY", Rule: "default", Role: "ai"}
 	if c.opts.ClassifyFn != nil {
@@ -564,17 +565,32 @@ func (c *TUNController) handleRelayTCPConn(clientConn net.Conn) {
 			}
 		}
 	}
+	if preIsAI && !isDirectIP && !strings.EqualFold(decision.Action, "PROXY") && !strings.EqualFold(decision.Action, "BLOCK") {
+		decision.Action = "PROXY"
+		decision.Role = "ai"
+		decision.Rule = "process_ai_tree"
+	}
 
 	dialCtx, cancel := context.WithTimeout(c.ctx, 15*time.Second)
 	defer cancel()
 
-	pid, proc := LookupProcessForConnection(clientConn.RemoteAddr(), 0, 0)
+	pid, proc := prePID, preProc
+	if pid == 0 {
+		pid, proc = LookupProcessForConnection(clientConn.RemoteAddr(), 0, 0)
+	}
+	if proc == "" && preRoot != "" {
+		proc = preRoot
+	}
 	t0 := time.Now()
 	var upstream net.Conn
 	var nodeUsed string
 	var err error
 	if strings.EqualFold(decision.Action, "PROXY") && c.opts.Mux != nil {
-		upstream, nodeUsed, err = c.opts.Mux.OpenStream(dialCtx, decision.Role, host, port)
+		var initialData []byte
+		if c.opts.Mux.SupportsPWP5ZeroRTT() && IsPWP5AIDomain(host) && (port == 443 || port == 8443) {
+			initialData, clientConn = peek0RTTPayload(clientConn, 4096, 8*time.Millisecond)
+		}
+		upstream, nodeUsed, err = c.opts.Mux.OpenStreamWithPayload(dialCtx, decision.Role, host, port, initialData)
 	} else {
 		nodeUsed = "DIRECT"
 		dialHost := host

@@ -420,12 +420,20 @@ func (x *XRayRunner) fetchMuxDiagAIPulse(ctx context.Context, nodeName string) (
 	if x.mux == nil || ctx.Err() != nil {
 		return nil, false
 	}
-	sess := x.mux.ActiveSession("ai")
-	if sess == nil || sess.IsClosed() {
-		return nil, false
+	var st net.Conn
+	var err error
+	if p5, _ := x.mux.ActivePWP5Session(); p5 != nil {
+		oCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		st, err = p5.OpenStream(oCtx, "diag.internal.pixel:443", nil)
+		cancel()
+	} else {
+		sess := x.mux.ActiveSession("ai")
+		if sess == nil || sess.IsClosed() {
+			return nil, false
+		}
+		st, err = sess.OpenTCPStream("diag.internal.pixel", 443, 3*time.Second)
 	}
-	st, err := sess.OpenTCPStream("diag.internal.pixel", 443, 3*time.Second)
-	if err != nil {
+	if err != nil || st == nil {
 		return nil, false
 	}
 	defer st.Close()
@@ -547,7 +555,7 @@ func (x *XRayRunner) probeSingleAIHost(ctx context.Context, host string) AIProvi
 		return out
 	}
 	t0 := time.Now()
-	st, _, err := x.mux.OpenStream(ctx, "ai", host, 443)
+	st, _, err := x.mux.OpenStreamWithPayload(ctx, "ai", host, 443, nil)
 	if err != nil {
 		return out
 	}
@@ -689,22 +697,45 @@ func (x *XRayRunner) cardTSPU(ctx context.Context) XRayCard {
 		card.Summary = "Mux engine offline"
 		return card
 	}
-	sess, err := x.mux.GetOrConnectSession(ctx, "ai")
-	if err != nil {
-		card.Status = "fail"
-		card.Summary = fmt.Sprintf("Tunnel connect failed: %v", err)
-		return card
+	var openStream diagStreamOpener
+	if x.mux.SupportsPWP5ZeroRTT() {
+		if p5, _, p5Err := x.mux.getOrConnectPWP5Session(ctx, "ai"); p5Err == nil && p5 != nil {
+			openStream = func(host string, port int) (net.Conn, error) {
+				oCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+				defer cancel()
+				st, sErr := p5.OpenStream(oCtx, net.JoinHostPort(host, strconv.Itoa(port)), nil)
+				if sErr == nil && st != nil {
+					_ = st.SetDeadline(time.Now().Add(15 * time.Second))
+				}
+				return st, sErr
+			}
+		}
+	}
+	if openStream == nil {
+		sess, err := x.mux.GetOrConnectSession(ctx, "ai")
+		if err != nil {
+			card.Status = "fail"
+			card.Summary = fmt.Sprintf("Tunnel connect failed: %v", err)
+			return card
+		}
+		openStream = func(host string, port int) (net.Conn, error) {
+			st, sErr := sess.OpenTCPStream(host, port, 3*time.Second)
+			if sErr == nil && st != nil {
+				_ = st.SetDeadline(time.Now().Add(15 * time.Second))
+			}
+			return st, sErr
+		}
 	}
 
 	t0 := time.Now()
-	echoOK, echoProto, echoErr := runDiagEchoMeta(sess)
-	dlOK, dlMs, dlErr := runDiagDownload64K(sess)
-	ulOK, ulMs, ulErr := runDiagUpload32K(sess)
+	echoOK, echoProto, echoErr := runDiagEchoMeta(openStream)
+	dlOK, dlMs, dlErr := runDiagDownload64K(openStream)
+	ulOK, ulMs, ulErr := runDiagUpload32K(openStream)
 
 	// If server is v1.9.0 and lacks diag.internal.pixel:443, fall back to probe.internal.pixel:36
 	fallback36OK := false
 	if !dlOK && !ulOK {
-		if fOK, fMs := runLegacyProbe36K(sess); fOK {
+		if fOK, fMs := runLegacyProbe36K(openStream); fOK {
 			fallback36OK = true
 			dlOK = true
 			dlMs = fMs
@@ -1036,8 +1067,10 @@ func FormatLocalDiagnosticReport(rep *XRayReport, cfg *EngineConfig, mux *MuxMan
 	return b.String()
 }
 
-func runDiagEchoMeta(sess *ClientMuxSession) (bool, string, error) {
-	st, err := sess.OpenTCPStream("diag.internal.pixel", 443, 3*time.Second)
+type diagStreamOpener func(host string, port int) (net.Conn, error)
+
+func runDiagEchoMeta(openStream diagStreamOpener) (bool, string, error) {
+	st, err := openStream("diag.internal.pixel", 443)
 	if err != nil {
 		return false, "", err
 	}
@@ -1060,9 +1093,9 @@ func runDiagEchoMeta(sess *ClientMuxSession) (bool, string, error) {
 	return res.OK, res.Proto, nil
 }
 
-func runDiagDownload64K(sess *ClientMuxSession) (bool, int64, error) {
+func runDiagDownload64K(openStream diagStreamOpener) (bool, int64, error) {
 	t0 := time.Now()
-	st, err := sess.OpenTCPStream("diag.internal.pixel", 443, 3*time.Second)
+	st, err := openStream("diag.internal.pixel", 443)
 	if err != nil {
 		return false, 0, err
 	}
@@ -1091,9 +1124,9 @@ func runDiagDownload64K(sess *ClientMuxSession) (bool, int64, error) {
 	return true, time.Since(t0).Milliseconds(), nil
 }
 
-func runDiagUpload32K(sess *ClientMuxSession) (bool, int64, error) {
+func runDiagUpload32K(openStream diagStreamOpener) (bool, int64, error) {
 	t0 := time.Now()
-	st, err := sess.OpenTCPStream("diag.internal.pixel", 443, 3*time.Second)
+	st, err := openStream("diag.internal.pixel", 443)
 	if err != nil {
 		return false, 0, err
 	}
@@ -1127,9 +1160,9 @@ func runDiagUpload32K(sess *ClientMuxSession) (bool, int64, error) {
 	return true, time.Since(t0).Milliseconds(), nil
 }
 
-func runLegacyProbe36K(sess *ClientMuxSession) (bool, int64) {
+func runLegacyProbe36K(openStream diagStreamOpener) (bool, int64) {
 	t0 := time.Now()
-	st, err := sess.OpenTCPStream("probe.internal.pixel", 36, 3*time.Second)
+	st, err := openStream("probe.internal.pixel", 36)
 	if err != nil {
 		return false, 0
 	}

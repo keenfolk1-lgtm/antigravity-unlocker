@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	utls "github.com/refraction-networking/utls"
 )
 
 const (
@@ -30,6 +32,7 @@ type DPIStrategy struct {
 	UTLSProfile  string     `json:"utls_profile"`
 	DisableSplit bool       `json:"disable_split,omitempty"`
 	ForceTLS12   bool       `json:"force_tls12,omitempty"`
+	PreservePQ   bool       `json:"preserve_pq,omitempty"`
 	UseDecoySNI  bool       `json:"use_decoy_sni"`
 	DecoySNI     string     `json:"decoy_sni,omitempty"`
 }
@@ -300,6 +303,8 @@ type AdaptiveDialOptions struct {
 	RequirePin         bool
 	RootCAs            *x509.CertPool
 	ForceHTTP1ALPN     bool
+	PreservePQ         bool
+	SessionCache       utls.ClientSessionCache
 	InsecureTestOnly   bool
 	StepTimeout        time.Duration
 	NetFingerprint     string
@@ -533,6 +538,8 @@ func (t *DPIAutoTuner) DialAdaptiveTLS(ctx context.Context, opts AdaptiveDialOpt
 			RootCAs:          opts.RootCAs,
 			ForceHTTP1ALPN:   opts.ForceHTTP1ALPN,
 			ForceTLS12:       cand.ForceTLS12,
+			PreservePQ:       opts.PreservePQ || cand.PreservePQ,
+			SessionCache:     opts.SessionCache,
 			InsecureTestOnly: opts.InsecureTestOnly,
 			ConnectTimeout:   stepTimeout,
 			DialControl:      opts.DialControl,

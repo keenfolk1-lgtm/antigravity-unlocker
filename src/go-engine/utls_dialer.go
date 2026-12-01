@@ -22,10 +22,11 @@ import (
 type DPIProfile int
 
 const (
-	DPIProfileStandardSplit    DPIProfile = 0
-	DPIProfileSniMicroChunk    DPIProfile = 1
-	DPIProfileTlsRecordSplit   DPIProfile = 2
-	DPIProfileComboMultiRecord DPIProfile = 3
+	DPIProfileStandardSplit     DPIProfile = 0
+	DPIProfileSniMicroChunk     DPIProfile = 1
+	DPIProfileTlsRecordSplit    DPIProfile = 2
+	DPIProfileComboMultiRecord  DPIProfile = 3
+	DPIProfileFirstByteSniSplit DPIProfile = 4
 )
 
 // String returns the canonical snake_case name of the DPI fragmentation profile.
@@ -37,6 +38,8 @@ func (p DPIProfile) String() string {
 		return "tls_record_split"
 	case DPIProfileComboMultiRecord:
 		return "combo_multi_record"
+	case DPIProfileFirstByteSniSplit:
+		return "first_byte_sni_split"
 	default:
 		return "standard_split"
 	}
@@ -115,6 +118,13 @@ func (c *RecordSplitConn) Write(b []byte) (int, error) {
 		}
 		return len(b), nil
 
+	case DPIProfileFirstByteSniSplit:
+		chunks := FirstByteSniSplitClientHello(b, c.sni)
+		if err := writeAllSegments(c.Conn, chunks, time.Millisecond); err != nil {
+			return 0, err
+		}
+		return len(b), nil
+
 	default: // DPIProfileStandardSplit
 		chunks := StandardSplitClientHello(b)
 		if err := writeAllSegments(c.Conn, chunks, 2*time.Millisecond); err != nil {
@@ -174,6 +184,29 @@ func StandardSplitClientHello(raw []byte) [][]byte {
 		raw[:p1],
 		raw[p1:p2],
 		raw[p2:],
+	}
+}
+
+// FirstByteSniSplitClientHello performs pure TCP segmentation without TLS record rewriting:
+// first a 1-byte write (0x16), then up to the middle of the SNI hostname, then the remainder.
+func FirstByteSniSplitClientHello(raw []byte, sni string) [][]byte {
+	if len(raw) < 16 {
+		return [][]byte{raw}
+	}
+	mid := len(raw) / 3
+	if sniOff, sniLen := findSNIOffset(raw, sni); sniOff > 1 && sniLen > 0 {
+		mid = sniOff + sniLen/2
+	}
+	if mid < 2 {
+		mid = 2
+	}
+	if mid >= len(raw) {
+		mid = len(raw) - 1
+	}
+	return [][]byte{
+		raw[:1],
+		raw[1:mid],
+		raw[mid:],
 	}
 }
 
@@ -344,6 +377,8 @@ type UTLSDialOptions struct {
 	RootCAs          *x509.CertPool // custom CA pool for sandbox tests; nil = system roots
 	ForceHTTP1ALPN   bool           // rewrite uTLS ALPN to ["http/1.1"] while preserving browser JA3/JA4 shape
 	ForceTLS12       bool           // cap handshake at TLS 1.2 without KeyShare/ECH/PQ to bypass 16KB TSPU filters
+	PreservePQ       bool           // retain X25519MLKEM768 / PQ curves for direct/PhantomTLS paths (stripped on CF by default)
+	SessionCache     utls.ClientSessionCache
 	InsecureTestOnly bool
 	ConnectTimeout   time.Duration
 	DialControl      func(network, address string, c syscall.RawConn) error
@@ -358,6 +393,36 @@ type UTLSDialResult struct {
 	Issuer     string
 	Subject    string
 	PinMatched bool
+	DidResume  bool
+}
+
+var (
+	utlsSessionCacheMu  sync.Mutex
+	utlsSessionCacheMap = make(map[string]utls.ClientSessionCache)
+)
+
+// GetOrCreateUTLSSessionCache returns a bounded per-endpoint TLS 1.3 ClientSessionCache.
+func GetOrCreateUTLSSessionCache(cacheKey string) utls.ClientSessionCache {
+	key := strings.TrimSpace(strings.ToLower(cacheKey))
+	if key == "" {
+		return utls.NewLRUClientSessionCache(16)
+	}
+	utlsSessionCacheMu.Lock()
+	defer utlsSessionCacheMu.Unlock()
+	if c, ok := utlsSessionCacheMap[key]; ok {
+		return c
+	}
+	if len(utlsSessionCacheMap) >= 128 {
+		for k := range utlsSessionCacheMap {
+			delete(utlsSessionCacheMap, k)
+			if len(utlsSessionCacheMap) < 96 {
+				break
+			}
+		}
+	}
+	c := utls.NewLRUClientSessionCache(16)
+	utlsSessionCacheMap[key] = c
+	return c
 }
 
 const defaultUTLSDialTimeout = 2500 * time.Millisecond
@@ -449,6 +514,8 @@ func dialUTLSOnce(ctx context.Context, opts UTLSDialOptions, profileName string,
 	utlsCfg := &utls.Config{
 		ServerName:         opts.SNI,
 		RootCAs:            opts.RootCAs,
+		ClientSessionCache: opts.SessionCache,
+		OmitEmptyPsk:       true,
 		InsecureSkipVerify: true, // Custom verification performs full CA + SPKI/X.509 checks below
 		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 			if len(rawCerts) == 0 {
@@ -543,19 +610,23 @@ func dialUTLSOnce(ctx context.Context, opts UTLSDialOptions, profileName string,
 	var uconn *utls.UConn
 	spec, serr := utls.UTLSIdToSpec(helloID)
 	if serr == nil {
-		sanitizeSpecForAntiDPI(&spec, opts.ForceHTTP1ALPN, opts.ForceTLS12)
+		sanitizeSpecForAntiDPIWithOptions(&spec, opts.ForceHTTP1ALPN, opts.ForceTLS12, opts.PreservePQ, opts.SessionCache != nil)
 		if opts.ForceTLS12 {
 			utlsCfg.MaxVersion = utls.VersionTLS12
 		}
 		uconn = utls.UClient(splitConn, utlsCfg, utls.HelloCustom)
 		if aerr := uconn.ApplyPreset(&spec); aerr != nil {
-			uconn = utls.UClient(splitConn, utlsCfg, helloID)
+			fallbackCfg := utlsCfg.Clone()
+			fallbackCfg.ClientSessionCache = nil
+			uconn = utls.UClient(splitConn, fallbackCfg, helloID)
 		}
 	} else {
 		if opts.ForceTLS12 {
 			utlsCfg.MaxVersion = utls.VersionTLS12
 		}
-		uconn = utls.UClient(splitConn, utlsCfg, helloID)
+		fallbackCfg := utlsCfg.Clone()
+		fallbackCfg.ClientSessionCache = nil
+		uconn = utls.UClient(splitConn, fallbackCfg, helloID)
 	}
 
 	handshakeCtx := ctx
@@ -573,6 +644,24 @@ func dialUTLSOnce(ctx context.Context, opts UTLSDialOptions, profileName string,
 		return nil, err
 	}
 
+	cs := uconn.ConnectionState()
+	if meta.spkiHex == "" && len(cs.PeerCertificates) > 0 {
+		leaf := cs.PeerCertificates[0]
+		meta.spkiHex = HashSPKISHA256(leaf)
+		meta.certHex = HashCertSHA256(leaf)
+		meta.issuer = leaf.Issuer.CommonName
+		if meta.issuer == "" && len(leaf.Issuer.Organization) > 0 {
+			meta.issuer = leaf.Issuer.Organization[0]
+		}
+		meta.subject = leaf.Subject.CommonName
+		if _, ok := pinSet[meta.spkiHex]; ok {
+			meta.pinned = true
+		}
+		if _, ok := pinSet[meta.certHex]; ok {
+			meta.pinned = true
+		}
+	}
+
 	return &UTLSDialResult{
 		Conn:       uconn,
 		Profile:    helloLabel,
@@ -581,6 +670,7 @@ func dialUTLSOnce(ctx context.Context, opts UTLSDialOptions, profileName string,
 		Issuer:     meta.issuer,
 		Subject:    meta.subject,
 		PinMatched: meta.pinned,
+		DidResume:  cs.DidResume,
 	}, nil
 }
 
@@ -624,6 +714,10 @@ func isTLS13CipherSuite(cs uint16) bool {
 }
 
 func sanitizeSpecForAntiDPI(spec *utls.ClientHelloSpec, forceHTTP1, forceTLS12 bool) {
+	sanitizeSpecForAntiDPIWithOptions(spec, forceHTTP1, forceTLS12, false, false)
+}
+
+func sanitizeSpecForAntiDPIWithOptions(spec *utls.ClientHelloSpec, forceHTTP1, forceTLS12, preservePQ, enablePSK bool) {
 	if spec == nil {
 		return
 	}
@@ -643,7 +737,10 @@ func sanitizeSpecForAntiDPI(spec *utls.ClientHelloSpec, forceHTTP1, forceTLS12 b
 		}
 	}
 
-	filtered := make([]utls.TLSExtension, 0, len(spec.Extensions))
+	stripPQ := !preservePQ || forceTLS12
+	var trailingPSK utls.PreSharedKeyExtension
+
+	filtered := make([]utls.TLSExtension, 0, len(spec.Extensions)+1)
 	for _, ext := range spec.Extensions {
 		if _, isECH := ext.(utls.EncryptedClientHelloExtension); isECH {
 			continue
@@ -655,29 +752,38 @@ func sanitizeSpecForAntiDPI(spec *utls.ClientHelloSpec, forceHTTP1, forceTLS12 b
 				continue
 			}
 			filtered = append(filtered, e)
-		case *utls.SupportedCurvesExtension:
-			kept := make([]utls.CurveID, 0, len(e.Curves))
-			for _, c := range e.Curves {
-				if !isPostQuantumCurve(c) {
-					kept = append(kept, c)
-				}
+		case *utls.GREASEEncryptedClientHelloExtension:
+			if forceTLS12 {
+				continue
 			}
-			if len(kept) > 0 {
-				e.Curves = kept
+			filtered = append(filtered, e)
+		case *utls.SupportedCurvesExtension:
+			if stripPQ {
+				kept := make([]utls.CurveID, 0, len(e.Curves))
+				for _, c := range e.Curves {
+					if !isPostQuantumCurve(c) {
+						kept = append(kept, c)
+					}
+				}
+				if len(kept) > 0 {
+					e.Curves = kept
+				}
 			}
 			filtered = append(filtered, e)
 		case *utls.KeyShareExtension:
 			if forceTLS12 {
 				continue
 			}
-			kept := make([]utls.KeyShare, 0, len(e.KeyShares))
-			for _, ks := range e.KeyShares {
-				if !isPostQuantumCurve(ks.Group) {
-					kept = append(kept, ks)
+			if stripPQ {
+				kept := make([]utls.KeyShare, 0, len(e.KeyShares))
+				for _, ks := range e.KeyShares {
+					if !isPostQuantumCurve(ks.Group) {
+						kept = append(kept, ks)
+					}
 				}
-			}
-			if len(kept) > 0 {
-				e.KeyShares = kept
+				if len(kept) > 0 {
+					e.KeyShares = kept
+				}
 			}
 			filtered = append(filtered, e)
 		case *utls.SupportedVersionsExtension:
@@ -690,9 +796,25 @@ func sanitizeSpecForAntiDPI(spec *utls.ClientHelloSpec, forceHTTP1, forceTLS12 b
 				continue
 			}
 			filtered = append(filtered, e)
+		case *utls.FakePreSharedKeyExtension:
+			if forceTLS12 || enablePSK {
+				continue
+			}
+			filtered = append(filtered, e)
+		case *utls.UtlsPreSharedKeyExtension:
+			if forceTLS12 {
+				continue
+			}
+			e.SetOmitEmptyPsk(true)
+			trailingPSK = e
 		case *utls.ALPNExtension:
 			if forceHTTP1 {
 				e.AlpnProtocols = []string{"http/1.1"}
+			}
+			filtered = append(filtered, e)
+		case *utls.ApplicationSettingsExtension:
+			if forceHTTP1 {
+				continue
 			}
 			filtered = append(filtered, e)
 		case *utls.ApplicationSettingsExtensionNew:
@@ -704,6 +826,14 @@ func sanitizeSpecForAntiDPI(spec *utls.ClientHelloSpec, forceHTTP1, forceTLS12 b
 		default:
 			filtered = append(filtered, ext)
 		}
+	}
+	if enablePSK && !forceTLS12 {
+		if trailingPSK == nil {
+			trailingPSK = &utls.UtlsPreSharedKeyExtension{OmitEmptyPsk: true}
+		}
+		filtered = append(filtered, trailingPSK)
+	} else if trailingPSK != nil {
+		filtered = append(filtered, trailingPSK)
 	}
 	spec.Extensions = filtered
 }
@@ -739,6 +869,16 @@ func normalizeHexPin(pin string) string {
 		if _, err := hex.DecodeString(clean); err == nil {
 			return clean
 		}
+	}
+	return ""
+}
+
+func utlsConnALPN(conn net.Conn) string {
+	if uc, ok := conn.(*utls.UConn); ok {
+		return uc.ConnectionState().NegotiatedProtocol
+	}
+	if tc, ok := conn.(interface{ ConnectionState() interface{ Get() string } }); ok {
+		_ = tc
 	}
 	return ""
 }

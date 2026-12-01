@@ -21,7 +21,7 @@ import (
 
 const (
 	EngineName    = "PixelCore_v4_Go"
-	EngineVersion = "2.2.4"
+	EngineVersion = "3.0.0"
 
 	DefaultHost              = "185.103.103.162"
 	DefaultSNI               = "ai.pixelstore.space"
@@ -354,6 +354,8 @@ type NodeConfig struct {
 	SNI            string   `json:"sni"`
 	Path           string   `json:"path"`
 	PWP4Path       string   `json:"pwp4_path,omitempty"`
+	PWP5           bool     `json:"pwp5,omitempty"`
+	Hydra16        string   `json:"hydra16,omitempty"`
 	Secret         string   `json:"secret"`
 	UUID           string   `json:"uuid,omitempty"`
 	TLS            bool     `json:"-"`
@@ -375,6 +377,8 @@ type nodeConfigWire struct {
 	SNI         string   `json:"sni"`
 	Path        string   `json:"path"`
 	PWP4Path    string   `json:"pwp4_path,omitempty"`
+	PWP5        bool     `json:"pwp5,omitempty"`
+	Hydra16     string   `json:"hydra16,omitempty"`
 	Secret      string   `json:"secret"`
 	UUID        string   `json:"uuid,omitempty"`
 	TLS         *bool    `json:"tls"`
@@ -405,6 +409,8 @@ func (n *NodeConfig) UnmarshalJSON(data []byte) error {
 	n.SNI = w.SNI
 	n.Path = w.Path
 	n.PWP4Path = w.PWP4Path
+	n.PWP5 = w.PWP5
+	n.Hydra16 = w.Hydra16
 	n.Secret = w.Secret
 	n.UUID = w.UUID
 	n.TLS = boolPtrDefault(w.TLS, true)
@@ -429,6 +435,8 @@ func (n NodeConfig) MarshalJSON() ([]byte, error) {
 		SNI:         n.SNI,
 		Path:        n.Path,
 		PWP4Path:    n.PWP4Path,
+		PWP5:        n.PWP5,
+		Hydra16:     n.Hydra16,
 		Secret:      n.Secret,
 		UUID:        n.UUID,
 		TLS:         &tls,
@@ -503,13 +511,14 @@ type V2Config struct {
 
 // EngineConfig is the normalized in-memory client engine configuration.
 type EngineConfig struct {
-	HTTPPort                int             `json:"http_port"`
-	SOCKSPort               int             `json:"socks_port"`
-	EnableWSLBridge         bool            `json:"wsl_bridge"`
-	PreferredRegion         string          `json:"preferred_region"`
-	ActiveNode              NodeConfig      `json:"active_node"`
-	Nodes                   []NodeConfig    `json:"nodes,omitempty"`
-	ClientUUID              string          `json:"client_uuid"`
+	HTTPPort                int                `json:"http_port"`
+	SOCKSPort               int                `json:"socks_port"`
+	EnableWSLBridge         bool               `json:"wsl_bridge"`
+	PreferredRegion         string             `json:"preferred_region"`
+	ActiveNode              NodeConfig         `json:"active_node"`
+	Nodes                   []NodeConfig       `json:"nodes,omitempty"`
+	V5Transports            []V5TransportEntry `json:"v5_transports,omitempty"`
+	ClientUUID              string             `json:"client_uuid"`
 	DeviceHWID              string          `json:"device_hwid"`
 	SubLink                 string          `json:"sub_link,omitempty"`
 	ProxyAll                bool            `json:"proxy_all"`
@@ -578,6 +587,15 @@ func (c *EngineConfig) Clone() *EngineConfig {
 	cp.PinnedSPKI = append([]string(nil), c.PinnedSPKI...)
 	cp.EdgeSNIs = append([]string(nil), c.EdgeSNIs...)
 	cp.DecoySNIs = append([]string(nil), c.DecoySNIs...)
+	if len(c.V5Transports) > 0 {
+		cp.V5Transports = make([]V5TransportEntry, len(c.V5Transports))
+		for i, vt := range c.V5Transports {
+			cp.V5Transports[i] = vt
+			if len(vt.Roles) > 0 {
+				cp.V5Transports[i].Roles = append([]string(nil), vt.Roles...)
+			}
+		}
+	}
 	if c.V2.Categories != nil {
 		cp.V2.Categories = make(map[string]bool, len(c.V2.Categories))
 		for k, v := range c.V2.Categories {
@@ -1297,6 +1315,15 @@ func (cfg *EngineConfig) applyManifestFallback(hasExplicitEndpoint, hasExplicitP
 	}
 	if len(doc.DecoySNIs) > 0 {
 		cfg.DecoySNIs = append([]string(nil), doc.DecoySNIs...)
+	}
+	if len(doc.V5Transports) > 0 {
+		cfg.V5Transports = make([]V5TransportEntry, len(doc.V5Transports))
+		for i, vt := range doc.V5Transports {
+			cfg.V5Transports[i] = vt
+			if len(vt.Roles) > 0 {
+				cfg.V5Transports[i].Roles = append([]string(nil), vt.Roles...)
+			}
+		}
 	}
 
 	nodes := make([]NodeConfig, len(doc.Nodes))

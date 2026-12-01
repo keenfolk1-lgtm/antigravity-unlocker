@@ -36,8 +36,8 @@ using ShapePath = System.Windows.Shapes.Path;
 [assembly: AssemblyTrademark("")]
 [assembly: AssemblyCulture("")]
 [assembly: ComVisible(false)]
-[assembly: AssemblyVersion("2.2.4.0")]
-[assembly: AssemblyFileVersion("2.2.4.0")]
+[assembly: AssemblyVersion("3.0.0.0")]
+[assembly: AssemblyFileVersion("3.0.0.0")]
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8", FrameworkDisplayName = ".NET Framework 4.8")]
 
 namespace PixelTunnel
@@ -555,8 +555,7 @@ namespace PixelTunnel
             catch { }
         }
 
-        private static string GetTelegramBotUrl() { return "https://t.me/p1xivpn_bot?start=ag_unlocker"; }
-        private static string GetTelegramBotHandle() { return "@p1xivpn_bot"; }
+        private static string GetCommunityChannelHandle() { return "@pixel_antigravity_fix"; }
         private static string GetProjectDonateUrl()
         {
             if (!string.IsNullOrEmpty(PixelCoreService.ManifestDonateUrl))
@@ -641,7 +640,7 @@ namespace PixelTunnel
         public static string GetFreeModeSentinelUri() { return "pwp3://free@ai.pixelstore.space:443#PixelTunnel-Free"; }
         private static string GetDefaultClusterHost() { return "ai.pixelstore.space"; }
 
-        public const string APP_VERSION = "2.2.4";
+        public const string APP_VERSION = EmbeddedEngineMeta.EngineVersion;
         public const string IPC_PIPE_NAME = "Local\\PixelTunnel_IPC_v2";
         private const int LOCAL_MIXED_PORT = 17890;
         internal static volatile bool _isConfigGenMode = false;
@@ -767,10 +766,6 @@ namespace PixelTunnel
         private bool _agPointerActive = false;
         private double _agPointerNormX = 0.5;
         private double _agPointerNormY = 0.5;
-        private AsciiVpnPillEngine _vpnBlueEngine;
-        private AsciiVpnPillEngine _vpnRedEngine;
-        private bool _vpnBlueHover = false;
-        private bool _vpnRedHover = false;
         private AsciiDiagScannerEngine _diagAsciiEngine;
         private Border _diagChamberBorder;
         private DispatcherTimer _asciiTimer;
@@ -826,9 +821,6 @@ namespace PixelTunnel
         private Border _pasteProBtn;
         private TextBlock _pasteProBtnText;
 
-        private Border _btnVpn;
-        private ContentControl _btnVpnIcon;
-        private TextBlock _btnVpnText;
         private Border _btnKey;
         private ContentControl _btnKeyIcon;
         private TextBlock _btnKeyText;
@@ -1058,12 +1050,7 @@ namespace PixelTunnel
                 {
                     _agAsciiEngine.Render(_asciiTime, _connState, _isDark, _agPointerActive, _agPointerNormX, _agPointerNormY);
                 }
-                if (_activeModalKind == "vpn_matrix")
-                {
-                    if (_vpnBlueEngine != null) _vpnBlueEngine.Render(_asciiTime, false, _isDark, _vpnBlueHover);
-                    if (_vpnRedEngine != null) _vpnRedEngine.Render(_asciiTime, true, _isDark, _vpnRedHover);
-                }
-                else if (_activeModalKind == "diag" && _diagAsciiEngine != null)
+                if (_activeModalKind == "diag" && _diagAsciiEngine != null)
                 {
                     _diagAsciiEngine.Render(_asciiTime, BuildDiagNodeStates(), _diagFixing, _isDark);
                 }
@@ -1639,7 +1626,7 @@ namespace PixelTunnel
                         return false;
                 }
                 catch { }
-                reason = "Вставлена ссылка подписки от стороннего VPN-клиента (Hiddify/v2rayNG). Нажмите «Сбросить на FREE» или вставьте ключ из " + GetTelegramBotHandle() + ".";
+                reason = "Вставлена ссылка подписки от стороннего VPN-клиента (Hiddify/v2rayNG). Нажмите «Сбросить на FREE» или вставьте действующий ключ PixelTunnel.";
                 return true;
             }
 
@@ -1653,7 +1640,7 @@ namespace PixelTunnel
             {
                 if (lower.StartsWith(pfx, StringComparison.Ordinal))
                 {
-                    reason = "Ключ стороннего VPN-протокола (" + pfx.TrimEnd('/', ':') + ") не поддерживается в PixelTunnel. Нажмите «Сбросить на FREE» для работы AI/IDE или используйте ключ из " + GetTelegramBotHandle() + ".";
+                    reason = "Ключ стороннего VPN-протокола (" + pfx.TrimEnd('/', ':') + ") не поддерживается в PixelTunnel. Нажмите «Сбросить на FREE» для работы AI/IDE или вставьте действующий ключ PixelTunnel.";
                     return true;
                 }
             }
@@ -1663,7 +1650,7 @@ namespace PixelTunnel
                 VlessNode parsed = ParseVlessUri(s);
                 if (parsed == null || string.IsNullOrWhiteSpace(parsed.Server))
                 {
-                    reason = "Некорректный формат VLESS-ключа. Нажмите «Сбросить на FREE» или скопируйте полный ключ из " + GetTelegramBotHandle() + ".";
+                    reason = "Некорректный формат VLESS-ключа. Нажмите «Сбросить на FREE» или вставьте полный действующий ключ PixelTunnel.";
                     return true;
                 }
                 if (IsClusterHost(parsed.Server))
@@ -1671,14 +1658,14 @@ namespace PixelTunnel
                     return false;
                 }
                 reason = string.Format(
-                    "Вставлен сторонний VLESS-ключ ({0}), не совместимый с кластером PixelTunnel. Нажмите «Сбросить на FREE» или используйте ключ из {1}.",
-                    parsed.Server, GetTelegramBotHandle());
+                    "Вставлен сторонний VLESS-ключ ({0}), не совместимый с кластером PixelTunnel. Нажмите «Сбросить на FREE» или вставьте действующий ключ PixelTunnel.",
+                    parsed.Server);
                 return true;
             }
 
             if (s.IndexOf("://", StringComparison.Ordinal) >= 0)
             {
-                reason = "Неподдерживаемый формат VPN-ключа. Нажмите «Сбросить на FREE» или вставьте ключ из " + GetTelegramBotHandle() + ".";
+                reason = "Неподдерживаемый формат ключа. Нажмите «Сбросить на FREE» или вставьте действующий ключ PixelTunnel.";
                 return true;
             }
             return false;
@@ -2337,7 +2324,7 @@ namespace PixelTunnel
                 _trayIcon = new System.Windows.Forms.NotifyIcon();
                 _trayIcon.Icon = LoadTrayIconSafe(icoPath);
 
-                string tip = "PixelTunnel v" + APP_VERSION + " — PWP-4 Dual-Mux";
+                string tip = "PixelTunnel v" + APP_VERSION + " — PWP-5 / Hydra-16";
                 _trayIcon.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;
                 _trayIcon.MouseClick += (s, e) =>
                 {
@@ -3123,27 +3110,20 @@ namespace PixelTunnel
             Grid.SetRow(_keyDrawer, 2);
             rightStack.Children.Add(_keyDrawer);
 
-            // 3-Button Utility Row
+            // 2-Button Utility Row (Key Drawer + Diagnostics)
             var utilGrid = new Grid { Margin = new Thickness(0, 0, 0, 8) };
             utilGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             utilGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
             utilGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            utilGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
-            utilGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-            _btnVpn = CreateUtilButton("Наш VPN", out _btnVpnIcon, out _btnVpnText);
-            _btnVpn.MouseLeftButtonUp += delegate { ShowOurVpnMatrixModal(); };
-            Grid.SetColumn(_btnVpn, 0);
-            utilGrid.Children.Add(_btnVpn);
 
             _btnKey = CreateUtilButton("Ключ", out _btnKeyIcon, out _btnKeyText);
             _btnKey.MouseLeftButtonUp += delegate { ToggleKeyDrawer(!_keyDrawerOpen); };
-            Grid.SetColumn(_btnKey, 2);
+            Grid.SetColumn(_btnKey, 0);
             utilGrid.Children.Add(_btnKey);
 
             _btnDiag = CreateUtilButton("Диагностика", out _btnDiagIcon, out _btnDiagText);
             _btnDiag.MouseLeftButtonUp += delegate { ShowDiagnosticsModal(); };
-            Grid.SetColumn(_btnDiag, 4);
+            Grid.SetColumn(_btnDiag, 2);
             utilGrid.Children.Add(_btnDiag);
             Grid.SetRow(utilGrid, 3);
             rightStack.Children.Add(utilGrid);
@@ -4005,11 +3985,6 @@ namespace PixelTunnel
             SetOrAnimateBrush(_pasteProBtn, Border.BorderBrushProperty, _theme.Accent, dur);
             SetOrAnimateBrush(_pasteProBtnText, TextBlock.ForegroundProperty, _theme.AccentInk, dur);
 
-            SetOrAnimateBrush(_btnVpn, Border.BackgroundProperty, _theme.Surface, dur);
-            SetOrAnimateBrush(_btnVpn, Border.BorderBrushProperty, _theme.Border, dur);
-            _btnVpnIcon.Content = CreateIcon("M12 2L4 5.5v6C4 16.8 7.4 21.6 12 23c4.6-1.4 8-6.2 8-11.5v-6L12 2z M13 8l-3 5h3l-1 4 3-5h-3z", _theme.Accent, 13);
-            SetOrAnimateBrush(_btnVpnText, TextBlock.ForegroundProperty, _theme.Ink, dur);
-
             SetOrAnimateBrush(_btnKey, Border.BackgroundProperty, _theme.Surface, dur);
             SetOrAnimateBrush(_btnKey, Border.BorderBrushProperty, _theme.Border, dur);
             _btnKeyIcon.Content = CreateIcon("M21 2l-2 2m-7.6 7.6a5.5 5.5 0 1 1-7.8 7.8 5.5 5.5 0 0 1 7.8-7.8zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3", _theme.Muted, 12.5);
@@ -4375,10 +4350,6 @@ namespace PixelTunnel
             _activeModalKind = "";
             _radarListHost = null;
             _radarStatusLabel = null;
-            _vpnBlueEngine = null;
-            _vpnRedEngine = null;
-            _vpnBlueHover = false;
-            _vpnRedHover = false;
             _diagChamberBorder = null;
 
             var bgFade = new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(145))
@@ -4408,7 +4379,6 @@ namespace PixelTunnel
         {
             string kind = _activeModalKind;
             if (kind == "pro") ShowProModal();
-            else if (kind == "vpn_matrix") ShowOurVpnMatrixModal();
             else if (kind == "tun") ShowTunModal(_optDiscordYt);
             else if (kind == "diag") BuildDiagModalContent(false);
             else if (kind == "radar") BuildRadarModalContent(false, false);
@@ -6022,463 +5992,13 @@ namespace PixelTunnel
         }
 
         // ---------------------------------------------------------------------
-        // 4. MATRIX VPN CHOICE (PIXEL VS AETHER) & PRO / TUN / UPDATE / DONATE
+        // 4. PRO KEY INFO / TUN / UPDATE / DONATE
         // ---------------------------------------------------------------------
-        private void ShowOurVpnMatrixModal()
-        {
-            var root = new StackPanel();
-
-            var top = new Grid { Margin = new Thickness(0, 0, 0, 12) };
-            top.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            var titleStack = new StackPanel();
-            titleStack.Children.Add(new TextBlock
-            {
-                Text = "ВЫБОР ПРОТОКОЛА \u00b7 ДВЕ ТАБЛЕТКИ",
-                Foreground = new SolidColorBrush(_theme.Faint),
-                FontFamily = MonoFont,
-                FontSize = 9.8,
-                FontWeight = FontWeights.Bold
-            });
-            titleStack.Children.Add(new TextBlock
-            {
-                Text = "Выбери свой VPN",
-                Foreground = new SolidColorBrush(_theme.Ink),
-                FontFamily = UiFont,
-                FontSize = 15,
-                FontWeight = FontWeights.SemiBold,
-                Margin = new Thickness(0, 2, 0, 1)
-            });
-            titleStack.Children.Add(new TextBlock
-            {
-                Text = "Два наших проекта под разные задачи — синяя или красная таблетка",
-                Foreground = new SolidColorBrush(_theme.Muted),
-                FontFamily = UiFont,
-                FontSize = 11.2
-            });
-            Grid.SetColumn(titleStack, 0);
-            top.Children.Add(titleStack);
-
-            var xBtn = new Border
-            {
-                Width = 26,
-                Height = 26,
-                CornerRadius = new CornerRadius(7),
-                Background = Brushes.Transparent,
-                Cursor = Cursors.Hand,
-                VerticalAlignment = VerticalAlignment.Top,
-                Child = CreateIcon("M18 6L6 18 M6 6l12 12", _theme.Muted, 11)
-            };
-            xBtn.MouseLeftButtonUp += delegate { CloseModal(); };
-            Grid.SetColumn(xBtn, 1);
-            top.Children.Add(xBtn);
-            root.Children.Add(top);
-
-            Color blueMain = _isDark ? Color.FromRgb(59, 130, 246) : Color.FromRgb(29, 78, 216);
-            Color blueHalf = _isDark ? Color.FromRgb(37, 99, 235) : Color.FromRgb(59, 130, 246);
-            Color blueInk = Color.FromRgb(255, 255, 255);
-            Color blueSoft = _isDark ? Color.FromRgb(20, 34, 62) : Color.FromRgb(238, 242, 255);
-            Color blueBorder = _isDark ? Color.FromRgb(37, 68, 126) : Color.FromRgb(199, 215, 254);
-
-            Color redMain = _isDark ? Color.FromRgb(239, 68, 68) : Color.FromRgb(220, 38, 38);
-            Color redHalf = _isDark ? Color.FromRgb(185, 28, 28) : Color.FromRgb(248, 113, 113);
-            Color redInk = Color.FromRgb(255, 255, 255);
-            Color redSoft = _isDark ? Color.FromRgb(48, 16, 20) : Color.FromRgb(254, 242, 242);
-            Color redBorder = _isDark ? Color.FromRgb(127, 29, 29) : Color.FromRgb(254, 202, 202);
-
-            var cardsGrid = new Grid { Margin = new Thickness(0, 0, 0, 12) };
-            cardsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            cardsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
-            cardsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-            _vpnBlueEngine = new AsciiVpnPillEngine();
-            _vpnRedEngine = new AsciiVpnPillEngine();
-            _vpnBlueHover = false;
-            _vpnRedHover = false;
-            _vpnBlueEngine.Render(_asciiTime, false, _isDark, false);
-            _vpnRedEngine.Render(_asciiTime, true, _isDark, false);
-
-            var pixelCard = CreateMatrixChoiceCard(
-                blueMain, blueInk, blueSoft, blueBorder,
-                false, _vpnBlueEngine,
-                "VLESS + REALITY",
-                "Pixel VPN",
-                "iOS \u00b7 Android \u00b7 ПК",
-                "Универсальный VPN + PRO в PixelTunnel",
-                new string[]
-                {
-                    "iPhone (iOS), Android, macOS и Windows",
-                    "Один ключ открывает YouTube и Discord",
-                    "Высокая скорость, стабильный пинг и быстрый старт"
-                },
-                "Синяя \u00b7 @p1xivpn_bot",
-                delegate
-                {
-                    CloseModal();
-                    try { Process.Start(new ProcessStartInfo(GetTelegramBotUrl()) { UseShellExecute = true }); } catch { }
-                    FlashStatusSub("Открыт Pixel VPN (@p1xivpn_bot)");
-                }
-            );
-            Grid.SetColumn(pixelCard, 0);
-            cardsGrid.Children.Add(pixelCard);
-
-            var aetherCard = CreateMatrixChoiceCard(
-                redMain, redInk, redSoft, redBorder,
-                true, _vpnRedEngine,
-                "PRIVATE PROTOCOL \u00b7 PQ",
-                "Aether VPN",
-                "100 \u20BD/\u043c\u0435\u0441 \u00b7 24\u0447",
-                "Собственный стелс-протокол нового поколения",
-                new string[]
-                {
-                    "Закрытый протокол (не VLESS) + ML-KEM",
-                    "Обход резки на 16 КБ и жёсткого ТСПУ",
-                    "Android + Windows, до 5 устройств, RU Split"
-                },
-                "Красная \u00b7 @AetherAccessBot",
-                delegate
-                {
-                    CloseModal();
-                    try { Process.Start(new ProcessStartInfo("https://t.me/AetherAccessBot") { UseShellExecute = true }); } catch { }
-                    FlashStatusSub("Открыт Aether VPN (@AetherAccessBot)");
-                }
-            );
-            Grid.SetColumn(aetherCard, 2);
-            cardsGrid.Children.Add(aetherCard);
-
-            root.Children.Add(cardsGrid);
-
-            var foot = new Grid();
-            foot.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            foot.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            foot.Children.Add(new TextBlock
-            {
-                Text = "iOS и PRO здесь \u2192 Pixel  \u00B7  Максимум анти-ТСПУ \u2192 Aether",
-                Foreground = new SolidColorBrush(_theme.Faint),
-                FontFamily = UiFont,
-                FontSize = 10,
-                VerticalAlignment = VerticalAlignment.Center
-            });
-
-            var keyLink = new TextBlock
-            {
-                Text = "Вставить PRO-ключ \u2192",
-                Foreground = new SolidColorBrush(_theme.Accent),
-                FontFamily = UiFont,
-                FontSize = 10.5,
-                FontWeight = FontWeights.SemiBold,
-                Cursor = Cursors.Hand,
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            keyLink.MouseLeftButtonUp += delegate
-            {
-                CloseModal();
-                ToggleKeyDrawer(true);
-            };
-            Grid.SetColumn(keyLink, 1);
-            foot.Children.Add(keyLink);
-            root.Children.Add(foot);
-
-            OpenModal("vpn_matrix", 564, root, true);
-        }
-
-        private Border CreateMatrixChoiceCard(
-            Color mainCol,
-            Color ctaInk,
-            Color softBg,
-            Color softBorder,
-            bool isRedPill,
-            AsciiVpnPillEngine pillEngine,
-            string protoTag,
-            string title,
-            string badgeText,
-            string tagline,
-            string[] bullets,
-            string ctaText,
-            Action onChoose)
-        {
-            var scale = new ScaleTransform(1.0, 1.0);
-            var card = new Border
-            {
-                CornerRadius = new CornerRadius(10),
-                Background = new SolidColorBrush(_theme.StatusCardBg),
-                BorderBrush = new SolidColorBrush(_theme.BorderStrong),
-                BorderThickness = new Thickness(1),
-                Padding = new Thickness(13, 12, 13, 12),
-                Cursor = Cursors.Hand,
-                RenderTransformOrigin = new Point(0.5, 0.5),
-                RenderTransform = scale
-            };
-
-            var stack = new Grid();
-            stack.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            stack.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            stack.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            stack.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-            stack.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-
-            var pillChamber = new Border
-            {
-                Height = 76,
-                CornerRadius = new CornerRadius(8),
-                Background = new SolidColorBrush(_isDark ? Color.FromRgb(8, 9, 13) : Color.FromRgb(250, 251, 253)),
-                BorderBrush = new SolidColorBrush(_theme.Border),
-                BorderThickness = new Thickness(1),
-                Margin = new Thickness(0, 0, 0, 10),
-                ClipToBounds = true
-            };
-            var pillGrid = new Grid();
-            var pillImg = new Image
-            {
-                Source = pillEngine.Bitmap,
-                Stretch = Stretch.Fill,
-                SnapsToDevicePixels = true
-            };
-            RenderOptions.SetBitmapScalingMode(pillImg, BitmapScalingMode.HighQuality);
-            pillGrid.Children.Add(pillImg);
-
-            var tagBadge = new Border
-            {
-                CornerRadius = new CornerRadius(4),
-                Background = new SolidColorBrush(_isDark ? Color.FromArgb(220, 10, 11, 16) : Color.FromArgb(230, 255, 255, 255)),
-                BorderBrush = new SolidColorBrush(_theme.Border),
-                BorderThickness = new Thickness(1),
-                Padding = new Thickness(5, 1.5, 5, 1.5),
-                Margin = new Thickness(0, 5, 6, 0),
-                HorizontalAlignment = HorizontalAlignment.Right,
-                VerticalAlignment = VerticalAlignment.Top,
-                Child = new TextBlock
-                {
-                    Text = protoTag,
-                    Foreground = new SolidColorBrush(mainCol),
-                    FontFamily = MonoFont,
-                    FontSize = 8.6,
-                    FontWeight = FontWeights.Bold
-                }
-            };
-            pillGrid.Children.Add(tagBadge);
-            pillChamber.Child = pillGrid;
-            Grid.SetRow(pillChamber, 0);
-            stack.Children.Add(pillChamber);
-
-            var titleRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 0, 3) };
-            titleRow.Children.Add(new TextBlock
-            {
-                Text = title,
-                Foreground = new SolidColorBrush(_theme.Ink),
-                FontFamily = UiFont,
-                FontSize = 14,
-                FontWeight = FontWeights.Bold,
-                VerticalAlignment = VerticalAlignment.Center
-            });
-            var badge = new Border
-            {
-                CornerRadius = new CornerRadius(5),
-                Background = new SolidColorBrush(softBg),
-                BorderBrush = new SolidColorBrush(softBorder),
-                BorderThickness = new Thickness(1),
-                Padding = new Thickness(5, 1.5, 5, 1.5),
-                Margin = new Thickness(7, 1, 0, 0),
-                VerticalAlignment = VerticalAlignment.Center,
-                Child = new TextBlock
-                {
-                    Text = badgeText,
-                    Foreground = new SolidColorBrush(mainCol),
-                    FontFamily = MonoFont,
-                    FontSize = 9,
-                    FontWeight = FontWeights.Bold
-                }
-            };
-            titleRow.Children.Add(badge);
-            Grid.SetRow(titleRow, 1);
-            stack.Children.Add(titleRow);
-
-            var tagLineTb = new TextBlock
-            {
-                Text = tagline,
-                Foreground = new SolidColorBrush(_theme.Muted),
-                FontFamily = UiFont,
-                FontSize = 10.8,
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 0, 0, 9)
-            };
-            Grid.SetRow(tagLineTb, 2);
-            stack.Children.Add(tagLineTb);
-
-            var bStack = new StackPanel { Margin = new Thickness(0, 0, 0, 12), VerticalAlignment = VerticalAlignment.Top };
-            for (int i = 0; i < bullets.Length; i++)
-            {
-                var bg = new Grid { Margin = new Thickness(0, i == 0 ? 0 : 5, 0, 0) };
-                bg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                bg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-                var chk = CreateIcon("M20 6L9 17l-5-5", mainCol, 10.5);
-                chk.Margin = new Thickness(0, 2, 6, 0);
-                chk.VerticalAlignment = VerticalAlignment.Top;
-                Grid.SetColumn(chk, 0);
-                bg.Children.Add(chk);
-
-                var bTb = new TextBlock
-                {
-                    Text = bullets[i],
-                    Foreground = new SolidColorBrush(_theme.Ink),
-                    FontFamily = UiFont,
-                    FontSize = 10.7,
-                    TextWrapping = TextWrapping.Wrap,
-                    LineHeight = 14.5
-                };
-                Grid.SetColumn(bTb, 1);
-                bg.Children.Add(bTb);
-                bStack.Children.Add(bg);
-            }
-            Grid.SetRow(bStack, 3);
-            stack.Children.Add(bStack);
-
-            var cta = new Border
-            {
-                Height = 32,
-                CornerRadius = new CornerRadius(7),
-                Background = new SolidColorBrush(mainCol),
-                Padding = new Thickness(8, 0, 8, 0),
-                Child = new TextBlock
-                {
-                    Text = ctaText,
-                    Foreground = new SolidColorBrush(ctaInk),
-                    FontFamily = UiFont,
-                    FontSize = 11,
-                    FontWeight = FontWeights.SemiBold,
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    VerticalAlignment = VerticalAlignment.Center
-                }
-            };
-            Grid.SetRow(cta, 4);
-            stack.Children.Add(cta);
-
-            card.Child = stack;
-
-            card.MouseEnter += delegate
-            {
-                if (isRedPill) _vpnRedHover = true; else _vpnBlueHover = true;
-                SetOrAnimateBrush(card, Border.BorderBrushProperty, mainCol, 150);
-                SetOrAnimateBrush(card, Border.BackgroundProperty, _theme.Surface, 150);
-                var anim = new DoubleAnimation(1.014, TimeSpan.FromMilliseconds(160))
-                {
-                    EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
-                };
-                scale.BeginAnimation(ScaleTransform.ScaleXProperty, anim);
-                scale.BeginAnimation(ScaleTransform.ScaleYProperty, anim);
-            };
-            card.MouseLeave += delegate
-            {
-                if (isRedPill) _vpnRedHover = false; else _vpnBlueHover = false;
-                SetOrAnimateBrush(card, Border.BorderBrushProperty, _theme.BorderStrong, 170);
-                SetOrAnimateBrush(card, Border.BackgroundProperty, _theme.StatusCardBg, 170);
-                var anim = new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(160))
-                {
-                    EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
-                };
-                scale.BeginAnimation(ScaleTransform.ScaleXProperty, anim);
-                scale.BeginAnimation(ScaleTransform.ScaleYProperty, anim);
-            };
-            card.MouseLeftButtonUp += delegate { onChoose(); };
-
-            return card;
-        }
-
-        private FrameworkElement CreateMatrixPillCapsule(Color mainCol, Color halfCol, out RotateTransform rotOut, out TranslateTransform transOut)
-        {
-            var capsuleHost = new Grid
-            {
-                Width = 46,
-                Height = 24,
-                HorizontalAlignment = HorizontalAlignment.Left,
-                VerticalAlignment = VerticalAlignment.Center
-            };
-
-            rotOut = new RotateTransform(-16);
-            transOut = new TranslateTransform(0, 0);
-            var tg = new TransformGroup();
-            tg.Children.Add(rotOut);
-            tg.Children.Add(transOut);
-
-            var cv = new Canvas
-            {
-                Width = 44,
-                Height = 22,
-                RenderTransformOrigin = new Point(0.5, 0.5),
-                RenderTransform = tg,
-                Effect = new DropShadowEffect
-                {
-                    BlurRadius = 7,
-                    ShadowDepth = 2,
-                    Direction = 270,
-                    Color = Colors.Black,
-                    Opacity = 0.25
-                }
-            };
-
-            Color darkShade = Color.FromRgb(
-                (byte)Math.Max(0, (int)mainCol.R - 28),
-                (byte)Math.Max(0, (int)mainCol.G - 28),
-                (byte)Math.Max(0, (int)mainCol.B - 28));
-
-            var leftBrush = new LinearGradientBrush
-            {
-                StartPoint = new Point(0.5, 0),
-                EndPoint = new Point(0.5, 1)
-            };
-            leftBrush.GradientStops.Add(new GradientStop(mainCol, 0.0));
-            leftBrush.GradientStops.Add(new GradientStop(darkShade, 1.0));
-
-            var rightBrush = new LinearGradientBrush
-            {
-                StartPoint = new Point(0.5, 0),
-                EndPoint = new Point(0.5, 1)
-            };
-            rightBrush.GradientStops.Add(new GradientStop(halfCol, 0.0));
-            rightBrush.GradientStops.Add(new GradientStop(mainCol, 1.0));
-
-            cv.Children.Add(new ShapePath
-            {
-                Data = Geometry.Parse("M 9,4 H 22 V 18 H 9 A 7,7 0 0 1 9,4 Z"),
-                Fill = leftBrush
-            });
-            cv.Children.Add(new ShapePath
-            {
-                Data = Geometry.Parse("M 22,4 H 35 A 7,7 0 0 1 35,18 H 22 Z"),
-                Fill = rightBrush
-            });
-            cv.Children.Add(new Line
-            {
-                X1 = 22, Y1 = 4,
-                X2 = 22, Y2 = 18,
-                Stroke = new SolidColorBrush(Color.FromArgb(95, 255, 255, 255)),
-                StrokeThickness = 1
-            });
-
-            var gloss = new Rectangle
-            {
-                Width = 22,
-                Height = 3,
-                RadiusX = 1.5,
-                RadiusY = 1.5,
-                Fill = new SolidColorBrush(Color.FromArgb(115, 255, 255, 255))
-            };
-            Canvas.SetLeft(gloss, 11);
-            Canvas.SetTop(gloss, 6);
-            cv.Children.Add(gloss);
-
-            capsuleHost.Children.Add(cv);
-            return capsuleHost;
-        }
-
         private void ShowProModal()
         {
             var root = BuildModalHeader(
-                "PixelTunnel PRO \u2014 Медиа",
-                "YouTube \u2022 Discord Voice (TUN)",
+                "Медиа (YouTube & Discord)",
+                "Доступ по действующему PRO-ключу",
                 "M12 2L4 5.5v6C4 16.8 7.4 21.6 12 23c4.6-1.4 8-6.2 8-11.5v-6L12 2z M13 8l-3 5h3l-1 4 3-5h-3z",
                 _theme.Warn,
                 _theme.WarnSoft
@@ -6486,7 +6006,7 @@ namespace PixelTunnel
 
             root.Children.Add(new TextBlock
             {
-                Text = "Antigravity, нейросети, Telegram и соцсети работают полностью бесплатно и бессрочно. Тяжёлый видео- и голосовой трафик (YouTube + Discord TUN) открывается по персональному ключу из @p1xivpn_bot.",
+                Text = "Antigravity IDE, нейросети, Telegram и соцсети работают полностью бесплатно и бессрочно. Категория YouTube & Discord (TUN) доступна по ранее выданным активным PRO-ключам — выдача новых VPN-ключей закрыта.",
                 Foreground = new SolidColorBrush(_theme.Muted),
                 FontFamily = UiFont,
                 FontSize = 11.8,
@@ -6500,18 +6020,18 @@ namespace PixelTunnel
             btnRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
             btnRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-            var b1 = CreateModalButton("Получить PRO в боте", true, delegate
+            var b1 = CreateModalButton("Вставить ключ", true, delegate
             {
                 CloseModal();
-                try { Process.Start(new ProcessStartInfo(GetTelegramBotUrl()) { UseShellExecute = true }); } catch { }
+                ToggleKeyDrawer(true);
             });
             Grid.SetColumn(b1, 0);
             btnRow.Children.Add(b1);
 
-            var b2 = CreateModalButton("Вставить ключ", false, delegate
+            var b2 = CreateModalButton("Поддержать проект", false, delegate
             {
                 CloseModal();
-                ToggleKeyDrawer(true);
+                ShowDonateModal();
             });
             Grid.SetColumn(b2, 2);
             btnRow.Children.Add(b2);
@@ -6656,7 +6176,7 @@ namespace PixelTunnel
 
             root.Children.Add(new TextBlock
             {
-                Text = "Доступ для Antigravity IDE, нейросетей и базовых сервисов поддерживается бесплатно за счёт сообщества и PRO-подписок. Вы можете поддержать развитие серверов на странице проекта.",
+                Text = "Доступ для Antigravity IDE, нейросетей и базовых сервисов поддерживается бесплатно за счёт сообщества. Вы можете поддержать работу и развитие серверов на странице проекта.",
                 Foreground = new SolidColorBrush(_theme.Muted),
                 FontFamily = UiFont,
                 FontSize = 11.8,
@@ -6931,7 +6451,7 @@ namespace PixelTunnel
             }
 
             if (_pasteProBtnText != null) _pasteProBtnText.Text = "Вставить";
-            _licenseRightActionUrl = GetTelegramBotUrl();
+            _licenseRightActionUrl = GetProjectDonateUrl();
 
             if (!IsCustomPaidKey(curKey) && _optDiscordYt)
             {
@@ -6955,8 +6475,8 @@ namespace PixelTunnel
             {
                 SetStatus(
                     ColAmber,
-                    "Пробный период завершён",
-                    string.Format("Возьмите персональный ключ в {0} и нажмите «Вставить» выше.", GetTelegramBotHandle())
+                    "Пробный период ключа завершён",
+                    "Нажмите «Сбросить FREE» для бесплатного AI/IDE-режима или вставьте действующий ключ."
                 );
                 return true;
             }
@@ -6964,8 +6484,8 @@ namespace PixelTunnel
             {
                 SetStatus(
                     ColAmber,
-                    "Срок подписки по ключу истёк",
-                    string.Format("Продлите подписку в {0} или вставьте актуальный ключ ниже.", GetTelegramBotHandle())
+                    "Срок действия ключа истёк",
+                    "Нажмите «Сбросить FREE» для бесплатного AI/IDE-режима или вставьте актуальный ключ ниже."
                 );
                 return true;
             }
@@ -6974,7 +6494,7 @@ namespace PixelTunnel
                 SetStatus(
                     ColRed,
                     "Превышен лимит устройств (макс. 3 ПК)",
-                    string.Format("Этот ключ уже привязан к 3 устройствам. Оформите доп. ключ в {0}.", GetTelegramBotHandle())
+                    "Ключ уже привязан к 3 ПК. Нажмите «Сбросить FREE» для бесплатного AI/IDE-режима или вставьте другой ключ."
                 );
                 return true;
             }
@@ -6983,7 +6503,7 @@ namespace PixelTunnel
                 SetStatus(
                     ColRed,
                     "Недействительный ключ доступа",
-                    string.Format("Сервер отклонил ключ. Скопируйте свежий ключ в {0} и нажмите «Вставить».", GetTelegramBotHandle())
+                    "Сервер отклонил ключ. Нажмите «Сбросить FREE» или проверьте введённый ключ."
                 );
                 return true;
             }
@@ -9971,7 +9491,7 @@ namespace PixelTunnel
                     if (string.IsNullOrEmpty(PixelCoreService.LastLicenseError) && IsLocalPortOpen(_activeHttpPort, 200))
                     {
                         string localProxy = string.Format("http://127.0.0.1:{0}", _activeHttpPort);
-                        gstaticCode = RunHttpProbe("http://www.gstatic.com/generate_204", localProxy, 9);
+                        gstaticCode = RunHttpProbe("http://www.gstatic.com/generate_204", localProxy, 14);
                         if (string.IsNullOrEmpty(PixelCoreService.LastLicenseError))
                         {
                             var t1 = Task.Factory.StartNew(() => { agHttpCode = RunHttpProbe("https://daily-cloudcode-pa.googleapis.com", localProxy, 9); });
@@ -10488,13 +10008,24 @@ namespace PixelTunnel
                 : ((string.Equals(tier, "FREE", StringComparison.OrdinalIgnoreCase) || PixelCoreService.ServerDaysLeft >= 9000)
                     ? "\u221e"
                     : PixelCoreService.ServerDaysLeft.ToString());
-            string licInfo = string.IsNullOrEmpty(PixelCoreService.LastLicenseError)
-                ? string.Format("{0} (дней: {1}, ПК: {2}/{3})",
+            bool noServerTelemetryYet = PixelCoreService.ServerDaysLeft == 0 && PixelCoreService.ServerDevicesMax == 0 && !PixelCoreService.IsRunning;
+            string licInfo;
+            if (!string.IsNullOrEmpty(PixelCoreService.LastLicenseError))
+            {
+                licInfo = "ОШИБКА: " + PixelCoreService.LastLicenseError;
+            }
+            else if (noServerTelemetryYet)
+            {
+                licInfo = tier + " (нет связи с сервером)";
+            }
+            else
+            {
+                licInfo = string.Format("{0} (дней: {1}, ПК: {2}/{3})",
                     tier,
                     daysStr,
                     Math.Max(1, PixelCoreService.ServerDevicesUsed),
-                    PixelCoreService.ServerDevicesMax > 0 ? PixelCoreService.ServerDevicesMax.ToString() : "?")
-                : ("ОШИБКА: " + PixelCoreService.LastLicenseError);
+                    PixelCoreService.ServerDevicesMax > 0 ? PixelCoreService.ServerDevicesMax.ToString() : "?");
+            }
 
             var sb = new StringBuilder();
             sb.AppendLine(string.Format("[PixelTunnel v{0} • Паспорт диагностики]", APP_VERSION));
@@ -10509,11 +10040,14 @@ namespace PixelTunnel
                 _optTunMode ? "ON" : "OFF"));
             sb.AppendLine(string.Format("Часы ПК: {0} | Hosts: {1} | SSL: {2}", clockState, hostsState, sslState));
             sb.AppendLine("Подписка: " + licInfo);
+            bool antiFreezeDisplayOk = PixelCoreService.LastAntiFreezeProbePassed &&
+                (string.IsNullOrEmpty(PixelCoreService.LastConnectError) ||
+                 PixelCoreService.LastConnectError.IndexOf("16kb", StringComparison.OrdinalIgnoreCase) < 0);
             sb.AppendLine(string.Format("Активный канал: {0} ({1}) • Anti-DPI: {2} (36KB={3}, эскалаций={4})",
                 PixelCoreService.ActiveNodeName ?? "none",
                 PixelCoreService.ActiveProtocol ?? "PWP-3",
                 PixelCoreService.AntiDpiProfileName,
-                PixelCoreService.LastAntiFreezeProbePassed ? "OK" : "FAIL",
+                antiFreezeDisplayOk ? "OK" : "FAIL",
                 PixelCoreService.AntiFreezeEscalations));
             if (!string.IsNullOrEmpty(nodeMatrixSummary))
             {
@@ -11173,30 +10707,38 @@ namespace PixelTunnel
 
                 if (!string.IsNullOrEmpty(PixelCoreService.ServerLicenseTier) && PixelCoreService.ServerDaysLeft >= 0)
                 {
-                    string daysReport = (string.Equals(PixelCoreService.ServerLicenseTier, "free", StringComparison.OrdinalIgnoreCase) || PixelCoreService.ServerDaysLeft >= 9000)
-                        ? "безлимит"
-                        : string.Format("осталось {0} дн.", PixelCoreService.ServerDaysLeft);
-                    report.AppendLine(string.Format("  ✓ [OK] Подписка: {0} ({1}, привязано ПК: {2}/{3}).",
-                        PixelCoreService.ServerLicenseTier.ToUpperInvariant(),
-                        daysReport,
-                        Math.Max(1, PixelCoreService.ServerDevicesUsed),
-                        PixelCoreService.ServerDevicesMax));
+                    string srvTierUpper = PixelCoreService.ServerLicenseTier.ToUpperInvariant();
+                    if (PixelCoreService.ServerDaysLeft == 0 && PixelCoreService.ServerDevicesMax == 0 && !PixelCoreService.IsRunning)
+                    {
+                        report.AppendLine(string.Format("  ℹ [ИНФО] Подписка: {0} (нет связи с сервером).", srvTierUpper));
+                    }
+                    else
+                    {
+                        string daysReport = (string.Equals(PixelCoreService.ServerLicenseTier, "free", StringComparison.OrdinalIgnoreCase) || PixelCoreService.ServerDaysLeft >= 9000)
+                            ? "безлимит"
+                            : string.Format("осталось {0} дн.", PixelCoreService.ServerDaysLeft);
+                        report.AppendLine(string.Format("  ✓ [OK] Подписка: {0} ({1}, привязано ПК: {2}/{3}).",
+                            srvTierUpper,
+                            daysReport,
+                            Math.Max(1, PixelCoreService.ServerDevicesUsed),
+                            PixelCoreService.ServerDevicesMax));
+                    }
                 }
 
                 if (diagForeignKey)
                 {
                     SetDiagItem("license", DiagItemState.Error, "чужой ключ",
-                        "Вставлен ключ от стороннего VPN. Нажмите «Ключ / PRO» и сбросьте на встроенный FREE-режим или вставьте ключ от " + GetTelegramBotHandle() + ".",
+                        "Вставлен ключ от стороннего VPN. Нажмите «Ключ» и выберите «Сбросить FREE» или вставьте действующий ключ PixelTunnel.",
                         false, "");
                 }
                 else if (!string.IsNullOrEmpty(PixelCoreService.LastLicenseError))
                 {
                     string licUp = PixelCoreService.LastLicenseError.ToUpperInvariant();
                     string licRec = licUp.Contains("DEVICE_LIMIT")
-                        ? string.Format("Достигнут лимит устройств ({0}/{1} ПК). Откройте {2}, сбросьте лишние ПК или продлите ключ.", Math.Max(1, PixelCoreService.ServerDevicesUsed), Math.Max(3, PixelCoreService.ServerDevicesMax), GetTelegramBotHandle())
+                        ? string.Format("Достигнут лимит устройств ({0}/{1} ПК). Нажмите «Ключ» для сброса на FREE или вставьте другой ключ.", Math.Max(1, PixelCoreService.ServerDevicesUsed), Math.Max(3, PixelCoreService.ServerDevicesMax))
                         : (licUp.Contains("EXPIRED")
-                            ? string.Format("Срок ключа/триала истёк. Продлите ключ в {0} или переключитесь на Бесплатный режим.", GetTelegramBotHandle())
-                            : string.Format("Сервер отклонил ключ ({0}). Получите новый ключ в {1}.", PixelCoreService.LastLicenseError, GetTelegramBotHandle()));
+                            ? "Срок ключа истёк. Нажмите «Ключ» и переключитесь на Бесплатный режим или вставьте актуальный ключ."
+                            : string.Format("Сервер отклонил ключ ({0}). Переключитесь на FREE через «Ключ» или проверьте введённый ключ.", PixelCoreService.LastLicenseError));
                     SetDiagItem("license", DiagItemState.Error, PixelCoreService.LastLicenseError, licRec, false, "");
                 }
                 else
@@ -11294,7 +10836,7 @@ namespace PixelTunnel
 
                                 if (string.IsNullOrEmpty(PixelCoreService.LastLicenseError) && IsLocalPortOpen(_activeHttpPort, 200))
                                 {
-                                    ProbeAllDiagChannels(proxyUrl, 8, out agCode, out gemCode, out aiStudioCode, out oauthCode, out yaCode);
+                                    ProbeAllDiagChannels(proxyUrl, 12, out agCode, out gemCode, out aiStudioCode, out oauthCode, out yaCode);
                                 }
                                 PixelCoreService.SyncGoTelemetryAsync().GetAwaiter().GetResult();
 
@@ -11317,7 +10859,7 @@ namespace PixelTunnel
 
                                     if (string.IsNullOrEmpty(PixelCoreService.LastLicenseError) && IsLocalPortOpen(_activeHttpPort, 200))
                                     {
-                                        ProbeAllDiagChannels(proxyUrl, 8, out agCode, out gemCode, out aiStudioCode, out oauthCode, out yaCode);
+                                        ProbeAllDiagChannels(proxyUrl, 12, out agCode, out gemCode, out aiStudioCode, out oauthCode, out yaCode);
                                     }
                                     PixelCoreService.SyncGoTelemetryAsync().GetAwaiter().GetResult();
                                 }
@@ -11618,11 +11160,11 @@ namespace PixelTunnel
                 int recNum = 1;
                 if (diagForeignKey)
                 {
-                    report.AppendLine(string.Format("  {0}. Вставлен ключ от другого VPN. Переключитесь на FREE или вставьте ключ от {1}.", recNum++, GetTelegramBotHandle()));
+                    report.AppendLine(string.Format("  {0}. Вставлен ключ от другого VPN. Переключитесь на FREE через «Ключ» или вставьте действующий ключ PixelTunnel.", recNum++));
                 }
                 if (!string.IsNullOrEmpty(diagLicErrSummary))
                 {
-                    report.AppendLine(string.Format("  {0}. Проверьте статус ключа ({1}) в {2}.", recNum++, diagLicErrSummary, GetTelegramBotHandle()));
+                    report.AppendLine(string.Format("  {0}. Проверьте ключ ({1}) или переключитесь на FREE через «Ключ».", recNum++, diagLicErrSummary));
                 }
                 if (!string.IsNullOrEmpty(diagThirdPartyTun))
                 {
@@ -11634,7 +11176,7 @@ namespace PixelTunnel
                 }
                 if (!channelsOk && string.IsNullOrEmpty(diagLicErrSummary) && !diagForeignKey)
                 {
-                    report.AppendLine(string.Format("  {0}. Провайдер ограничивает канал к Cloudflare (ТСПУ 16 КБ фриз). Попробуйте другую сеть (Wi-Fi / мобильный интернет) или отправьте отчёт диагностики в поддержку {1}.", recNum++, GetTelegramBotHandle()));
+                    report.AppendLine(string.Format("  {0}. Провайдер ограничивает канал к Cloudflare (ТСПУ 16 КБ фриз). Попробуйте другую сеть (Wi-Fi / мобильный интернет) или отправьте отчёт диагностики в канал проекта {1}.", recNum++, GetCommunityChannelHandle()));
                 }
                 if (recNum == 1)
                 {

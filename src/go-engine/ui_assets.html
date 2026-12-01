@@ -137,6 +137,42 @@
       </div>
     </div>
 
+    <!-- Live X-Ray DPI HUD + PWP-5 Carrier Telemetry -->
+    <div class="card" id="xrayHudCard">
+      <div class="header" style="margin-bottom:8px;">
+        <div class="row">
+          <strong>Live X-Ray DPI HUD</strong>
+          <span id="sseStatusPill" class="pill mono warn">STREAM: CONNECTING</span>
+          <span id="dpiStrategyPill" class="pill mono">DPI: -</span>
+        </div>
+        <div class="row">
+          <button id="ispLabBtn" class="btn primary sm">6s ISP Lab</button>
+          <button id="clearHudBtn" class="btn sm">Очистить</button>
+        </div>
+      </div>
+      <div id="xrayEventLog" class="report-box mono" style="background:var(--bg); border:1px solid var(--border); border-radius:8px; padding:10px; max-height:150px; overflow:auto; font-size:12px;">Ожидание телеметрии PWP-5 / DPI...</div>
+    </div>
+
+    <!-- MCP Config Healer & Conditional Antigravity Tiers Guard -->
+    <div class="card" id="mcpHealerCard">
+      <div class="header" style="margin-bottom:8px;">
+        <div class="row">
+          <strong>IDE MCP Healer</strong>
+          <span id="nodeVerPill" class="pill mono">Node: checking...</span>
+        </div>
+        <div class="row">
+          <button id="healMcpBtn" class="btn primary sm">Починить MCP конфиги</button>
+          <button id="rollbackMcpBtn" class="btn sm">Откатить MCP</button>
+        </div>
+      </div>
+      <div id="nodeWarnBanner" class="pill warn hidden" style="display:none; width:100%; margin-bottom:8px;"></div>
+      <div id="mcpHealStatus" class="muted mono">Авто-инъекция NODE_USE_ENV_PROXY=1 / HTTPS_PROXY для Claude Desktop, Cursor, Antigravity и Windsurf.</div>
+      <div id="patchTiersBar" class="row hidden" style="margin-top:10px; padding-top:10px; border-top:1px solid var(--border); justify-content:space-between;">
+        <span id="patchTiersHint" class="pill bad">Обнаружена гео-блокировка Antigravity (ineligible_tiers)</span>
+        <button id="patchTiersBtn" class="btn primary sm">Применить --tiers-only</button>
+      </div>
+    </div>
+
     <div class="grid-2">
       <!-- Categories & Custom Domains -->
       <div class="card">
@@ -274,6 +310,11 @@
         setPillClass(cp, st.connected ? 'ok' : 'warn');
 
         document.getElementById('protoPill').textContent = (st.protocol || 'PWP-4') + ' · ' + (st.utls_profile || 'Chrome');
+        var dpPill = document.getElementById('dpiStrategyPill');
+        if (dpPill) {
+          dpPill.textContent = 'DPI: ' + (st.dpi_strategy || 'auto') + (st.dpi_escalations ? (' (+' + st.dpi_escalations + ')') : '');
+          setPillClass(dpPill, st.connected ? 'ok' : 'warn');
+        }
         var sp = document.getElementById('standbyPill');
         sp.textContent = st.standby_ready ? ('Standby: ' + (st.standby_node || 'OK')) : 'Standby: warming';
         setPillClass(sp, st.standby_ready ? 'ok' : 'warn');
@@ -542,8 +583,141 @@
         a.click();
       });
 
+      document.getElementById('clearHudBtn').addEventListener('click', function () {
+        document.getElementById('xrayEventLog').textContent = 'Лог очищен.';
+      });
+
+      document.getElementById('ispLabBtn').addEventListener('click', async function () {
+        showToast('Запуск 6s ISP Lab...');
+        try {
+          var rep = await apiFetch('/__pixelcore/v4/run-xray', { method: 'POST' });
+          renderXRay(rep);
+          showToast('6s ISP Lab завершён: ' + (rep.overall || 'ok').toUpperCase());
+        } catch (e) { showToast('ISP Lab: ' + e.message); }
+      });
+
+      document.getElementById('healMcpBtn').addEventListener('click', async function () {
+        try {
+          var r = await apiFetch('/__pixelcore/v4/heal-mcp', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'heal' })
+          });
+          var rep = r.report || {};
+          document.getElementById('mcpHealStatus').textContent = 'MCP обновлён: серверов=' + (rep.servers_healed || 0) + ', файлов=' + ((rep.updated_files || []).length);
+          showToast('MCP конфиги обновлены (' + (rep.servers_healed || 0) + ')');
+          loadMcpInfo();
+        } catch (e) { showToast('MCP Healer: ' + e.message); }
+      });
+
+      document.getElementById('rollbackMcpBtn').addEventListener('click', async function () {
+        try {
+          var r = await apiFetch('/__pixelcore/v4/heal-mcp', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'rollback' })
+          });
+          document.getElementById('mcpHealStatus').textContent = 'MCP откат выполнен: восстановлено файлов=' + (r.restored || 0);
+          showToast('Восстановлено MCP конфигов: ' + (r.restored || 0));
+        } catch (e) { showToast('MCP Rollback: ' + e.message); }
+      });
+
+      document.getElementById('patchTiersBtn').addEventListener('click', async function () {
+        try {
+          var r = await apiFetch('/__pixelcore/v4/patch-tiers', { method: 'POST' });
+          showToast('Патч --tiers-only применён');
+          loadPatchTiersState();
+        } catch (e) { showToast('Tiers patch: ' + e.message); }
+      });
+
+      async function loadMcpInfo() {
+        try {
+          var info = await apiFetch('/__pixelcore/v4/heal-mcp');
+          var pill = document.getElementById('nodeVerPill');
+          pill.textContent = 'Node: ' + (info.node_version || 'not found');
+          setPillClass(pill, info.node_supports_env_proxy ? 'ok' : (info.node_needs_upgrade ? 'warn' : 'bad'));
+          var warnBanner = document.getElementById('nodeWarnBanner');
+          if (info.node_warning) {
+            warnBanner.textContent = info.node_warning;
+            warnBanner.classList.remove('hidden');
+            warnBanner.style.display = 'inline-flex';
+          } else {
+            warnBanner.classList.add('hidden');
+            warnBanner.style.display = 'none';
+          }
+        } catch (e) {}
+      }
+
+      async function loadPatchTiersState() {
+        try {
+          var res = await apiFetch('/__pixelcore/v4/patch-tiers');
+          var scan = res.scan || {};
+          var bar = document.getElementById('patchTiersBar');
+          if (scan.detected) {
+            bar.classList.remove('hidden');
+            document.getElementById('patchTiersHint').textContent = 'Antigravity geo restriction (' + (scan.match_token || 'tiers') + ') in log';
+          } else {
+            bar.classList.add('hidden');
+          }
+        } catch (e) {}
+      }
+
+      function appendHudEvent(ev) {
+        var box = document.getElementById('xrayEventLog');
+        if (!box || !ev) return;
+        if (box.textContent === 'Ожидание телеметрии PWP-5 / DPI...') box.textContent = '';
+        var ts = ev.time_unix_ms ? new Date(ev.time_unix_ms).toLocaleTimeString() : new Date().toLocaleTimeString();
+        var line = '[' + ts + '] ' + (ev.kind || 'event') +
+          (ev.carrier ? (' carrier=' + ev.carrier) : '') +
+          (ev.node ? (' node=' + ev.node) : '') +
+          (ev.detail ? (' — ' + ev.detail) : '');
+        var lines = box.textContent ? box.textContent.split('\n') : [];
+        lines.push(line);
+        if (lines.length > 80) lines = lines.slice(lines.length - 80);
+        box.textContent = lines.join('\n');
+        box.scrollTop = box.scrollHeight;
+      }
+
+      async function startXRaySSE() {
+        var pill = document.getElementById('sseStatusPill');
+        try {
+          var resp = await fetch('/__pixelcore/v4/events', {
+            credentials: 'same-origin',
+            headers: { 'X-Pixel-CSRF': csrfToken }
+          });
+          if (!resp.ok || !resp.body || !resp.body.getReader) {
+            if (pill) { pill.textContent = 'STREAM: HTTP ' + resp.status; setPillClass(pill, 'bad'); }
+            return;
+          }
+          if (pill) { pill.textContent = 'STREAM: LIVE'; setPillClass(pill, 'ok'); }
+          var reader = resp.body.getReader();
+          var decoder = new TextDecoder();
+          var buf = '';
+          while (true) {
+            var chunk = await reader.read();
+            if (chunk.done) break;
+            buf += decoder.decode(chunk.value, { stream: true });
+            var parts = buf.split('\n\n');
+            buf = parts.pop();
+            parts.forEach(function (blk) {
+              blk.split('\n').forEach(function (ln) {
+                if (ln.indexOf('data:') === 0) {
+                  try { appendHudEvent(JSON.parse(ln.slice(5).trim())); } catch (e) {}
+                }
+              });
+            });
+          }
+        } catch (e) {
+          if (pill) { pill.textContent = 'STREAM: RECONNECTING'; setPillClass(pill, 'warn'); }
+        }
+        setTimeout(startXRaySSE, 3000);
+      }
+
       loadStatus();
       loadPulse();
+      loadMcpInfo();
+      loadPatchTiersState();
+      startXRaySSE();
       setInterval(loadStatus, 5000);
     })();
   </script>

@@ -5,8 +5,11 @@ package main
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net"
+	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -14,21 +17,94 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 )
 
 var (
 	modIphlpapi                = syscall.NewLazyDLL("iphlpapi.dll")
 	procGetExtendedTcpTable    = modIphlpapi.NewProc("GetExtendedTcpTable")
+	procGetExtendedUdpTable    = modIphlpapi.NewProc("GetExtendedUdpTable")
 	modKernel32                = syscall.NewLazyDLL("kernel32.dll")
 	procOpenProcess            = modKernel32.NewProc("OpenProcess")
 	procQueryFullProcessImageW = modKernel32.NewProc("QueryFullProcessImageNameW")
+	modWininet                 = syscall.NewLazyDLL("wininet.dll")
+	procInternetSetOptionW     = modWininet.NewProc("InternetSetOptionW")
 )
 
 const (
 	afInet                  = 2
 	tcpTableOwnerPidAll     = 5
+	udpTableOwnerPid        = 1
 	processQueryLimitedInfo = 0x1000
+	mibTcpStateSynSent      = 3
 	mibTcpStateEstablished  = 5
+
+	internetOptionRefresh         = 37
+	internetOptionSettingsChanged = 39
+	winInetRegSubkey              = `Software\Microsoft\Windows\CurrentVersion\Internet Settings`
+)
+
+// wininetBackend abstracts Windows Internet Settings registry + WinINet notification
+// so unit tests verify Configure/Rollback/CrashOrphanCleanup without mutating host HKCU.
+type wininetBackend interface {
+	ReadSettings() (proxyEnable uint32, proxyServer string, autoConfigURL string, hasAutoURL bool, err error)
+	WriteSettings(proxyEnable uint32, proxyServer string, setAutoURL bool, autoConfigURL string) error
+	NotifyChanged()
+}
+
+type osWininetBackend struct{}
+
+func (b *osWininetBackend) ReadSettings() (uint32, string, string, bool, error) {
+	k, err := registry.OpenKey(registry.CURRENT_USER, winInetRegSubkey, registry.QUERY_VALUE)
+	if err != nil {
+		return 0, "", "", false, err
+	}
+	defer k.Close()
+
+	var proxyEnable uint32
+	if v, _, err := k.GetIntegerValue("ProxyEnable"); err == nil {
+		proxyEnable = uint32(v)
+	}
+	proxyServer, _, _ := k.GetStringValue("ProxyServer")
+	autoURL, _, errAuto := k.GetStringValue("AutoConfigURL")
+	return proxyEnable, proxyServer, autoURL, errAuto == nil && autoURL != "", nil
+}
+
+func (b *osWininetBackend) WriteSettings(proxyEnable uint32, proxyServer string, setAutoURL bool, autoConfigURL string) error {
+	k, _, err := registry.CreateKey(registry.CURRENT_USER, winInetRegSubkey, registry.SET_VALUE|registry.QUERY_VALUE)
+	if err != nil {
+		return err
+	}
+	defer k.Close()
+
+	if err := k.SetDWordValue("ProxyEnable", proxyEnable); err != nil {
+		return err
+	}
+	if proxyServer != "" {
+		if err := k.SetStringValue("ProxyServer", proxyServer); err != nil {
+			return err
+		}
+	} else {
+		_ = k.DeleteValue("ProxyServer")
+	}
+	if setAutoURL && autoConfigURL != "" {
+		if err := k.SetStringValue("AutoConfigURL", autoConfigURL); err != nil {
+			return err
+		}
+	} else {
+		_ = k.DeleteValue("AutoConfigURL")
+	}
+	return nil
+}
+
+func (b *osWininetBackend) NotifyChanged() {
+	_, _, _ = procInternetSetOptionW.Call(0, uintptr(internetOptionSettingsChanged), 0, 0)
+	_, _, _ = procInternetSetOptionW.Call(0, uintptr(internetOptionRefresh), 0, 0)
+}
+
+var (
+	wininetMu     sync.Mutex
+	activeWininet wininetBackend = &osWininetBackend{}
 )
 
 // FindWSLBridgeIP locates ONLY a vEthernet (WSL) interface IPv4 address in 172.16.0.0/12.
@@ -65,7 +141,8 @@ func FindWSLBridgeIP() (string, error) {
 }
 
 // ListActiveTCPSockets uses iphlpapi.dll GetExtendedTcpTable (TCP_TABLE_OWNER_PID_ALL)
-// to enumerate IPv4 sockets and resolve each PID to its executable basename.
+// to enumerate IPv4 sockets (both ESTABLISHED=5 and SYN_SENT=3 for fast pre-NAT lookup)
+// and resolves each PID to its executable basename.
 func ListActiveTCPSockets() []SocketProcessInfo {
 	var size uint32 = 32 * 1024
 	buf := make([]byte, size)
@@ -105,7 +182,13 @@ func ListActiveTCPSockets() []SocketProcessInfo {
 	for i := 0; i < count; i++ {
 		row := buf[4+i*rowSize : 4+(i+1)*rowSize]
 		state := binary.LittleEndian.Uint32(row[0:4])
-		if state != mibTcpStateEstablished {
+		stateName := ""
+		switch state {
+		case mibTcpStateEstablished:
+			stateName = "ESTABLISHED"
+		case mibTcpStateSynSent:
+			stateName = "SYN_SENT"
+		default:
 			continue
 		}
 		localIP := net.IPv4(row[4], row[5], row[6], row[7]).String()
@@ -127,10 +210,113 @@ func ListActiveTCPSockets() []SocketProcessInfo {
 			LocalPort:  localPort,
 			RemoteIP:   remoteIP,
 			RemotePort: remotePort,
-			State:      "ESTABLISHED",
+			State:      stateName,
 		})
 	}
 	return out
+}
+
+// ListActiveUDPSockets uses iphlpapi.dll GetExtendedUdpTable (UDP_TABLE_OWNER_PID)
+// to map IPv4 UDP sockets to local PIDs.
+func ListActiveUDPSockets() []SocketProcessInfo {
+	var size uint32 = 16 * 1024
+	buf := make([]byte, size)
+	for attempt := 0; attempt < 3; attempt++ {
+		r1, _, _ := procGetExtendedUdpTable.Call(
+			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(unsafe.Pointer(&size)),
+			0,
+			uintptr(afInet),
+			uintptr(udpTableOwnerPid),
+			0,
+		)
+		if r1 == 0 {
+			break
+		}
+		if r1 == 122 {
+			if size > 16*1024*1024 {
+				return nil
+			}
+			buf = make([]byte, size+4096)
+			continue
+		}
+		return nil
+	}
+
+	if len(buf) < 4 {
+		return nil
+	}
+	count := int(binary.LittleEndian.Uint32(buf[0:4]))
+	const rowSize = 12
+	if 4+count*rowSize > len(buf) {
+		count = (len(buf) - 4) / rowSize
+	}
+	pidNameCache := make(map[int]string)
+	out := make([]SocketProcessInfo, 0, count)
+	for i := 0; i < count; i++ {
+		row := buf[4+i*rowSize : 4+(i+1)*rowSize]
+		localIP := net.IPv4(row[0], row[1], row[2], row[3]).String()
+		localPort := int(binary.BigEndian.Uint16(row[4:6]))
+		pid := int(binary.LittleEndian.Uint32(row[8:12]))
+
+		procName, cached := pidNameCache[pid]
+		if !cached {
+			procName = lookupWindowsProcessName(uint32(pid))
+			pidNameCache[pid] = procName
+		}
+		out = append(out, SocketProcessInfo{
+			PID:       pid,
+			Process:   procName,
+			LocalAddr: localIP,
+			LocalPort: localPort,
+			State:     "UDP",
+		})
+	}
+	return out
+}
+
+var (
+	procTreeMu     sync.Mutex
+	procTreeCached map[int]ProcessTreeNode
+	procTreeAt     time.Time
+)
+
+// SnapshotProcessTree returns a cached (1.5s TTL) PID -> (PPID, ExeName) map via CreateToolhelp32Snapshot.
+func SnapshotProcessTree() map[int]ProcessTreeNode {
+	procTreeMu.Lock()
+	if procTreeCached != nil && time.Since(procTreeAt) < 1500*time.Millisecond {
+		cp := procTreeCached
+		procTreeMu.Unlock()
+		return cp
+	}
+	procTreeMu.Unlock()
+
+	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return nil
+	}
+	defer windows.CloseHandle(snap)
+
+	nodes := make(map[int]ProcessTreeNode, 256)
+	var pe windows.ProcessEntry32
+	pe.Size = uint32(unsafe.Sizeof(pe))
+	if windows.Process32First(snap, &pe) == nil {
+		for {
+			pid := int(pe.ProcessID)
+			ppid := int(pe.ParentProcessID)
+			exe := strings.TrimSpace(windows.UTF16ToString(pe.ExeFile[:]))
+			nodes[pid] = ProcessTreeNode{PID: pid, PPID: ppid, ExeName: exe}
+			if windows.Process32Next(snap, &pe) != nil {
+				break
+			}
+		}
+	}
+
+	procTreeMu.Lock()
+	procTreeCached = nodes
+	procTreeAt = time.Now()
+	procTreeMu.Unlock()
+	return nodes
 }
 
 func lookupWindowsProcessName(pid uint32) string {
@@ -161,34 +347,116 @@ func lookupWindowsProcessName(pid uint32) string {
 	return filepath.Base(fullPath)
 }
 
-// ConfigureSystemProxy is a no-op on Windows: in headless mode C# WPF owns WinInet/UI,
-// and standalone Windows CLI users consume explicit HTTP/SOCKS5 ports or `pixeltunnel env`
-// without mutating Windows Internet Settings registry keys outside WPF's rollback guard.
+func parseWinPrevMode(raw string) (uint32, string) {
+	parts := strings.SplitN(raw, "|", 2)
+	if len(parts) == 0 {
+		return 0, ""
+	}
+	v, _ := strconv.Atoi(strings.TrimSpace(parts[0]))
+	srv := ""
+	if len(parts) > 1 {
+		srv = parts[1]
+	}
+	return uint32(v), srv
+}
+
+// CleanupOrphanedSystemProxy restores WinINet settings if a prior standalone crash left proxy_state.json managed.
+func CleanupOrphanedSystemProxy() bool {
+	wininetMu.Lock()
+	defer wininetMu.Unlock()
+	return cleanupOrphanedSystemProxyLocked(activeWininet)
+}
+
+func cleanupOrphanedSystemProxyLocked(backend wininetBackend) bool {
+	st, err := readProxyRollbackState()
+	if err != nil || st == nil || !st.Managed || st.OS != "windows" {
+		return false
+	}
+	prevEnable, prevServer := parseWinPrevMode(st.PrevMode)
+	prevAuto := st.PrevAutoURL["wininet"]
+	hadAuto := st.PrevAutoProxyOn["wininet"]
+	if backend != nil {
+		if wErr := backend.WriteSettings(prevEnable, prevServer, hadAuto && prevAuto != "", prevAuto); wErr == nil {
+			backend.NotifyChanged()
+		}
+	}
+	_ = os.Remove(proxyStateFilePath())
+	return true
+}
+
+// ConfigureSystemProxy configures WinINet PAC/HTTP proxy on Windows standalone runs with crash-orphan rollback.
+// Remains a strict no-op when headless == true (C# WPF NativeUtlsEngineHost owns WinINet lifecycle).
 func ConfigureSystemProxy(pacURL string, httpPort int, headless bool) error {
-	_ = pacURL
-	_ = httpPort
 	if headless {
 		return nil
 	}
+	wininetMu.Lock()
+	defer wininetMu.Unlock()
+	return configureSystemProxyWithBackend(activeWininet, pacURL, httpPort)
+}
+
+func configureSystemProxyWithBackend(backend wininetBackend, pacURL string, httpPort int) error {
+	if backend == nil {
+		return errors.New("wininet backend unavailable")
+	}
+	cleanupOrphanedSystemProxyLocked(backend)
+
+	prevEnable, prevServer, prevAuto, hasAuto, _ := backend.ReadSettings()
+	st := &ProxyRollbackState{
+		Managed:         true,
+		OS:              "windows",
+		PACURL:          pacURL,
+		PrevAutoProxyOn: map[string]bool{"wininet": hasAuto},
+		PrevAutoURL:     map[string]string{"wininet": prevAuto},
+		PrevMode:        fmt.Sprintf("%d|%s", prevEnable, prevServer),
+	}
+	if err := writeProxyRollbackState(st); err != nil {
+		return err
+	}
+
+	if strings.TrimSpace(pacURL) != "" {
+		if err := backend.WriteSettings(0, "", true, strings.TrimSpace(pacURL)); err != nil {
+			return err
+		}
+	} else {
+		srv := fmt.Sprintf("127.0.0.1:%d", httpPort)
+		if err := backend.WriteSettings(1, srv, false, ""); err != nil {
+			return err
+		}
+	}
+	backend.NotifyChanged()
 	return nil
 }
 
-// RollbackSystemProxy is a no-op on Windows because ConfigureSystemProxy leaves WinInet
-// under C# WPF / NativeUtlsEngineHost lifecycle management.
+// RollbackSystemProxy restores the saved pre-PixelTunnel WinINet settings cleanly.
 func RollbackSystemProxy(headless bool) error {
 	if headless {
 		return nil
 	}
+	wininetMu.Lock()
+	defer wininetMu.Unlock()
+	return rollbackSystemProxyWithBackend(activeWininet)
+}
+
+func rollbackSystemProxyWithBackend(backend wininetBackend) error {
+	if backend == nil {
+		return nil
+	}
+	if !cleanupOrphanedSystemProxyLocked(backend) {
+		return nil
+	}
 	return nil
 }
 
-// HealIDEConfigurations is skipped on Windows because PixelTunnelNext.cs manages IDE
-// proxy config integration directly when WPF launches the engine.
+// HealIDEConfigurations injects/restores IDE settings + scoped NODE_USE_ENV_PROXY=1 MCP configs in standalone mode.
 func HealIDEConfigurations(httpPort int, enable bool, headless bool) {
-	_ = httpPort
-	_ = enable
 	if headless {
 		return
+	}
+	if enable {
+		_ = HealMCPConfigs(httpPort)
+	} else {
+		_, _ = RollbackMCPConfigs()
 	}
 }
 
@@ -251,17 +519,18 @@ func DetectExternalPacketDesyncTool() string {
 	return detected
 }
 
-// ShouldAutoPatchAntigravity is false on Windows because PixelTunnelNext.cs manages Windows language_server patching.
+// ShouldAutoPatchAntigravity is quarantined (false) by default in v3.0 to eliminate routine binary modification.
+// Operators/users can explicitly trigger --tiers-only patching if geo-tier restriction is confirmed in logs.
 func ShouldAutoPatchAntigravity() bool {
 	return false
 }
 
-// DiscoverAntigravityLanguageServerBinaries is a no-op on Windows (handled by C# WPF host).
+// DiscoverAntigravityLanguageServerBinaries is a no-op on Windows unless explicit paths are passed.
 func DiscoverAntigravityLanguageServerBinaries() []string {
 	return nil
 }
 
-// StopLanguageServerProcessesForPath is a no-op on Windows (handled by C# WPF host).
+// StopLanguageServerProcessesForPath is non-disruptive on Windows.
 func StopLanguageServerProcessesForPath(binPath string) {
 	_ = binPath
 }

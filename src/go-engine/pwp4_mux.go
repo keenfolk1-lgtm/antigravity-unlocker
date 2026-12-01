@@ -45,18 +45,43 @@ const (
 )
 
 var defaultCloudflareAnycastFallbackIPs = []string{
+	"104.18.2.2",
+	"141.101.90.96",
+	"162.159.192.1",
+	"172.64.155.209",
+	"104.19.192.102",
+	"104.16.248.249",
+	"104.20.1.1",
+	"104.24.1.1",
+	"104.26.1.1",
+	"172.66.1.1",
+	"188.114.99.1",
 	"188.114.97.7",
 	"188.114.96.3",
 	"162.159.135.42",
 	"104.17.175.85",
-	"104.18.2.2",
-	"141.101.90.96",
 }
 
 type wsCleanEndpoint struct {
-	ip         string
-	forceTLS12 bool
-	verifiedAt time.Time
+	ip          string
+	port        int
+	sni         string
+	utlsProfile string
+	dpiProfile  DPIProfile
+	enableSplit bool
+	forceTLS12  bool
+	verifiedAt  time.Time
+}
+
+type wsDialTarget struct {
+	ip          string
+	port        int
+	sni         string
+	utlsProfile string
+	dpiProfile  DPIProfile
+	enableSplit bool
+	forceTLS12  bool
+	label       string
 }
 
 var (
@@ -520,6 +545,15 @@ type MuxManager struct {
 	// fail so the CLI background goroutine can trigger a manifest refresh.
 	allNodesFailedMu sync.Mutex
 	allNodesFailedCh chan struct{}
+
+	// PWP-5 carrier-independent session lifecycle & Live X-Ray event stream (v3.0).
+	eventBus      *XRayEventBus
+	pwp5DialMu    sync.Mutex
+	pwp5Mu        sync.Mutex
+	pwp5Sess      *PWP5Session
+	pwp5Hydra     *Hydra16ClientCarrier
+	pwp5Label     string
+	pwp5Migrating atomic.Bool
 }
 
 // NodeProbeStatus reports cached status for /__pixelcore/telemetry and X-Ray.
@@ -554,6 +588,7 @@ func NewMuxManager(cfg *EngineConfig, resolver *DohResolver) *MuxManager {
 		stopCancel:       stopCancel,
 		stopCh:           make(chan struct{}),
 		allNodesFailedCh: make(chan struct{}),
+		eventBus:         NewXRayEventBus(128),
 	}
 	sel.SetTransportDeps(resolver, nil, false, &m.clockOffset)
 	m.netFP.Store(computeLocalInterfaceFingerprint())
@@ -642,6 +677,7 @@ func (m *MuxManager) Close() {
 		}
 		close(m.stopCh)
 	})
+	m.closePWP5Session()
 	m.mu.Lock()
 	for r, s := range m.sessions {
 		if s != nil {
@@ -670,6 +706,15 @@ func (m *MuxManager) UpdateConfig(cfg *EngineConfig) {
 
 // WarmConnect initializes the primary session and pre-warms standby.
 func (m *MuxManager) WarmConnect(ctx context.Context) error {
+	m.mu.Lock()
+	cfg := m.cfg
+	override := m.dialNodeOverride
+	m.mu.Unlock()
+	if override == nil && hasPWP5Configured(cfg) {
+		if _, _, err := m.getOrConnectPWP5Session(ctx, "ai"); err == nil {
+			return nil
+		}
+	}
 	_, err := m.getOrConnectRole(ctx, "ai")
 	if err == nil && !m.isStopped() {
 		go m.ensureStandby(context.Background())
@@ -680,6 +725,53 @@ func (m *MuxManager) WarmConnect(ctx context.Context) error {
 // OpenStream opens a proxied TCP stream using role routing ("ai" / "media") with
 // automatic zero-drop hot failover (<150ms on SynAck/Ping stall) to pre-warmed standby.
 func (m *MuxManager) OpenStream(ctx context.Context, role, targetHost string, targetPort int) (*ClientMuxStream, string, error) {
+	return m.openMuxClientStream(ctx, role, targetHost, targetPort, nil)
+}
+
+// SupportsPWP5ZeroRTT reports whether PWP-5 transport is active or configured without test overrides.
+func (m *MuxManager) SupportsPWP5ZeroRTT() bool {
+	if m == nil {
+		return false
+	}
+	if s, _ := m.ActivePWP5Session(); s != nil {
+		return true
+	}
+	m.mu.Lock()
+	cfg := m.cfg
+	override := m.dialNodeOverride
+	m.mu.Unlock()
+	return override == nil && hasPWP5Configured(cfg)
+}
+
+func openLegacyStreamWithInitialData(sess *ClientMuxSession, targetHost string, targetPort int, initialData []byte, timeout time.Duration) (*ClientMuxStream, error) {
+	st, err := sess.OpenTCPStream(targetHost, targetPort, timeout)
+	if err != nil {
+		return nil, err
+	}
+	if len(initialData) > 0 {
+		if _, werr := st.Write(initialData); werr != nil {
+			_ = st.Close()
+			return nil, werr
+		}
+	}
+	return st, nil
+}
+
+// OpenStreamWithPayload opens a 0-RTT proxied stream carrying optional initialData inside SYN,
+// preserving initialData locally until SynAck so standby failover or carrier migration can replay it losslessly.
+// In PWP-5 sessions (Step 2C), this returns *PWP5Stream; otherwise *ClientMuxStream (both implement net.Conn).
+func (m *MuxManager) OpenStreamWithPayload(ctx context.Context, role, targetHost string, targetPort int, initialData []byte) (net.Conn, string, error) {
+	if conn, nodeUsed, _, handled := m.openPWP5StreamIfEnabled(ctx, role, targetHost, targetPort, initialData); handled && conn != nil {
+		return conn, nodeUsed, nil
+	}
+	st, nodeUsed, err := m.openMuxClientStream(ctx, role, targetHost, targetPort, initialData)
+	if err != nil || st == nil {
+		return nil, nodeUsed, err
+	}
+	return st, nodeUsed, nil
+}
+
+func (m *MuxManager) openMuxClientStream(ctx context.Context, role, targetHost string, targetPort int, initialData []byte) (*ClientMuxStream, string, error) {
 	if role == "" {
 		role = "ai"
 	}
@@ -696,7 +788,7 @@ func (m *MuxManager) OpenStream(ctx context.Context, role, targetHost string, ta
 			if strings.EqualFold(role, "media") && m.mediaPool != nil {
 				m.mediaPool.Add(sb)
 			}
-			if st, serr := sb.OpenTCPStream(targetHost, targetPort, 3*time.Second); serr == nil {
+			if st, serr := openLegacyStreamWithInitialData(sb, targetHost, targetPort, initialData, 3*time.Second); serr == nil {
 				if !m.isStopped() {
 					go m.ensureStandby(context.Background())
 				}
@@ -748,7 +840,7 @@ func (m *MuxManager) OpenStream(ctx context.Context, role, targetHost string, ta
 		}
 	}
 	go func() {
-		st, oerr := sess.OpenTCPStream(targetHost, targetPort, 8*time.Second)
+		st, oerr := openLegacyStreamWithInitialData(sess, targetHost, targetPort, initialData, 8*time.Second)
 		resMu.Lock()
 		wasAbandoned := abandoned
 		resMu.Unlock()
@@ -856,7 +948,7 @@ func (m *MuxManager) OpenStream(ctx context.Context, role, targetHost string, ta
 		if strings.EqualFold(role, "media") && m.mediaPool != nil {
 			m.mediaPool.Add(sb)
 		}
-		st2, serr2 := sb.OpenTCPStream(targetHost, targetPort, 8*time.Second)
+		st2, serr2 := openLegacyStreamWithInitialData(sb, targetHost, targetPort, initialData, 8*time.Second)
 		if serr2 == nil {
 			go m.ensureStandby(context.Background())
 			return st2, sb.Node().Name, nil
@@ -875,7 +967,7 @@ func (m *MuxManager) OpenStream(ctx context.Context, role, targetHost string, ta
 		return nil, "", derr
 	}
 	m.failoverCount.Add(1)
-	st3, serr3 := sess2.OpenTCPStream(targetHost, targetPort, 8*time.Second)
+	st3, serr3 := openLegacyStreamWithInitialData(sess2, targetHost, targetPort, initialData, 8*time.Second)
 	if serr3 != nil {
 		return nil, "", serr3
 	}
@@ -1038,6 +1130,11 @@ func (m *MuxManager) TriggerInstantWake(reason string) (failoverMs int64, err er
 	start := time.Now()
 	m.connectGen.Add(1)
 	m.instantWakeCount.Add(1)
+	m.closePWP5Session()
+	m.PublishXRayEvent(XRayEvent{
+		Kind:   "wake",
+		Detail: fmt.Sprintf("Instant Wake triggered (%s); refreshing carriers", reason),
+	})
 
 	m.mu.Lock()
 	m.lastWakeReason = reason
@@ -1544,6 +1641,9 @@ func (m *MuxManager) ensureStandby(ctx context.Context) {
 	if m.isStopped() {
 		return
 	}
+	if p5, _ := m.ActivePWP5Session(); p5 != nil {
+		return
+	}
 	m.mu.Lock()
 	if m.isStopped() {
 		m.mu.Unlock()
@@ -1672,16 +1772,20 @@ func (m *MuxManager) getWSVerifiedEndpoint(netFP, host string) (wsCleanEndpoint,
 }
 
 func (m *MuxManager) setWSVerifiedEndpoint(netFP, host, ip string, forceTLS12 bool) {
+	m.setWSVerifiedEndpointFull(netFP, host, wsCleanEndpoint{
+		ip:         ip,
+		forceTLS12: forceTLS12,
+	})
+}
+
+func (m *MuxManager) setWSVerifiedEndpointFull(netFP, host string, ent wsCleanEndpoint) {
 	key := netFP + "|" + strings.ToLower(strings.TrimSpace(host))
+	ent.verifiedAt = time.Now()
 	m.mu.Lock()
 	if m.wsVerifiedIPs == nil {
 		m.wsVerifiedIPs = make(map[string]wsCleanEndpoint)
 	}
-	m.wsVerifiedIPs[key] = wsCleanEndpoint{
-		ip:         ip,
-		forceTLS12: forceTLS12,
-		verifiedAt: time.Now(),
-	}
+	m.wsVerifiedIPs[key] = ent
 	m.mu.Unlock()
 }
 
@@ -1733,7 +1837,7 @@ func (m *MuxManager) collectWSCandidateIPs(
 		return nil, wsCleanEndpoint{}, false, fmt.Errorf("doh lookup %s: %w", dialHost, resolvedErr)
 	}
 
-	const maxWSCandidates = 6
+	const maxWSCandidates = 16
 	candidates := make([]string, 0, maxWSCandidates)
 	seen := make(map[string]struct{}, maxWSCandidates)
 	addCand := func(raw string) {
@@ -1770,6 +1874,383 @@ func (m *MuxManager) collectWSCandidateIPs(
 		addCand(dialHost)
 	}
 	return candidates, cachedEnt, hasCached, nil
+}
+
+func hasAnyLoopback(candidates []string) bool {
+	for _, c := range candidates {
+		if isLoopbackHostOrIP(c) {
+			return true
+		}
+	}
+	return false
+}
+
+func buildCloudflareWSMatrix(candidates []string, basePort int, baseSNI, baseUTLS string) []wsDialTarget {
+	return buildCloudflareWSMatrixForEnv(candidates, basePort, baseSNI, baseUTLS, false)
+}
+
+func buildCloudflareWSMatrixForEnv(candidates []string, basePort int, baseSNI, baseUTLS string, extDesync bool) []wsDialTarget {
+	if basePort <= 0 {
+		basePort = 443
+	}
+	if strings.TrimSpace(baseSNI) == "" {
+		baseSNI = "ws.pixelstore.space"
+	}
+	primaryUTLS := "chrome"
+	altUTLS := "firefox"
+	if strings.EqualFold(strings.TrimSpace(baseUTLS), "firefox") {
+		primaryUTLS = "firefox"
+		altUTLS = "chrome"
+	}
+	altSNI := baseSNI
+	if strings.EqualFold(strings.TrimSpace(baseSNI), "ws.pixelstore.space") {
+		altSNI = "ai.pixelstore.space"
+	}
+
+	cleanCands := make([]string, 0, len(candidates))
+	candSet := make(map[string]struct{}, len(candidates))
+	for _, raw := range candidates {
+		ip := strings.TrimSpace(raw)
+		if ip == "" {
+			continue
+		}
+		if _, ok := candSet[ip]; ok {
+			continue
+		}
+		candSet[ip] = struct{}{}
+		cleanCands = append(cleanCands, ip)
+	}
+	if len(cleanCands) == 0 {
+		return nil
+	}
+
+	used := make(map[string]struct{}, len(cleanCands))
+	pickIP := func(preferred string, fallbackIdx int) string {
+		if preferred != "" {
+			if _, exists := candSet[preferred]; exists {
+				if _, taken := used[preferred]; !taken {
+					used[preferred] = struct{}{}
+					return preferred
+				}
+			}
+		}
+		for _, c := range cleanCands {
+			if _, taken := used[c]; !taken {
+				used[c] = struct{}{}
+				return c
+			}
+		}
+		return cleanCands[fallbackIdx%len(cleanCands)]
+	}
+
+	ip0 := pickIP(cleanCands[0], 0)
+	ip1 := pickIP("104.18.2.2", 1)
+	ip2 := pickIP("141.101.90.96", 2)
+	ip3 := pickIP("172.64.155.209", 3)
+	ip4 := pickIP("162.159.192.1", 4)
+	ip5 := pickIP("104.19.192.102", 5)
+	ip6 := pickIP("104.16.248.249", 6)
+	ip7 := pickIP("104.20.1.1", 7)
+	ip8 := pickIP("104.24.1.1", 8)
+	ip9 := pickIP("104.26.1.1", 9)
+	ip10 := pickIP("172.66.1.1", 10)
+	ip11 := pickIP("188.114.99.1", 11)
+	ip12 := pickIP("", 12)
+	ip13 := pickIP("", 13)
+	ip14 := pickIP("", 14)
+	ip15 := pickIP("", 15)
+
+	wave2Split := !extDesync
+
+	rawTargets := []wsDialTarget{
+		// Wave 1: Fast multi-port + alt-SNI + clean /16s, TLS 1.3 NoSplit Chrome
+		{ip: ip0, port: basePort, sni: baseSNI, utlsProfile: primaryUTLS, dpiProfile: DPIProfileStandardSplit, enableSplit: false, forceTLS12: false, label: "w1-dns-443-nosplit"},
+		{ip: ip1, port: 2087, sni: baseSNI, utlsProfile: primaryUTLS, dpiProfile: DPIProfileStandardSplit, enableSplit: false, forceTLS12: false, label: "w1-2087-nosplit"},
+		{ip: ip2, port: 2083, sni: baseSNI, utlsProfile: primaryUTLS, dpiProfile: DPIProfileStandardSplit, enableSplit: false, forceTLS12: false, label: "w1-2083-nosplit"},
+		{ip: ip3, port: 2087, sni: altSNI, utlsProfile: primaryUTLS, dpiProfile: DPIProfileStandardSplit, enableSplit: false, forceTLS12: false, label: "w1-ai2087-nosplit"},
+
+		// Wave 2: Pure TCP ClientHello splits + Firefox + TLS 1.2 across fresh /16s and alt ports
+		{ip: ip4, port: 2087, sni: baseSNI, utlsProfile: primaryUTLS, dpiProfile: DPIProfileFirstByteSniSplit, enableSplit: wave2Split, forceTLS12: false, label: "w2-2087-1byte"},
+		{ip: ip5, port: basePort, sni: baseSNI, utlsProfile: altUTLS, dpiProfile: DPIProfileSniMicroChunk, enableSplit: wave2Split, forceTLS12: false, label: "w2-443-ff-micro"},
+		{ip: ip6, port: 2083, sni: baseSNI, utlsProfile: primaryUTLS, dpiProfile: DPIProfileFirstByteSniSplit, enableSplit: wave2Split, forceTLS12: true, label: "w2-2083-tls12-1byte"},
+		{ip: ip7, port: 2087, sni: altSNI, utlsProfile: altUTLS, dpiProfile: DPIProfileStandardSplit, enableSplit: false, forceTLS12: true, label: "w2-ai2087-ff-tls12"},
+
+		// Wave 3: TLS record split / multi-record split + alt SNI across fresh /16s
+		{ip: ip8, port: 2087, sni: baseSNI, utlsProfile: primaryUTLS, dpiProfile: DPIProfileTlsRecordSplit, enableSplit: true, forceTLS12: true, label: "w3-2087-tls12-rec"},
+		{ip: ip9, port: basePort, sni: baseSNI, utlsProfile: primaryUTLS, dpiProfile: DPIProfileComboMultiRecord, enableSplit: true, forceTLS12: false, label: "w3-443-combo"},
+		{ip: ip10, port: 2083, sni: baseSNI, utlsProfile: altUTLS, dpiProfile: DPIProfileTlsRecordSplit, enableSplit: true, forceTLS12: false, label: "w3-2083-ff-rec"},
+		{ip: ip11, port: basePort, sni: altSNI, utlsProfile: primaryUTLS, dpiProfile: DPIProfileSniMicroChunk, enableSplit: true, forceTLS12: true, label: "w3-ai443-tls12-micro"},
+
+		// Wave 4: Remaining /16s + DoH IPv6 candidates on :2087/:2083/:443 with FirstByteSniSplit
+		{ip: ip12, port: 2087, sni: baseSNI, utlsProfile: primaryUTLS, dpiProfile: DPIProfileFirstByteSniSplit, enableSplit: true, forceTLS12: false, label: "w4-2087-1byte"},
+		{ip: ip13, port: 2083, sni: baseSNI, utlsProfile: altUTLS, dpiProfile: DPIProfileFirstByteSniSplit, enableSplit: true, forceTLS12: true, label: "w4-2083-ff-tls12-1byte"},
+		{ip: ip14, port: 2087, sni: altSNI, utlsProfile: primaryUTLS, dpiProfile: DPIProfileFirstByteSniSplit, enableSplit: true, forceTLS12: false, label: "w4-ai2087-1byte"},
+		{ip: ip15, port: basePort, sni: baseSNI, utlsProfile: altUTLS, dpiProfile: DPIProfileFirstByteSniSplit, enableSplit: true, forceTLS12: true, label: "w4-443-ff-tls12-1byte"},
+	}
+
+	type targetKey struct {
+		ip          string
+		port        int
+		sni         string
+		utlsProfile string
+		dpiProfile  DPIProfile
+		enableSplit bool
+		forceTLS12  bool
+	}
+	out := make([]wsDialTarget, 0, len(rawTargets))
+	seenTarget := make(map[targetKey]struct{}, len(rawTargets))
+	for _, t := range rawTargets {
+		// Guard: ai.pixelstore.space:2083 returns 421 Misdirected Request on Cloudflare.
+		if t.port == 2083 && strings.EqualFold(t.sni, "ai.pixelstore.space") {
+			t.sni = "ws.pixelstore.space"
+		}
+		k := targetKey{
+			ip:          t.ip,
+			port:        t.port,
+			sni:         strings.ToLower(t.sni),
+			utlsProfile: strings.ToLower(t.utlsProfile),
+			dpiProfile:  t.dpiProfile,
+			enableSplit: t.enableSplit,
+			forceTLS12:  t.forceTLS12,
+		}
+		if _, exists := seenTarget[k]; exists {
+			continue
+		}
+		seenTarget[k] = struct{}{}
+		out = append(out, t)
+	}
+	return out
+}
+
+func (m *MuxManager) dialSingleWSTarget(
+	ctx context.Context,
+	node NodeConfig,
+	target wsDialTarget,
+	uuid, hwid string,
+	insecure bool,
+	pins []string,
+	rootCAs *x509.CertPool,
+	runProbe func(*ClientMuxSession) error,
+) (*ClientMuxSession, string, error) {
+	nodeCopy := node
+	nodeCopy.Port = target.port
+	nodeCopy.SNI = target.sni
+	targetAddr := net.JoinHostPort(target.ip, strconv.Itoa(target.port))
+
+	opts := UTLSDialOptions{
+		Address:          targetAddr,
+		SNI:              target.sni,
+		Profile:          target.utlsProfile,
+		DPIProfile:       target.dpiProfile,
+		EnableSplit:      target.enableSplit,
+		Pins:             pins,
+		RequirePin:       false,
+		RootCAs:          rootCAs,
+		ForceHTTP1ALPN:   true,
+		ForceTLS12:       target.forceTLS12,
+		InsecureTestOnly: insecure,
+		ConnectTimeout:   3000 * time.Millisecond,
+		DialControl:      m.getDialControl(),
+	}
+
+	var won atomic.Bool
+	doneAttempt := make(chan struct{})
+	var closeMu sync.Mutex
+	var activeConn net.Conn
+	var activeSess *ClientMuxSession
+	go func() {
+		select {
+		case <-ctx.Done():
+			closeMu.Lock()
+			if !won.Load() {
+				if activeSess != nil {
+					_ = activeSess.Close()
+				} else if activeConn != nil {
+					_ = activeConn.Close()
+				}
+			}
+			closeMu.Unlock()
+		case <-doneAttempt:
+		}
+	}()
+	defer close(doneAttempt)
+
+	for attempt := 0; attempt < 2; attempt++ {
+		if ctx.Err() != nil {
+			return nil, "", ctx.Err()
+		}
+		dialCtx, dialCancel := context.WithTimeout(ctx, 3000*time.Millisecond)
+		dRes, err := dialUTLSOnce(dialCtx, opts, target.utlsProfile, 3000*time.Millisecond)
+		dialCancel()
+		if err != nil {
+			return nil, "", fmt.Errorf("Cloudflare %s:%d [%s]: %w", target.ip, target.port, target.label, err)
+		}
+
+		closeMu.Lock()
+		if ctx.Err() != nil {
+			closeMu.Unlock()
+			_ = dRes.Conn.Close()
+			return nil, "", ctx.Err()
+		}
+		activeConn = dRes.Conn
+		closeMu.Unlock()
+
+		sess, pErr := DialPWP3Mux(dRes, nodeCopy, uuid, hwid, &m.clockOffset)
+		if pErr != nil {
+			closeMu.Lock()
+			activeConn = nil
+			closeMu.Unlock()
+			_ = dRes.Conn.Close()
+			if errors.Is(pErr, ErrClockResynced) && attempt == 0 {
+				continue
+			}
+			if errors.Is(pErr, ErrLicenseRejected) {
+				return nil, "", pErr
+			}
+			return nil, "", fmt.Errorf("Cloudflare %s:%d [%s]: %w", target.ip, target.port, target.label, pErr)
+		}
+
+		closeMu.Lock()
+		if ctx.Err() != nil {
+			activeConn = nil
+			closeMu.Unlock()
+			_ = sess.Close()
+			return nil, "", ctx.Err()
+		}
+		activeConn = nil
+		activeSess = sess
+		closeMu.Unlock()
+
+		if runProbe != nil {
+			if perr := runProbe(sess); perr != nil {
+				closeMu.Lock()
+				activeSess = nil
+				closeMu.Unlock()
+				_ = sess.Close()
+				return nil, "", fmt.Errorf("Cloudflare %s:%d [%s]: %w", target.ip, target.port, target.label, perr)
+			}
+		}
+
+		closeMu.Lock()
+		if ctx.Err() != nil {
+			activeSess = nil
+			closeMu.Unlock()
+			_ = sess.Close()
+			return nil, "", ctx.Err()
+		}
+		won.Store(true)
+		activeSess = nil
+		closeMu.Unlock()
+		return sess, dRes.Profile, nil
+	}
+	return nil, "", fmt.Errorf("Cloudflare %s:%d [%s]: clock resync attempts exhausted", target.ip, target.port, target.label)
+}
+
+func raceWSCandidates(
+	ctx context.Context,
+	targets []wsDialTarget,
+	dialFn func(context.Context, wsDialTarget) (*ClientMuxSession, string, error),
+) (*ClientMuxSession, string, wsDialTarget, error) {
+	if len(targets) == 0 {
+		return nil, "", wsDialTarget{}, errors.New("cloudflare ws endpoints exhausted")
+	}
+
+	const waveSize = 4
+	const waveTimeout = 4200 * time.Millisecond
+
+	type waveOutcome struct {
+		target wsDialTarget
+		sess   *ClientMuxSession
+		prof   string
+		err    error
+	}
+
+	freezeCount := 0
+	totalTried := 0
+	var lastErr error
+	var lastFreezeErr error
+	var lastTargetDesc string
+	var lastFreezeTargetDesc string
+
+	for start := 0; start < len(targets); start += waveSize {
+		if ctx.Err() != nil {
+			break
+		}
+		end := start + waveSize
+		if end > len(targets) {
+			end = len(targets)
+		}
+		wave := targets[start:end]
+
+		waveCtx, waveCancel := context.WithTimeout(ctx, waveTimeout)
+		resCh := make(chan waveOutcome, len(wave))
+		for _, tgt := range wave {
+			t := tgt
+			go func() {
+				sess, prof, err := dialFn(waveCtx, t)
+				resCh <- waveOutcome{target: t, sess: sess, prof: prof, err: err}
+			}()
+		}
+
+		drainRemaining := func(rem int) {
+			if rem <= 0 {
+				return
+			}
+			go func() {
+				defer waveCancel()
+				for i := 0; i < rem; i++ {
+					out := <-resCh
+					if out.sess != nil {
+						_ = out.sess.Close()
+					}
+				}
+			}()
+		}
+
+		for received := 0; received < len(wave); received++ {
+			out := <-resCh
+			if out.err == nil && out.sess != nil {
+				waveCancel()
+				drainRemaining(len(wave) - received - 1)
+				return out.sess, out.prof, out.target, nil
+			}
+			if out.sess != nil {
+				_ = out.sess.Close()
+			}
+			totalTried++
+			desc := fmt.Sprintf("%s:%d [%s]", out.target.ip, out.target.port, out.target.label)
+			lastErr = out.err
+			lastTargetDesc = desc
+			if errors.Is(out.err, ErrTSPUFreeze16KB) {
+				freezeCount++
+				lastFreezeErr = out.err
+				lastFreezeTargetDesc = desc
+			}
+			if errors.Is(out.err, ErrLicenseRejected) {
+				waveCancel()
+				drainRemaining(len(wave) - received - 1)
+				return nil, "", wsDialTarget{}, out.err
+			}
+		}
+		waveCancel()
+	}
+
+	chosenErr := lastErr
+	chosenDesc := lastTargetDesc
+	if lastFreezeErr != nil {
+		chosenErr = lastFreezeErr
+		chosenDesc = lastFreezeTargetDesc
+	}
+	if chosenErr == nil {
+		chosenErr = ctx.Err()
+	}
+	if chosenErr == nil {
+		chosenErr = errors.New("cloudflare ws endpoints exhausted")
+	}
+	if chosenDesc == "" {
+		chosenDesc = "none"
+	}
+	return nil, "", wsDialTarget{}, fmt.Errorf("Cloudflare matrix (%d/%d froze16kb, last %s): %w", freezeCount, totalTried, chosenDesc, chosenErr)
 }
 
 func (m *MuxManager) dialPWPOnEndpoint(
@@ -1888,6 +2369,7 @@ func (m *MuxManager) dialSessionWithFallback(ctx context.Context, node NodeConfi
 	if uuid == "" && cfg != nil {
 		uuid = cfg.ClientUUID
 	}
+	uuid = normalizeWireUUID(uuid)
 	hwid := ""
 	if cfg != nil && cfg.DeviceHWID != "" {
 		hwid = cfg.DeviceHWID
@@ -1936,6 +2418,79 @@ func (m *MuxManager) dialSessionWithFallback(ctx context.Context, node NodeConfi
 				return probeOverride(s)
 			}
 			return s.RunAntiFreezeProbe(2200 * time.Millisecond)
+		}
+
+		isSandboxOrOverride := insecure ||
+			rootCAs != nil ||
+			len(fallbackOverride) > 0 ||
+			probeOverride != nil ||
+			port != 443 ||
+			os.Getenv("PIXEL_TEST_LOCAL_SANDBOX") == "1" ||
+			hasAnyLoopback(candidates)
+
+		if !isSandboxOrOverride {
+			if hasCached {
+				cPort := cachedEnt.port
+				if cPort <= 0 {
+					cPort = port
+				}
+				cSNI := cachedEnt.sni
+				if strings.TrimSpace(cSNI) == "" {
+					cSNI = sni
+				}
+				cUTLS := cachedEnt.utlsProfile
+				if strings.TrimSpace(cUTLS) == "" {
+					cUTLS = utlsProf
+				}
+				cachedTarget := wsDialTarget{
+					ip:          cachedEnt.ip,
+					port:        cPort,
+					sni:         cSNI,
+					utlsProfile: cUTLS,
+					dpiProfile:  cachedEnt.dpiProfile,
+					enableSplit: cachedEnt.enableSplit,
+					forceTLS12:  cachedEnt.forceTLS12,
+					label:       "cached",
+				}
+				sess, prof, err := m.dialSingleWSTarget(ctx, node, cachedTarget, uuid, hwid, insecure, pins, rootCAs, nil)
+				if err == nil {
+					return sess, prof, nil
+				}
+				if errors.Is(err, ErrLicenseRejected) {
+					return nil, "", err
+				}
+				m.invalidateWSVerifiedEndpoint(netFP, node.Host)
+			}
+
+			extDesync := DetectExternalPacketDesyncTool() != ""
+			targets := buildCloudflareWSMatrixForEnv(candidates, port, sni, utlsProf, extDesync)
+			sess, prof, winner, err := raceWSCandidates(ctx, targets, func(wctx context.Context, tgt wsDialTarget) (*ClientMuxSession, string, error) {
+				return m.dialSingleWSTarget(wctx, node, tgt, uuid, hwid, insecure, pins, rootCAs, func(s *ClientMuxSession) error {
+					return s.RunAntiFreezeProbe(1900 * time.Millisecond)
+				})
+			})
+			if err != nil {
+				return nil, "", err
+			}
+			m.setWSVerifiedEndpointFull(netFP, node.Host, wsCleanEndpoint{
+				ip:          winner.ip,
+				port:        winner.port,
+				sni:         winner.sni,
+				utlsProfile: winner.utlsProfile,
+				dpiProfile:  winner.dpiProfile,
+				enableSplit: winner.enableSplit,
+				forceTLS12:  winner.forceTLS12,
+			})
+			if tuner != nil {
+				promoted := winner.enableSplit || winner.forceTLS12 || winner.port != port || !strings.EqualFold(winner.sni, sni)
+				tuner.RecordSuccess(netFP, net.JoinHostPort(winner.ip, strconv.Itoa(winner.port)), DPIStrategy{
+					DPIProfile:   winner.dpiProfile,
+					UTLSProfile:  winner.utlsProfile,
+					DisableSplit: !winner.enableSplit,
+					ForceTLS12:   winner.forceTLS12,
+				}, promoted)
+			}
+			return sess, prof, nil
 		}
 
 		var lastErr error
@@ -2100,7 +2655,19 @@ func (m *MuxManager) Snapshot() MuxManagerSnapshot {
 	if m.resolver != nil {
 		snap.DoHUpstream = m.resolver.ActiveUpstream()
 	}
-	if s := m.sessions["ai"]; s != nil && !s.IsClosed() {
+	if p5, p5Label := m.ActivePWP5Session(); p5 != nil {
+		tx5, rx5, _, rtt5 := p5.Stats()
+		snap.Connected = true
+		snap.Protocol = "PWP-5/" + p5.ActiveCarrierName()
+		snap.ActiveNode = p5Label
+		snap.License = LicenseMetadata{Proto: "PWP-5", Tier: p5.Role()}
+		snap.MuxStreams += p5.ActiveStreamCount()
+		snap.BytesUp += int64(tx5)
+		snap.BytesDown += int64(rx5)
+		if rtt5 > 0 {
+			snap.PingMs = rtt5.Milliseconds()
+		}
+	} else if s := m.sessions["ai"]; s != nil && !s.IsClosed() {
 		snap.Connected = true
 		snap.Protocol = s.Protocol()
 		snap.ActiveNode = s.Node().Name
@@ -2233,6 +2800,10 @@ func (m *MuxManager) standbyMaintenanceLoop() {
 		case <-m.stopCh:
 			return
 		case <-ticker.C:
+			if p5, _ := m.ActivePWP5Session(); p5 != nil {
+				_ = p5.SendPing()
+				continue
+			}
 			m.mu.Lock()
 			sb := m.standby
 			primary := m.sessions["ai"]

@@ -384,11 +384,19 @@ func (s *ClientMuxSession) Ping(timeout time.Duration) (time.Duration, error) {
 
 // OpenTCPStream opens a multiplexed stream to targetHost:targetPort and waits up to synAckTimeout for FrameSynAck.
 func (s *ClientMuxSession) OpenTCPStream(targetHost string, targetPort int, synAckTimeout time.Duration) (*ClientMuxStream, error) {
+	return s.OpenTCPStreamWithPayload(targetHost, targetPort, nil, synAckTimeout)
+}
+
+// OpenTCPStreamWithPayload opens a 0-RTT multiplexed stream carrying optional initialData inside FrameSynTCP.
+func (s *ClientMuxSession) OpenTCPStreamWithPayload(targetHost string, targetPort int, initialData []byte, synAckTimeout time.Duration) (*ClientMuxStream, error) {
 	if s.closed.Load() {
 		return nil, io.ErrClosedPipe
 	}
 	if len(targetHost) == 0 || len(targetHost) > 255 || targetPort <= 0 || targetPort > 65535 {
 		return nil, errors.New("invalid mux target host/port")
+	}
+	if len(initialData) > MaxMuxChunkSize-1-len(targetHost)-2 {
+		return nil, fmt.Errorf("initial 0-RTT payload too large: %d", len(initialData))
 	}
 	if synAckTimeout <= 0 {
 		synAckTimeout = 8 * time.Second
@@ -396,15 +404,23 @@ func (s *ClientMuxSession) OpenTCPStream(targetHost string, targetPort int, synA
 
 	streamID := s.nextID.Add(2)
 	st := newClientMuxStream(streamID, s)
+	if len(initialData) > 0 {
+		st.winMu.Lock()
+		st.sendWindow -= int64(len(initialData))
+		st.winMu.Unlock()
+	}
 
 	s.streamsMu.Lock()
 	s.streams[streamID] = st
 	s.streamsMu.Unlock()
 
-	synPayload := make([]byte, 1+len(targetHost)+2)
+	synPayload := make([]byte, 1+len(targetHost)+2+len(initialData))
 	synPayload[0] = byte(len(targetHost))
 	copy(synPayload[1:1+len(targetHost)], targetHost)
-	binary.BigEndian.PutUint16(synPayload[1+len(targetHost):], uint16(targetPort))
+	binary.BigEndian.PutUint16(synPayload[1+len(targetHost):1+len(targetHost)+2], uint16(targetPort))
+	if len(initialData) > 0 {
+		copy(synPayload[1+len(targetHost)+2:], initialData)
+	}
 
 	if err := s.writeFrame(FrameSynTCP, streamID, 0, synPayload, 0); err != nil {
 		s.removeStream(streamID, err)

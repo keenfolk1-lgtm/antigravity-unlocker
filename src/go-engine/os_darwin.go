@@ -180,14 +180,75 @@ func listMacNetworkServices() ([]string, error) {
 	return svcs, nil
 }
 
+// ListActiveUDPSockets parses lsof -nP -iUDP -F pcn on macOS for pre-NAT tuple attribution.
+func ListActiveUDPSockets() []SocketProcessInfo {
+	cmd := exec.Command("lsof", "-nP", "-iUDP", "-F", "pcn")
+	out, err := cmd.Output()
+	if err != nil {
+		return nil
+	}
+	var res []SocketProcessInfo
+	curPID := 0
+	curProc := ""
+	for _, line := range strings.Split(string(out), "\n") {
+		if line == "" {
+			continue
+		}
+		tag, val := line[0], line[1:]
+		switch tag {
+		case 'p':
+			curPID, _ = strconv.Atoi(strings.TrimSpace(val))
+			curProc = ""
+		case 'c':
+			curProc = strings.TrimSpace(val)
+		case 'n':
+			lip, lport := splitHostPortLenient(strings.SplitN(val, "->", 2)[0])
+			if lport > 0 {
+				res = append(res, SocketProcessInfo{
+					PID:       curPID,
+					Process:   curProc,
+					LocalAddr: lip,
+					LocalPort: lport,
+					State:     "UDP",
+				})
+			}
+		}
+	}
+	return res
+}
+
+// SnapshotProcessTree captures PID -> (PPID, ExeName) via `ps -eo pid=,ppid=,comm=` on macOS.
+func SnapshotProcessTree() map[int]ProcessTreeNode {
+	cmd := exec.Command("ps", "-eo", "pid=,ppid=,comm=")
+	out, err := cmd.Output()
+	if err != nil {
+		return nil
+	}
+	nodes := make(map[int]ProcessTreeNode, 128)
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 3 {
+			continue
+		}
+		pid, e1 := strconv.Atoi(fields[0])
+		ppid, e2 := strconv.Atoi(fields[1])
+		if e1 != nil || e2 != nil || pid <= 0 {
+			continue
+		}
+		exe := filepath.Base(strings.Join(fields[2:], " "))
+		nodes[pid] = ProcessTreeNode{PID: pid, PPID: ppid, ExeName: exe}
+	}
+	return nodes
+}
+
 // DetectExternalPacketDesyncTool is a Windows-specific WinDivert probe (empty on macOS).
 func DetectExternalPacketDesyncTool() string {
 	return ""
 }
 
-// ShouldAutoPatchAntigravity enables Antigravity language_server binary patching on macOS.
+// ShouldAutoPatchAntigravity is false in v3.0 to prevent routine binary modification unless explicitly requested.
 func ShouldAutoPatchAntigravity() bool {
-	return true
+	return false
 }
 
 // ResignPatchedBinary applies an ad-hoc codesign signature before atomic rename on macOS (required on Apple Silicon).

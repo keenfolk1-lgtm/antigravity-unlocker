@@ -283,14 +283,120 @@ func HealIDEConfigurations(httpPort int, enable bool, headless bool) {
 	}
 }
 
+// ListActiveUDPSockets reads /proc/net/udp and maps socket inodes via /proc/<pid>/fd -> comm.
+func ListActiveUDPSockets() []SocketProcessInfo {
+	inodeToPID := make(map[string]int)
+	pidToName := make(map[int]string)
+
+	procEntries, err := os.ReadDir("/proc")
+	if err == nil {
+		for _, ent := range procEntries {
+			if !ent.IsDir() {
+				continue
+			}
+			pid, perr := strconv.Atoi(ent.Name())
+			if perr != nil || pid <= 0 {
+				continue
+			}
+			fdDir := filepath.Join("/proc", ent.Name(), "fd")
+			fds, ferr := os.ReadDir(fdDir)
+			if ferr != nil {
+				continue
+			}
+			for _, fd := range fds {
+				link, lerr := os.Readlink(filepath.Join(fdDir, fd.Name()))
+				if lerr != nil || !strings.HasPrefix(link, "socket:[") {
+					continue
+				}
+				inode := strings.TrimSuffix(strings.TrimPrefix(link, "socket:["), "]")
+				inodeToPID[inode] = pid
+				if _, ok := pidToName[pid]; !ok {
+					if comm, cerr := os.ReadFile(filepath.Join("/proc", ent.Name(), "comm")); cerr == nil {
+						pidToName[pid] = strings.TrimSpace(string(comm))
+					}
+				}
+			}
+		}
+	}
+
+	raw, err := os.ReadFile("/proc/net/udp")
+	if err != nil {
+		return nil
+	}
+	var res []SocketProcessInfo
+	for i, line := range strings.Split(string(raw), "\n") {
+		if i == 0 {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 10 {
+			continue
+		}
+		lip, lport := parseProcHexIPPort(fields[1])
+		if lport <= 0 {
+			continue
+		}
+		pid := inodeToPID[fields[9]]
+		res = append(res, SocketProcessInfo{
+			PID:       pid,
+			Process:   pidToName[pid],
+			LocalAddr: lip,
+			LocalPort: lport,
+			State:     "UDP",
+		})
+	}
+	return res
+}
+
+// SnapshotProcessTree reads /proc/<pid>/stat and /proc/<pid>/comm on Linux.
+func SnapshotProcessTree() map[int]ProcessTreeNode {
+	ents, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil
+	}
+	nodes := make(map[int]ProcessTreeNode, 256)
+	for _, ent := range ents {
+		if !ent.IsDir() {
+			continue
+		}
+		pid, perr := strconv.Atoi(ent.Name())
+		if perr != nil || pid <= 0 {
+			continue
+		}
+		statRaw, err := os.ReadFile(filepath.Join("/proc", ent.Name(), "stat"))
+		if err != nil {
+			continue
+		}
+		s := string(statRaw)
+		rparen := strings.LastIndexByte(s, ')')
+		if rparen <= 0 || rparen+2 >= len(s) {
+			continue
+		}
+		rest := strings.Fields(s[rparen+2:])
+		if len(rest) < 2 {
+			continue
+		}
+		ppid, _ := strconv.Atoi(rest[1])
+		exe := ""
+		if lparen := strings.IndexByte(s, '('); lparen >= 0 && lparen < rparen {
+			exe = strings.TrimSpace(s[lparen+1 : rparen])
+		}
+		if comm, cErr := os.ReadFile(filepath.Join("/proc", ent.Name(), "comm")); cErr == nil && strings.TrimSpace(string(comm)) != "" {
+			exe = strings.TrimSpace(string(comm))
+		}
+		nodes[pid] = ProcessTreeNode{PID: pid, PPID: ppid, ExeName: exe}
+	}
+	return nodes
+}
+
 // DetectExternalPacketDesyncTool is a Windows-specific WinDivert probe (empty on Linux).
 func DetectExternalPacketDesyncTool() string {
 	return ""
 }
 
-// ShouldAutoPatchAntigravity enables Antigravity language_server binary patching on Linux.
+// ShouldAutoPatchAntigravity is false in v3.0 to prevent routine binary modification unless explicitly requested.
 func ShouldAutoPatchAntigravity() bool {
-	return true
+	return false
 }
 
 // ResignPatchedBinary is a no-op on Linux (ad-hoc codesigning is macOS-specific).
