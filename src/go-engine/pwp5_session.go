@@ -24,7 +24,7 @@ const (
 	PWP5MaxControlQueueFrames    = 128     // hard anti-OOM/DoS ceiling on PrioControl lane
 	PWP5MaxOutOfOrderFrames      = 512
 	PWP5MaxOutOfOrderBytes       = 2 << 20
-	PWP5DefaultInitialRTO        = 180 * time.Millisecond
+	PWP5DefaultInitialRTO        = 600 * time.Millisecond
 )
 
 var (
@@ -407,6 +407,7 @@ type pwp5Reliability struct {
 	rxContiguous     uint64
 	rxOutOfOrder     map[uint64]PWP5Frame
 	rxOutOfOrderByte int
+	rxGapSince       time.Time
 	rto              time.Duration
 	srtt             time.Duration
 	rttvar           time.Duration
@@ -415,6 +416,7 @@ type pwp5Reliability struct {
 	retransTotal     uint64
 	fastQueue        []uint64
 	rxDirtyAck       bool
+	rxDirtySince     time.Time
 	notFull          chan struct{}
 }
 
@@ -512,6 +514,7 @@ func (re *pwp5Reliability) PrepareOutbound(f PWP5Frame, now time.Time) PWP5Frame
 	f.AckBase = re.rxContiguous
 	f.SackMask = re.computeSackMaskLocked()
 	re.rxDirtyAck = false
+	re.rxDirtySince = time.Time{}
 
 	if pwp5IsReliableType(f.Type) {
 		seq := re.nextTxSeq
@@ -538,6 +541,7 @@ func (re *pwp5Reliability) StampAckState(f PWP5Frame) PWP5Frame {
 	f.AckBase = re.rxContiguous
 	f.SackMask = re.computeSackMaskLocked()
 	re.rxDirtyAck = false
+	re.rxDirtySince = time.Time{}
 	return f
 }
 
@@ -546,7 +550,29 @@ func (re *pwp5Reliability) AckState() (ackBase uint64, sackMask uint64, hadPendi
 	defer re.mu.Unlock()
 	had := re.rxDirtyAck
 	re.rxDirtyAck = false
+	re.rxDirtySince = time.Time{}
 	return re.rxContiguous, re.computeSackMaskLocked(), had
+}
+
+func (re *pwp5Reliability) PendingAckAge(now time.Time) (age time.Duration, hasGap bool, dirty bool) {
+	re.mu.Lock()
+	defer re.mu.Unlock()
+	if !re.rxDirtyAck {
+		return 0, len(re.rxOutOfOrder) > 0, false
+	}
+	if !re.rxDirtySince.IsZero() && now.After(re.rxDirtySince) {
+		age = now.Sub(re.rxDirtySince)
+	}
+	return age, len(re.rxOutOfOrder) > 0, true
+}
+
+func (re *pwp5Reliability) OutOfOrderGapAge(now time.Time) time.Duration {
+	re.mu.Lock()
+	defer re.mu.Unlock()
+	if len(re.rxOutOfOrder) == 0 || re.rxGapSince.IsZero() || now.Before(re.rxGapSince) {
+		return 0
+	}
+	return now.Sub(re.rxGapSince)
 }
 
 func (re *pwp5Reliability) computeSackMaskLocked() uint64 {
@@ -623,7 +649,7 @@ func (re *pwp5Reliability) ProcessPeerAckAt(peerAckBase, peerSackMask uint64, no
 			continue
 		}
 
-		if highestAcked > seq && highestAcked-seq >= 3 && !ent.fastRetrans {
+		if highestAcked > seq && highestAcked-seq >= 6 && !ent.fastRetrans {
 			ent.fastRetrans = true
 			re.fastQueue = append(re.fastQueue, seq)
 		}
@@ -648,15 +674,15 @@ func (re *pwp5Reliability) updateRTTLocked(rtt time.Duration) {
 		re.srtt = (7*re.srtt + rtt) / 8
 	}
 	margin := 4 * re.rttvar
-	if margin < 20*time.Millisecond {
-		margin = 20 * time.Millisecond
+	if margin < 150*time.Millisecond {
+		margin = 150 * time.Millisecond
 	}
 	rto := re.srtt + margin
-	if rto < 40*time.Millisecond {
-		rto = 40 * time.Millisecond
+	if rto < 250*time.Millisecond {
+		rto = 250 * time.Millisecond
 	}
-	if rto > 1500*time.Millisecond {
-		rto = 1500 * time.Millisecond
+	if rto > 2500*time.Millisecond {
+		rto = 2500 * time.Millisecond
 	}
 	re.rto = rto
 }
@@ -671,6 +697,9 @@ func (re *pwp5Reliability) OnReceiveAt(f PWP5Frame, now time.Time) (ready []PWP5
 	re.mu.Lock()
 	defer re.mu.Unlock()
 
+	if !re.rxDirtyAck {
+		re.rxDirtySince = now
+	}
 	re.rxDirtyAck = true
 	if f.ReliableSeq <= re.rxContiguous {
 		return nil, ackedBytes, rttSample, lossRate
@@ -695,6 +724,11 @@ func (re *pwp5Reliability) OnReceiveAt(f PWP5Frame, now time.Time) (ready []PWP5
 			re.rxContiguous++
 			ready = append(ready, next)
 		}
+		if len(re.rxOutOfOrder) == 0 {
+			re.rxGapSince = time.Time{}
+		} else {
+			re.rxGapSince = now
+		}
 		return ready, ackedBytes, rttSample, lossRate
 	}
 
@@ -702,6 +736,9 @@ func (re *pwp5Reliability) OnReceiveAt(f PWP5Frame, now time.Time) (ready []PWP5
 	if len(re.rxOutOfOrder) < PWP5MaxOutOfOrderFrames && re.rxOutOfOrderByte+fp <= PWP5MaxOutOfOrderBytes {
 		re.rxOutOfOrder[f.ReliableSeq] = f
 		re.rxOutOfOrderByte += fp
+		if re.rxGapSince.IsZero() {
+			re.rxGapSince = now
+		}
 	}
 	return nil, ackedBytes, rttSample, lossRate
 }
@@ -1574,6 +1611,8 @@ func (s *PWP5Session) maintenanceLoop() {
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
 
+	var lastGapMigrateAt time.Time
+
 	for {
 		select {
 		case <-s.ctx.Done():
@@ -1585,13 +1624,28 @@ func (s *PWP5Session) maintenanceLoop() {
 			if c == nil {
 				continue
 			}
-			if !c.IsReliableStream() {
+			reliable := c.IsReliableStream()
+			if !reliable {
 				due := s.reliability.CollectDueRetransmissions(now)
 				for _, f := range due {
 					_ = s.enqueueFrame(f, true, false)
 				}
-			}
-			if _, _, dirty := s.reliability.AckState(); dirty {
+				// Self-heal missing S2C frames even against v3.0.0 servers whose Hydra-16 carrier
+				// did not run server-side RTO retransmission: PWP5FrameMigrate prompts immediate
+				// replay of only the peer's unacked frames (AckBase/SackMask are stamped on send).
+				if !s.cfg.IsServer {
+					if gapAge := s.reliability.OutOfOrderGapAge(now); gapAge >= 1200*time.Millisecond &&
+						(lastGapMigrateAt.IsZero() || now.Sub(lastGapMigrateAt) >= 1500*time.Millisecond) {
+						lastGapMigrateAt = now
+						_ = s.enqueueFrame(PWP5Frame{Type: PWP5FrameMigrate}, false, false)
+					}
+				}
+				ackAge, hasGap, dirty := s.reliability.PendingAckAge(now)
+				if dirty && (hasGap || ackAge >= 120*time.Millisecond) {
+					_, _, _ = s.reliability.AckState()
+					_ = s.enqueueFrame(PWP5Frame{Type: PWP5FrameAckOnly}, false, false)
+				}
+			} else if _, _, dirty := s.reliability.AckState(); dirty {
 				_ = s.enqueueFrame(PWP5Frame{Type: PWP5FrameAckOnly}, false, false)
 			}
 		}

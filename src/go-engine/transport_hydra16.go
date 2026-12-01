@@ -30,12 +30,14 @@ const (
 	Hydra16HandshakePath         = "/api/v5/c/handshake"
 	Hydra16DefaultPath           = "/api/v5/c/sync"
 	Hydra16StreamPath            = "/api/v5/c/stream"
-	Hydra16CookieName            = "_px_c"
-	Hydra16MaxSyncWireBytes      = 11500
-	Hydra16DefaultSyncWireBytes  = 8192
-	Hydra16MaxWorkers            = 3
-	Hydra16DefaultWorkers        = 2
-	Hydra16DefaultCanaryInterval = 5 * time.Minute
+	Hydra16CookieName                = "_px_c"
+	Hydra16MaxSyncWireBytes          = 11500
+	Hydra16DefaultSyncWireBytes      = 9216
+	Hydra16MaxWorkers                = 6
+	Hydra16DefaultWorkers            = 4
+	Hydra16ClientMaxTxQueueBytes     = 24 * 1024
+	Hydra16ClientMaxUnclampedTxBytes = 128 * 1024
+	Hydra16DefaultCanaryInterval     = 5 * time.Minute
 
 	hydra16OpHandshake byte = 1
 	hydra16OpSync      byte = 2
@@ -150,12 +152,14 @@ type Hydra16ClientCarrier struct {
 	h2ALPNUnsupported atomic.Bool
 	unclampedMode     atomic.Bool
 
-	rxCh         chan []byte
-	txMu         sync.Mutex
-	txQueue      [][]byte
-	txQueueBytes int
-	txWake       chan struct{}
-	txSeq        atomic.Uint64
+	rxCh             chan []byte
+	txMu             sync.Mutex
+	txQueue          [][]byte
+	txQueueBytes     int
+	txWake           chan struct{}
+	txDrained        chan struct{}
+	txSeq            atomic.Uint64
+	hotDownlinkUntil atomic.Int64
 
 	requestsSent    atomic.Int64
 	txFramesSent    atomic.Int64
@@ -297,6 +301,10 @@ func hostOnlyWithoutPort(hostport string) string {
 func newHydra16CarrierBase(cfg Hydra16ClientConfig, keys PWP5HTTPCodecKeys) *Hydra16ClientCarrier {
 	ncfg, scheme, baseHost, baseURL, dialAddrs, pinDigest := normalizeHydra16Config(cfg)
 	ctx, cancel := context.WithCancel(context.Background())
+	wakeBuf := ncfg.Workers * 2
+	if wakeBuf < 8 {
+		wakeBuf = 8
+	}
 	c := &Hydra16ClientCarrier{
 		cfg:        ncfg,
 		scheme:     scheme,
@@ -310,7 +318,8 @@ func newHydra16CarrierBase(cfg Hydra16ClientConfig, keys PWP5HTTPCodecKeys) *Hyd
 		workers:    ncfg.Workers,
 		syncBudget: ncfg.SyncMaxWireBytes,
 		rxCh:       make(chan []byte, 512),
-		txWake:     make(chan struct{}, 4),
+		txWake:     make(chan struct{}, wakeBuf),
+		txDrained:  make(chan struct{}, 1),
 		ctx:        ctx,
 		cancel:     cancel,
 	}
@@ -423,7 +432,7 @@ func (c *Hydra16ClientCarrier) buildHTTP1Client(forceHTTP1ALPN bool, disableKeep
 	if disableKeepAlives {
 		maxIdle = -1
 		maxIdlePerHost = -1
-		maxConnsPerHost = 8
+		maxConnsPerHost = 12
 		idleTimeout = 0
 		respHdrTimeout = 6 * time.Second
 		clientTimeout = 10 * time.Second
@@ -671,7 +680,33 @@ func (c *Hydra16ClientCarrier) decorateRequest(req *http.Request, cookieVal stri
 }
 
 func (c *Hydra16ClientCarrier) Name() string           { return "hydra-16" }
-func (c *Hydra16ClientCarrier) IsReliableStream() bool { return true }
+func (c *Hydra16ClientCarrier) IsReliableStream() bool { return false }
+
+func (c *Hydra16ClientCarrier) wakeWorkers(n int) {
+	if n < 1 {
+		n = 1
+	}
+	for i := 0; i < n; i++ {
+		select {
+		case c.txWake <- struct{}{}:
+		default:
+			return
+		}
+	}
+}
+
+func (c *Hydra16ClientCarrier) extendHotDownlink(d time.Duration) {
+	until := time.Now().Add(d).UnixNano()
+	for {
+		cur := c.hotDownlinkUntil.Load()
+		if cur >= until {
+			return
+		}
+		if c.hotDownlinkUntil.CompareAndSwap(cur, until) {
+			return
+		}
+	}
+}
 
 // SetUnclampedStreamMode switches live traffic between sub-11.5KB H1 sync (<14.5KB/req) and unclamped /api/v5/c/stream (H2 ALPN).
 func (c *Hydra16ClientCarrier) SetUnclampedStreamMode(enabled bool) {
@@ -700,7 +735,8 @@ func (c *Hydra16ClientCarrier) ProbeAndMaybeUpgrade(ctx context.Context) error {
 
 func (c *Hydra16ClientCarrier) canaryLoop() {
 	defer c.wg.Done()
-	timer := time.NewTimer(5 * time.Second)
+	initialWait := minDurationHydra(30*time.Second, c.cfg.CanaryInterval)
+	timer := time.NewTimer(initialWait)
 	defer timer.Stop()
 	for {
 		select {
@@ -734,26 +770,35 @@ func (c *Hydra16ClientCarrier) SendFrameRecord(ctx context.Context, plainFrame [
 	cp := make([]byte, len(plainFrame))
 	copy(cp, plainFrame)
 	for {
+		maxQ := Hydra16ClientMaxTxQueueBytes
+		if c.unclampedMode.Load() {
+			maxQ = Hydra16ClientMaxUnclampedTxBytes
+		}
 		c.txMu.Lock()
 		if c.ctx.Err() != nil {
 			c.txMu.Unlock()
 			return io.ErrClosedPipe
 		}
-		if c.txQueueBytes+len(cp) <= 2<<20 || len(c.txQueue) == 0 {
+		if c.txQueueBytes+len(cp) <= maxQ || len(c.txQueue) == 0 {
 			c.txQueue = append(c.txQueue, cp)
 			c.txQueueBytes += len(cp)
 			c.txMu.Unlock()
-			signalPWP5NonBlocking(c.txWake)
+			c.wakeWorkers(1)
 			return nil
 		}
 		c.txMu.Unlock()
 
+		timer := time.NewTimer(15 * time.Millisecond)
 		select {
 		case <-c.ctx.Done():
+			timer.Stop()
 			return io.ErrClosedPipe
 		case <-ctx.Done():
+			timer.Stop()
 			return ctx.Err()
-		case <-time.After(4 * time.Millisecond):
+		case <-c.txDrained:
+			timer.Stop()
+		case <-timer.C:
 		}
 	}
 }
@@ -771,8 +816,8 @@ func (c *Hydra16ClientCarrier) RecvFrameRecord(ctx context.Context) ([]byte, err
 
 func (c *Hydra16ClientCarrier) popTX(budget int) ([][]byte, bool) {
 	c.txMu.Lock()
-	defer c.txMu.Unlock()
 	if len(c.txQueue) == 0 {
+		c.txMu.Unlock()
 		return nil, false
 	}
 	var taken [][]byte
@@ -797,6 +842,8 @@ func (c *Hydra16ClientCarrier) popTX(budget int) ([][]byte, bool) {
 		copy(rem, c.txQueue[cut:])
 		c.txQueue = rem
 	}
+	c.txMu.Unlock()
+	signalPWP5NonBlocking(c.txDrained)
 	return taken, hasMore
 }
 
@@ -812,7 +859,7 @@ func (c *Hydra16ClientCarrier) prependTX(frames [][]byte) {
 	c.txQueue = append(frames, c.txQueue...)
 	c.txQueueBytes += added
 	c.txMu.Unlock()
-	signalPWP5NonBlocking(c.txWake)
+	c.wakeWorkers(1)
 }
 
 func (c *Hydra16ClientCarrier) pushRX(frame []byte) bool {
@@ -830,6 +877,7 @@ func (c *Hydra16ClientCarrier) workerLoop(workerID int) {
 	defer c.wg.Done()
 	backoff := 20 * time.Millisecond
 	idleStreak := 0
+	emptyStreak := 0
 
 	for {
 		if c.ctx.Err() != nil {
@@ -844,17 +892,20 @@ func (c *Hydra16ClientCarrier) workerLoop(workerID int) {
 		frames, hasMore := c.popTX(budget)
 		if len(frames) == 0 {
 			if workerID > 0 {
-				select {
-				case <-c.ctx.Done():
-					return
-				case <-c.txWake:
-					continue
+				isHot := time.Now().UnixNano() < c.hotDownlinkUntil.Load()
+				if !isHot || emptyStreak > 0 {
+					select {
+					case <-c.ctx.Done():
+						return
+					case <-c.txWake:
+						emptyStreak = 0
+						continue
+					}
 				}
-			}
-			// Worker 0 handles background downlink polling; back off smoothly up to 500ms while idle
-			// and wake immediately on any outbound frame via txWake.
-			if idleStreak > 3 {
-				timer := time.NewTimer(minDurationHydra(time.Duration(idleStreak-3)*25*time.Millisecond, 500*time.Millisecond))
+			} else if idleStreak > 2 {
+				// Worker 0 handles background downlink polling; back off smoothly up to 350ms while idle
+				// and wake immediately on any outbound frame via txWake.
+				timer := time.NewTimer(minDurationHydra(time.Duration(idleStreak-2)*25*time.Millisecond, 350*time.Millisecond))
 				select {
 				case <-c.ctx.Done():
 					timer.Stop()
@@ -862,21 +913,26 @@ func (c *Hydra16ClientCarrier) workerLoop(workerID int) {
 				case <-c.txWake:
 					timer.Stop()
 					idleStreak = 0
+					emptyStreak = 0
 					continue
 				case <-timer.C:
 				}
 			}
 		} else {
 			idleStreak = 0
+			emptyStreak = 0
+			if hasMore {
+				c.wakeWorkers(c.workers)
+			}
 		}
 
-		rxCount, err := c.exchangeOnce(frames, budget, unclamped)
+		rxCount, retryFrames, err := c.exchangeOnce(frames, budget, unclamped)
 		if err != nil {
 			if c.ctx.Err() != nil {
 				return
 			}
-			if len(frames) > 0 {
-				c.prependTX(frames)
+			if len(retryFrames) > 0 && !errors.Is(err, io.EOF) {
+				c.prependTX(retryFrames)
 			}
 			if errors.Is(err, io.EOF) {
 				go func() {
@@ -886,6 +942,10 @@ func (c *Hydra16ClientCarrier) workerLoop(workerID int) {
 			}
 			c.advanceDialAddr()
 			errs := c.consecutiveErrs.Add(1)
+			if unclamped && errs >= 2 {
+				// TSPU may have re-clamped this network; drop immediately back to safe sub-16KB fresh-TCP mode.
+				c.SetUnclampedStreamMode(false)
+			}
 			if errs >= 6 {
 				// Trigger carrier shutdown so PWP5Session fails over cleanly without stream EOF.
 				go func() {
@@ -907,18 +967,26 @@ func (c *Hydra16ClientCarrier) workerLoop(workerID int) {
 		c.consecutiveErrs.Store(0)
 		backoff = 20 * time.Millisecond
 
-		if len(frames) > 0 || rxCount > 0 {
+		if rxCount > 0 {
 			idleStreak = 0
-			if hasMore || rxCount > 0 {
-				signalPWP5NonBlocking(c.txWake)
+			emptyStreak = 0
+			c.extendHotDownlink(1500 * time.Millisecond)
+			c.wakeWorkers(c.workers)
+		} else if len(frames) > 0 {
+			idleStreak = 0
+			emptyStreak = 0
+			c.extendHotDownlink(600 * time.Millisecond)
+			if hasMore {
+				c.wakeWorkers(c.workers)
 			}
 		} else {
 			idleStreak++
+			emptyStreak++
 		}
 	}
 }
 
-func (c *Hydra16ClientCarrier) exchangeOnce(frames [][]byte, budget int, unclamped bool) (int, error) {
+func (c *Hydra16ClientCarrier) exchangeOnce(frames [][]byte, budget int, unclamped bool) (int, [][]byte, error) {
 	op := hydra16OpSync
 	path := c.syncPath
 	maxRespBytes := uint32(budget)
@@ -930,7 +998,7 @@ func (c *Hydra16ClientCarrier) exchangeOnce(frames [][]byte, budget int, unclamp
 
 	cookieVal, nonce, err := SealHydra16Cookie(c.keys, op, maxRespBytes, time.Now())
 	if err != nil {
-		return 0, err
+		return 0, frames, err
 	}
 
 	var reqBody []byte
@@ -944,10 +1012,11 @@ func (c *Hydra16ClientCarrier) exchangeOnce(frames [][]byte, budget int, unclamp
 			budget,
 		)
 		if sErr != nil {
-			return 0, sErr
+			return 0, frames, sErr
 		}
 		if count < len(frames) {
 			c.prependTX(frames[count:])
+			frames = frames[:count]
 		}
 		reqBody = wireBody
 		c.txFramesSent.Add(int64(count))
@@ -966,7 +1035,7 @@ func (c *Hydra16ClientCarrier) exchangeOnce(frames [][]byte, budget int, unclamp
 	}
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, c.baseURL+path, bodyReader)
 	if err != nil {
-		return 0, err
+		return 0, frames, err
 	}
 	c.decorateRequest(req, cookieVal)
 	if !unclamped {
@@ -997,7 +1066,7 @@ func (c *Hydra16ClientCarrier) exchangeOnce(frames [][]byte, budget int, unclamp
 		}
 	}
 	if err != nil {
-		return 0, err
+		return 0, frames, err
 	}
 
 	maxRead := int64(256*1024 + 1)
@@ -1012,34 +1081,34 @@ func (c *Hydra16ClientCarrier) exchangeOnce(frames [][]byte, budget int, unclamp
 	c.requestsSent.Add(1)
 
 	if readErr != nil {
-		return 0, readErr
+		return 0, frames, readErr
 	}
 	if resp.StatusCode == http.StatusGone {
-		return 0, io.EOF
+		return 0, nil, io.EOF
 	}
 	if resp.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("hydra16 http %d", resp.StatusCode)
+		return 0, frames, fmt.Errorf("hydra16 http %d", resp.StatusCode)
 	}
 
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
 	if strings.Contains(ct, "text/html") {
-		return 0, errors.New("hydra16 rejected as decoy html")
+		return 0, frames, errors.New("hydra16 rejected as decoy html")
 	}
 	if len(respBody) == 0 {
-		return 0, nil
+		return 0, nil, nil
 	}
 
 	rxFrames, err := OpenPWP5HTTPBody(c.keys.S2CHeaderMaskKey, c.keys.S2CDataKey, nonce, respBody)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	for _, f := range rxFrames {
 		if !c.pushRX(f) {
-			return len(rxFrames), io.EOF
+			return len(rxFrames), nil, io.EOF
 		}
 	}
 	c.rxFramesRecv.Add(int64(len(rxFrames)))
-	return len(rxFrames), nil
+	return len(rxFrames), nil, nil
 }
 
 func (c *Hydra16ClientCarrier) closeTransportsOnly() {

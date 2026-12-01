@@ -42,9 +42,13 @@ const (
 	PWP4RekeyFrameThreshold = uint64(1 << 28)
 	PWP4RekeyByteThreshold  = uint64(4 * 1024 * 1024 * 1024)
 	wsVerifiedCacheTTL      = 10 * time.Minute
+	cf16KBClampedTTL        = 10 * time.Minute
 )
 
 var defaultCloudflareAnycastFallbackIPs = []string{
+	"188.114.96.3",
+	"188.114.97.7",
+	"188.114.99.1",
 	"104.18.2.2",
 	"141.101.90.96",
 	"162.159.192.1",
@@ -55,9 +59,6 @@ var defaultCloudflareAnycastFallbackIPs = []string{
 	"104.24.1.1",
 	"104.26.1.1",
 	"172.66.1.1",
-	"188.114.99.1",
-	"188.114.97.7",
-	"188.114.96.3",
 	"162.159.135.42",
 	"104.17.175.85",
 }
@@ -528,9 +529,11 @@ type MuxManager struct {
 
 	// Optional hook to customize dialing in unit tests without live network.
 	dialNodeOverride          func(ctx context.Context, node NodeConfig, forcePWP3 bool) (*ClientMuxSession, string, error)
+	pwp5FallbackOverride      func(ctx context.Context, role, targetHost string, targetPort int, initialData []byte) (net.Conn, string, error)
 	wsAntiFreezeProbeOverride func(*ClientMuxSession) error
 	wsFallbackIPsOverride     []string
 	wsVerifiedIPs             map[string]wsCleanEndpoint
+	cf16KBClamped             map[string]time.Time
 
 	wakeMu           sync.Mutex
 	lastWakeAt       time.Time
@@ -580,6 +583,7 @@ func NewMuxManager(cfg *EngineConfig, resolver *DohResolver) *MuxManager {
 		sessions:         make(map[string]*ClientMuxSession),
 		nodeStatuses:     make(map[string]NodeProbeStatus),
 		wsVerifiedIPs:    make(map[string]wsCleanEndpoint),
+		cf16KBClamped:    make(map[string]time.Time),
 		selector:         sel,
 		mediaPool:        NewMediaSessionPool(),
 		activeProto:      "PWP-4",
@@ -705,19 +709,46 @@ func (m *MuxManager) UpdateConfig(cfg *EngineConfig) {
 }
 
 // WarmConnect initializes the primary session and pre-warms standby.
+// On dual-capable nodes (full-duplex WS/PWP-4 + Hydra-16), full-duplex WS/PWP-4 is preferred first
+// so unclamped ISPs get full line speed and low ping; Hydra-16 activates automatically on 16KB TSPU clamping.
 func (m *MuxManager) WarmConnect(ctx context.Context) error {
 	m.mu.Lock()
 	cfg := m.cfg
 	override := m.dialNodeOverride
 	m.mu.Unlock()
-	if override == nil && hasPWP5Configured(cfg) {
-		if _, _, err := m.getOrConnectPWP5Session(ctx, "ai"); err == nil {
+
+	if override == nil && m.shouldPreferPWP5Primary(cfg) {
+		allowHydra := m.isNetwork16KBClamped(m.currentNetFingerprint()) || !hasLegacyMuxConfigured(cfg)
+		if _, _, err := m.getOrConnectPWP5SessionWithMode(ctx, "ai", allowHydra); err == nil {
 			return nil
 		}
 	}
-	_, err := m.getOrConnectRole(ctx, "ai")
-	if err == nil && !m.isStopped() {
-		go m.ensureStandby(context.Background())
+
+	wsCtx := ctx
+	var wsCancel context.CancelFunc
+	if override == nil && hasPWP5Configured(cfg) {
+		if dl, ok := ctx.Deadline(); !ok || time.Until(dl) > 10*time.Second {
+			wsCtx, wsCancel = context.WithTimeout(ctx, 10*time.Second)
+		}
+	}
+	_, err := m.getOrConnectRole(wsCtx, "ai")
+	if wsCancel != nil {
+		wsCancel()
+	}
+	if err == nil {
+		if !m.isStopped() {
+			go m.ensureStandby(context.Background())
+		}
+		return nil
+	}
+
+	if override == nil && hasPWP5Configured(cfg) && !errors.Is(err, ErrLicenseRejected) && !errors.Is(ctx.Err(), context.Canceled) {
+		m.markNetwork16KBClamped(m.currentNetFingerprint(), err.Error())
+		fbCtx, fbCancel := m.deriveHydraFallbackContext(ctx)
+		defer fbCancel()
+		if _, _, p5Err := m.getOrConnectPWP5SessionWithMode(fbCtx, "ai", true); p5Err == nil {
+			return nil
+		}
 	}
 	return err
 }
@@ -728,7 +759,7 @@ func (m *MuxManager) OpenStream(ctx context.Context, role, targetHost string, ta
 	return m.openMuxClientStream(ctx, role, targetHost, targetPort, nil)
 }
 
-// SupportsPWP5ZeroRTT reports whether PWP-5 transport is active or configured without test overrides.
+// SupportsPWP5ZeroRTT reports whether PWP-5 transport is active or selected as primary carrier.
 func (m *MuxManager) SupportsPWP5ZeroRTT() bool {
 	if m == nil {
 		return false
@@ -740,7 +771,20 @@ func (m *MuxManager) SupportsPWP5ZeroRTT() bool {
 	cfg := m.cfg
 	override := m.dialNodeOverride
 	m.mu.Unlock()
-	return override == nil && hasPWP5Configured(cfg)
+	return override == nil && m.shouldPreferPWP5Primary(cfg)
+}
+
+func (m *MuxManager) deriveHydraFallbackContext(parent context.Context) (context.Context, context.CancelFunc) {
+	if parent != nil && parent.Err() == nil {
+		if dl, ok := parent.Deadline(); !ok || time.Until(dl) >= 5*time.Second {
+			return parent, func() {}
+		}
+	}
+	base := m.stopCtx
+	if base == nil {
+		base = context.Background()
+	}
+	return context.WithTimeout(base, 10*time.Second)
 }
 
 func openLegacyStreamWithInitialData(sess *ClientMuxSession, targetHost string, targetPort int, initialData []byte, timeout time.Duration) (*ClientMuxStream, error) {
@@ -759,16 +803,62 @@ func openLegacyStreamWithInitialData(sess *ClientMuxSession, targetHost string, 
 
 // OpenStreamWithPayload opens a 0-RTT proxied stream carrying optional initialData inside SYN,
 // preserving initialData locally until SynAck so standby failover or carrier migration can replay it losslessly.
-// In PWP-5 sessions (Step 2C), this returns *PWP5Stream; otherwise *ClientMuxStream (both implement net.Conn).
+// On dual-capable nodes, unclamped ISPs use full-duplex PWP-4/WS with automatic Hydra-16 fallback on 16KB TSPU clamping.
 func (m *MuxManager) OpenStreamWithPayload(ctx context.Context, role, targetHost string, targetPort int, initialData []byte) (net.Conn, string, error) {
-	if conn, nodeUsed, _, handled := m.openPWP5StreamIfEnabled(ctx, role, targetHost, targetPort, initialData); handled && conn != nil {
-		return conn, nodeUsed, nil
+	m.mu.Lock()
+	cfg := m.cfg
+	override := m.dialNodeOverride
+	pwp5Override := m.pwp5FallbackOverride
+	m.mu.Unlock()
+
+	preferPWP5 := m.shouldPreferPWP5Primary(cfg)
+	if preferPWP5 {
+		if pwp5Override != nil {
+			if conn, nodeUsed, pErr := pwp5Override(ctx, role, targetHost, targetPort, initialData); pErr == nil && conn != nil {
+				return conn, nodeUsed, nil
+			}
+		} else if override == nil {
+			allowHydra := m.ActivePWP5SessionOnlyCheck() || m.isNetwork16KBClamped(m.currentNetFingerprint()) || !hasLegacyMuxConfigured(cfg)
+			if conn, nodeUsed, _, handled := m.openPWP5StreamIfEnabled(ctx, role, targetHost, targetPort, initialData, allowHydra); handled && conn != nil {
+				return conn, nodeUsed, nil
+			}
+		}
 	}
-	st, nodeUsed, err := m.openMuxClientStream(ctx, role, targetHost, targetPort, initialData)
-	if err != nil || st == nil {
-		return nil, nodeUsed, err
+
+	canFallbackHydra := hasPWP5Configured(cfg) && (override == nil || pwp5Override != nil)
+	wsCtx := ctx
+	var wsCancel context.CancelFunc
+	if canFallbackHydra && !m.hasLiveAISession() {
+		if dl, ok := ctx.Deadline(); !ok || time.Until(dl) > 10*time.Second {
+			wsCtx, wsCancel = context.WithTimeout(ctx, 10*time.Second)
+		}
 	}
-	return st, nodeUsed, nil
+	st, nodeUsed, err := m.openMuxClientStream(wsCtx, role, targetHost, targetPort, initialData)
+	if wsCancel != nil {
+		wsCancel()
+	}
+	if err == nil && st != nil {
+		return st, nodeUsed, nil
+	}
+
+	if canFallbackHydra &&
+		!errors.Is(err, ErrLicenseRejected) &&
+		!errors.Is(err, ErrMuxStreamReset) &&
+		!errors.Is(ctx.Err(), context.Canceled) {
+		m.markNetwork16KBClamped(m.currentNetFingerprint(), err.Error())
+		fbCtx, fbCancel := m.deriveHydraFallbackContext(ctx)
+		defer fbCancel()
+		if pwp5Override != nil {
+			if conn, fbNode, pErr := pwp5Override(fbCtx, role, targetHost, targetPort, initialData); pErr == nil && conn != nil {
+				return conn, fbNode, nil
+			}
+		} else if override == nil {
+			if conn, fbNode, _, handled := m.openPWP5StreamIfEnabled(fbCtx, role, targetHost, targetPort, initialData, true); handled && conn != nil {
+				return conn, fbNode, nil
+			}
+		}
+	}
+	return nil, nodeUsed, err
 }
 
 func (m *MuxManager) openMuxClientStream(ctx context.Context, role, targetHost string, targetPort int, initialData []byte) (*ClientMuxStream, string, error) {
@@ -1142,6 +1232,7 @@ func (m *MuxManager) TriggerInstantWake(reason string) (failoverMs int64, err er
 	m.lastPingSess = nil
 	m.lastPingMs = 0
 	m.wsVerifiedIPs = make(map[string]wsCleanEndpoint)
+	m.cf16KBClamped = make(map[string]time.Time)
 	var toClose []*ClientMuxSession
 	for k, s := range m.sessions {
 		if s != nil {
@@ -1169,12 +1260,9 @@ func (m *MuxManager) TriggerInstantWake(reason string) (failoverMs int64, err er
 	}
 	wctx, cancel := context.WithTimeout(baseCtx, 12*time.Second)
 	defer cancel()
-	_, err = m.getOrConnectRole(wctx, "ai")
+	err = m.WarmConnect(wctx)
 	m.lastWakeAt = time.Now()
 	failoverMs = time.Since(start).Milliseconds()
-	if !m.isStopped() {
-		go m.ensureStandby(baseCtx)
-	}
 
 	if cb != nil {
 		cb(reason, failoverMs)
@@ -1374,12 +1462,20 @@ func (m *MuxManager) storeWinningSession(role string, gen uint64, sess *ClientMu
 	}
 	m.lastLicenseErr = ""
 	m.lastConnectErr = ""
+	hasOverride := m.dialNodeOverride != nil
 	m.mu.Unlock()
 	if m.selector != nil {
 		m.selector.NotifyConnected(role, sess.Node())
 	}
 	if strings.EqualFold(role, "media") && m.mediaPool != nil {
 		m.mediaPool.Add(sess)
+	}
+	if role == "ai" && !hasOverride && !m.isStopped() {
+		go func(s *ClientMuxSession) {
+			if rtt, perr := s.Ping(2 * time.Second); perr == nil {
+				m.recordPrimaryPing(s, rtt.Milliseconds())
+			}
+		}(sess)
 	}
 	return sess
 }
@@ -1944,19 +2040,19 @@ func buildCloudflareWSMatrixForEnv(candidates []string, basePort int, baseSNI, b
 	}
 
 	ip0 := pickIP(cleanCands[0], 0)
-	ip1 := pickIP("104.18.2.2", 1)
-	ip2 := pickIP("141.101.90.96", 2)
+	ip1 := pickIP("188.114.96.3", 1)
+	ip2 := pickIP("188.114.97.7", 2)
 	ip3 := pickIP("172.64.155.209", 3)
-	ip4 := pickIP("162.159.192.1", 4)
-	ip5 := pickIP("104.19.192.102", 5)
-	ip6 := pickIP("104.16.248.249", 6)
-	ip7 := pickIP("104.20.1.1", 7)
-	ip8 := pickIP("104.24.1.1", 8)
-	ip9 := pickIP("104.26.1.1", 9)
-	ip10 := pickIP("172.66.1.1", 10)
+	ip4 := pickIP("104.18.2.2", 4)
+	ip5 := pickIP("141.101.90.96", 5)
+	ip6 := pickIP("162.159.192.1", 6)
+	ip7 := pickIP("104.19.192.102", 7)
+	ip8 := pickIP("104.16.248.249", 8)
+	ip9 := pickIP("104.20.1.1", 9)
+	ip10 := pickIP("104.24.1.1", 10)
 	ip11 := pickIP("188.114.99.1", 11)
-	ip12 := pickIP("", 12)
-	ip13 := pickIP("", 13)
+	ip12 := pickIP("104.26.1.1", 12)
+	ip13 := pickIP("172.66.1.1", 13)
 	ip14 := pickIP("", 14)
 	ip15 := pickIP("", 15)
 

@@ -311,6 +311,97 @@ func hasPWP5Configured(cfg *EngineConfig) bool {
 	return false
 }
 
+func hasPhantomTLSConfigured(cfg *EngineConfig) bool {
+	if cfg == nil {
+		return false
+	}
+	for _, vt := range cfg.V5Transports {
+		if strings.EqualFold(vt.Carrier, "phantomtls") && strings.TrimSpace(vt.Endpoint) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func hasLegacyMuxConfigured(cfg *EngineConfig) bool {
+	if cfg == nil {
+		return false
+	}
+	if strings.TrimSpace(cfg.ActiveNode.Host) != "" && cfg.ActiveNode.Mux {
+		return true
+	}
+	for _, n := range cfg.Nodes {
+		if strings.TrimSpace(n.Host) != "" && n.Mux {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *MuxManager) isNetwork16KBClamped(netFP string) bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.cf16KBClamped == nil {
+		return false
+	}
+	markedAt, ok := m.cf16KBClamped[netFP]
+	if !ok {
+		return false
+	}
+	if time.Since(markedAt) > cf16KBClampedTTL {
+		delete(m.cf16KBClamped, netFP)
+		return false
+	}
+	return true
+}
+
+func (m *MuxManager) markNetwork16KBClamped(netFP, reason string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	if m.cf16KBClamped == nil {
+		m.cf16KBClamped = make(map[string]time.Time)
+	}
+	_, already := m.cf16KBClamped[netFP]
+	m.cf16KBClamped[netFP] = time.Now()
+	m.mu.Unlock()
+	if !already {
+		m.PublishXRayEvent(XRayEvent{
+			Kind:    "tspu_16kb_fallback",
+			Carrier: "hydra-16",
+			Detail:  fmt.Sprintf("Full-duplex tunnel unavailable (%s); activating Hydra-16 anti-16KB mode", reason),
+		})
+	}
+}
+
+func (m *MuxManager) ActivePWP5SessionOnlyCheck() bool {
+	s, _ := m.ActivePWP5Session()
+	return s != nil
+}
+
+func (m *MuxManager) shouldPreferPWP5Primary(cfg *EngineConfig) bool {
+	if m == nil || cfg == nil {
+		return false
+	}
+	if s, _ := m.ActivePWP5Session(); s != nil {
+		return true
+	}
+	if !hasPWP5Configured(cfg) {
+		return false
+	}
+	if hasPhantomTLSConfigured(cfg) {
+		return true
+	}
+	if !hasLegacyMuxConfigured(cfg) {
+		return true
+	}
+	return m.isNetwork16KBClamped(m.currentNetFingerprint())
+}
+
 func (m *MuxManager) ActivePWP5Session() (*PWP5Session, string) {
 	if m == nil {
 		return nil, ""
@@ -340,7 +431,7 @@ func (m *MuxManager) closePWP5Session() {
 	}
 }
 
-func (m *MuxManager) openPWP5StreamIfEnabled(ctx context.Context, role, targetHost string, targetPort int, initialData []byte) (net.Conn, string, error, bool) {
+func (m *MuxManager) openPWP5StreamIfEnabled(ctx context.Context, role, targetHost string, targetPort int, initialData []byte, allowHydra16 bool) (net.Conn, string, error, bool) {
 	m.mu.Lock()
 	cfg := m.cfg
 	override := m.dialNodeOverride
@@ -348,7 +439,7 @@ func (m *MuxManager) openPWP5StreamIfEnabled(ctx context.Context, role, targetHo
 	if override != nil || !hasPWP5Configured(cfg) {
 		return nil, "", nil, false
 	}
-	sess, label, err := m.getOrConnectPWP5Session(ctx, role)
+	sess, label, err := m.getOrConnectPWP5SessionWithMode(ctx, role, allowHydra16)
 	if err != nil || sess == nil {
 		// Fall back cleanly to legacy PWP-4/PWP-3 servers when PWP-5 is unreachable.
 		return nil, "", err, false
@@ -408,6 +499,10 @@ func orderHydra16Candidates(candidates []NodeConfig) []NodeConfig {
 }
 
 func (m *MuxManager) getOrConnectPWP5Session(ctx context.Context, role string) (*PWP5Session, string, error) {
+	return m.getOrConnectPWP5SessionWithMode(ctx, role, true)
+}
+
+func (m *MuxManager) getOrConnectPWP5SessionWithMode(ctx context.Context, role string, allowHydra16 bool) (*PWP5Session, string, error) {
 	if s, label := m.ActivePWP5Session(); s != nil {
 		return s, label, nil
 	}
@@ -506,8 +601,8 @@ func (m *MuxManager) getOrConnectPWP5Session(ctx context.Context, role string) (
 		}
 	}
 
-	// Priority 2: Hydra-16 over Orange-Cloud / PWP-5 enabled node.
-	if carrier == nil {
+	// Priority 2: Hydra-16 over Orange-Cloud / PWP-5 enabled node (activated on 16KB clamping or Hydra-only configs).
+	if carrier == nil && allowHydra16 {
 		for _, n := range orderHydra16Candidates(candidates) {
 			if !n.PWP5 && strings.TrimSpace(n.Hydra16) == "" {
 				continue
@@ -539,6 +634,55 @@ func (m *MuxManager) getOrConnectPWP5Session(ctx context.Context, role string) (
 			}
 			isDomain := net.ParseIP(strings.TrimSpace(n.Host)) == nil
 			requirePin := len(cfg.PinnedSPKI) > 0 && !insecure && rootCAs == nil && !isDomain && !isWSHost(n)
+			var canaryFn func(context.Context) error
+			if isWSHost(n) && n.Mux && !insecure && rootCAs == nil {
+				probeNode := n
+				probeSNI := sni
+				probePort := port
+				probeUTLS := utlsProf
+				probePins := append([]string(nil), cfg.PinnedSPKI...)
+				probeAnycast := append([]string(nil), anycast...)
+				canaryFn = func(pCtx context.Context) error {
+					var probeIP string
+					m.pwp5Mu.Lock()
+					h := m.pwp5Hydra
+					m.pwp5Mu.Unlock()
+					if h != nil {
+						probeIP = hostOnlyWithoutPort(h.Stats().ActiveAnycastIP)
+					}
+					if probeIP == "" && len(probeAnycast) > 0 {
+						probeIP = hostOnlyWithoutPort(probeAnycast[0])
+					}
+					if probeIP == "" {
+						return errors.New("no anycast ip for canary probe")
+					}
+					tgt := wsDialTarget{
+						ip:          probeIP,
+						port:        probePort,
+						sni:         probeSNI,
+						utlsProfile: probeUTLS,
+						dpiProfile:  DPIProfileStandardSplit,
+						enableSplit: probeNode.Frag,
+						label:       "hydra16-canary",
+					}
+					s, _, perr := m.dialSingleWSTarget(pCtx, probeNode, tgt, uuid, hwid, insecure, probePins, rootCAs, func(cs *ClientMuxSession) error {
+						return cs.RunAntiFreezeProbe(2200 * time.Millisecond)
+					})
+					if s != nil {
+						_ = s.Close()
+					}
+					if perr == nil {
+						m.PublishXRayEvent(XRayEvent{
+							Kind:      "canary",
+							Carrier:   "hydra-16",
+							Node:      probeNode.Name,
+							Unclamped: true,
+							Detail:    fmt.Sprintf("36KB canary clean on %s; upgrading Hydra-16 to pooled stream mode", probeIP),
+						})
+					}
+					return perr
+				}
+			}
 			res, err := DialHydra16(dCtx, Hydra16ClientConfig{
 				SNI:              sni,
 				AnycastIPs:       anycast,
@@ -554,6 +698,8 @@ func (m *MuxManager) getOrConnectPWP5Session(ctx context.Context, role string) (
 				RootCAs:          rootCAs,
 				InsecureTestOnly: insecure,
 				Workers:          Hydra16DefaultWorkers,
+				CanaryInterval:   3 * time.Minute,
+				CanaryProbeFunc:  canaryFn,
 				DialControl:      dialCtrl,
 			})
 			cancel()
@@ -578,7 +724,7 @@ func (m *MuxManager) getOrConnectPWP5Session(ctx context.Context, role string) (
 	}
 
 	// Priority 3: Direct /api/v5/mux PWP-5 over TLS 1.3.
-	if carrier == nil {
+	if carrier == nil && allowHydra16 {
 		for _, n := range candidates {
 			if !n.PWP5 || !n.Mux {
 				continue
@@ -753,6 +899,7 @@ func (m *MuxManager) migratePWP5Session(sess *PWP5Session, failed PWP5Carrier, r
 			Pins:             cfg.PinnedSPKI,
 			RootCAs:          rootCAs,
 			InsecureTestOnly: insecure,
+			Workers:          Hydra16DefaultWorkers,
 			DialControl:      dialCtrl,
 		}, sid, ackBase, sackMask, ticket)
 		if err == nil && res != nil && res.Carrier != nil {

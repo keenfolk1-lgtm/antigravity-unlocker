@@ -2,7 +2,7 @@
   <img src="docs/avatar.png" alt="PixelTunnel" width="68" />
 </p>
 
-# PixelTunnel v3.0.0 — Open-Source AI & IDE Unlocker (Antigravity, Cursor, Claude Code, Windsurf)
+# PixelTunnel v3.0.1 — Open-Source AI & IDE Unlocker (Antigravity, Cursor, Claude Code, Windsurf)
 
 [![Release](https://img.shields.io/github/v/release/keenfolk1-lgtm/antigravity-unlocker?label=release&color=2ea44f)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-blue)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
@@ -10,17 +10,17 @@
 [![Website](https://img.shields.io/badge/site-pixelstore.space-111827)](https://pixelstore.space/)
 [![Telegram Channel](https://img.shields.io/badge/Channel-@pixel__antigravity__fix-26A5E4)](https://t.me/pixel_antigravity_fix)
 
-**Open-source cross-platform split-tunneling proxy & region unlocker** for **Windows**, **macOS**, and **Linux**. Fixes `location is not supported`, OAuth2 login, MCP servers, and API timeouts in **Google Antigravity 2.0 / IDE**, **Google AI Studio**, **Cursor**, **Claude Code**, **Gemini CLI**, **Codex CLI**, **Windsurf**, **ChatGPT**, and **Claude** using a native **Chrome uTLS** Go engine, **PWP-5 / Hydra-16** anti-16KB TSPU transport (with automatic **PWP-4 AEAD** fallback), and **Zero-DNS Smart PAC** — without breaking local Russian/CIS sites or conflicting with **Zapret (`winws`)** / **GoodbyeDPI**.
+**Open-source cross-platform split-tunneling proxy & region unlocker** for **Windows**, **macOS**, and **Linux**. Fixes `location is not supported`, OAuth2 login, MCP servers, and API timeouts in **Google Antigravity 2.0 / IDE**, **Google AI Studio**, **Cursor**, **Claude Code**, **Gemini CLI**, **Codex CLI**, **Windsurf**, **ChatGPT**, and **Claude** using a native **Chrome uTLS** Go engine, adaptive **PWP-4 AEAD** full-duplex WebSocket + automatic **PWP-5 / Hydra-16** anti-16KB TSPU fallback, and **Zero-DNS Smart PAC** — without breaking local Russian/CIS sites or conflicting with **Zapret (`winws`)** / **GoodbyeDPI**.
 
-Лёгкий и полностью открытый клиент для **Windows**, **macOS** и **Linux** с точечной маршрутизацией трафика (Smart PAC / Split-Tunneling), нативным движком **Chrome uTLS** и шифрованным мультиплексированным транспортом **PWP-5 / Hydra-16**.
+Лёгкий и полностью открытый клиент для **Windows**, **macOS** и **Linux** с точечной маршрутизацией трафика (Smart PAC / Split-Tunneling), нативным движком **Chrome uTLS** и адаптивным шифрованным транспортом **PWP-4 AEAD** с автоматическим переключением на **PWP-5 / Hydra-16** при 16 КБ ТСПУ-блокировке.
 
 - 📢 **Telegram-канал по обходу (обновления, гайды и помощь)**: [t.me/pixel_antigravity_fix](https://t.me/pixel_antigravity_fix)
 - 🌐 **Официальный сайт / Статус проекта**: [pixelstore.space](https://pixelstore.space/)
 - 💖 **Поддержать бесплатные серверы (Донат)**: [ai.pixelstore.space/donate](https://ai.pixelstore.space/donate)
-- 📦 **Скачать готовый билд**: [GitHub Releases (v3.0.0)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
+- 📦 **Скачать готовый билд**: [GitHub Releases (v3.0.1)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
 
 <p align="center">
-  <img src="docs/ui.png" alt="PixelTunnel v3.0.0 UI — Obsidian Precision + PRISM ASCII" width="760" />
+  <img src="docs/ui.png" alt="PixelTunnel v3.0.1 UI — Obsidian Precision + PRISM ASCII" width="760" />
   <br />
   <sub>Интерфейс PixelTunnel (Obsidian Precision · PRISM ASCII · Windows WPF + встроенное Go uTLS ядро)</sub>
 </p>
@@ -33,6 +33,11 @@
 </table>
 
 ![Схема маршрутизации PixelTunnel](docs/architecture.png)
+
+## Что нового в v3.0.1
+- **Адаптивный выбор транспорта (полнодуплексный PWP-4/WS первым + мгновенный авто-фоллбэк на Hydra-16 при 16 КБ ТСПУ)**: на провайдерах без 16 КБ фриза Cloudflare используется быстрый полнодуплексный `PWP-4/WS` (низкий пинг, полная скорость YouTube/Telegram и пул `mediaPool`); при обнаружении 16 КБ ТСПУ-заморозки (`RunAntiFreezeProbe`) клиент автоматически переключается на `PWP-5 / Hydra-16`, кэширует профиль сети на 10 минут и сбрасывает кэш при смене сети (`Instant Wake`).
+- **Исправлены зависания, скачки пинга и обрывы внутри Hydra-16**: включён SACK/RTO-ретрансмит для HTTP-транспорта (`IsReliableStream() == false`), добавлено самовосстановление пропущенных кадров через `PWP5FrameMigrate`, убрана 2-мегабайтная FIFO-очередь буферблоата (`24 КБ` жёсткий backpressure в приоритетный планировщик `PWP5PriorityScheduler`), отключён шторм 20-мс `AckOnly` HTTP-запросов, а параллельная выгрузка downlink увеличена до 4 активных воркеров (`9 КБ` на кадр) с быстрыми Cloudflare Anycast IP в первой волне и авто-даунгрейдом при сбое канареечного апгрейда.
+- **Мгновенный замер пинга после подключения**: после установки сессии `PWP-4` выполняется немедленный асинхронный `Ping`, чтобы интерфейс сразу показывал реальный пинг без 15-секундного ожидания, а Diagnostics 4.0 тестирует именно активный транспорт (`PWP-4` или `Hydra-16`).
 
 ## Что нового в v3.0.0
 - **Hydra-16 — обход жёсткой 16 КБ ТСПУ-заморозки на Cloudflare CDN**: каждый chunk-запрос (`≤ 8.2 КБ` / до `11.5 КБ` за кадр) отправляется по свежему TCP-соединению (`Connection: close` + TLS 1.3 PSK session resumption) с ротацией по пулу Anycast IP и failover рукопожатия до 5 адресов, исключая накопление счётчика ТСПУ на одном TCP-сокете.

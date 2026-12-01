@@ -693,3 +693,387 @@ func TestLiveHydra16EndToEnd(t *testing.T) {
 		t.Fatalf("expected >=7 Hydra-16 HTTP requests across 64KB+32KB transfers, got %d", stStats.Requests)
 	}
 }
+
+type flakyMemPWP5Carrier struct {
+	name      string
+	reliable  bool
+	txCh      chan []byte
+	rxCh      chan []byte
+	closedCh  chan struct{}
+	closeOnce sync.Once
+	dropOnce  func(raw []byte) bool
+}
+
+func (c *flakyMemPWP5Carrier) Name() string           { return c.name }
+func (c *flakyMemPWP5Carrier) IsReliableStream() bool { return c.reliable }
+func (c *flakyMemPWP5Carrier) Close() error {
+	c.closeOnce.Do(func() { close(c.closedCh) })
+	return nil
+}
+func (c *flakyMemPWP5Carrier) SendFrameRecord(ctx context.Context, raw []byte) error {
+	if c.dropOnce != nil && c.dropOnce(raw) {
+		return nil
+	}
+	cp := append([]byte(nil), raw...)
+	select {
+	case c.txCh <- cp:
+		return nil
+	case <-c.closedCh:
+		return io.ErrClosedPipe
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+func (c *flakyMemPWP5Carrier) RecvFrameRecord(ctx context.Context) ([]byte, error) {
+	select {
+	case b := <-c.rxCh:
+		return b, nil
+	case <-c.closedCh:
+		return nil, io.EOF
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestV301AdaptiveWSFirstAndAutomaticHydra16Fallback(t *testing.T) {
+	makeDualConfig := func() *EngineConfig {
+		cfg := DefaultEngineConfig()
+		cfg.HTTPPort = 0
+		cfg.SOCKSPort = 0
+		cfg.Nodes = []NodeConfig{
+			{
+				Name:    "Cloudflare-CDN-WS",
+				Host:    "ws.pixelstore.space",
+				Port:    443,
+				SNI:     "ws.pixelstore.space",
+				Secret:  "dual-test-secret",
+				TLS:     true,
+				Mux:     true,
+				PWP5:    true,
+				Hydra16: "/api/v5/c/sync",
+				Roles:   []string{"ai", "media"},
+			},
+		}
+		cfg.ActiveNode = cfg.Nodes[0]
+		cfg.RebuildEffectiveRules()
+		return cfg
+	}
+
+	t.Run("clean_ws_preferred_over_hydra16", func(t *testing.T) {
+		cfg := makeDualConfig()
+		mux := NewMuxManager(cfg, nil)
+		defer mux.Close()
+
+		var wsDials atomic.Int32
+		var hydraCalls atomic.Int32
+		var cleanups []func()
+		defer func() {
+			for _, fn := range cleanups {
+				fn()
+			}
+		}()
+
+		mux.mu.Lock()
+		mux.dialNodeOverride = func(ctx context.Context, node NodeConfig, forcePWP3 bool) (*ClientMuxSession, string, error) {
+			wsDials.Add(1)
+			pCli, pSrv := net.Pipe()
+			mat, _ := DerivePWP4KeyMaterial("ws-first-secret", "c1", "s1")
+			cTx, _ := newPWP4Cipher(mat[0:32], mat[64:80])
+			cRx, _ := newPWP4Cipher(mat[32:64], mat[80:96])
+			sRx, _ := newPWP4Cipher(mat[0:32], mat[64:80])
+			sTx, _ := newPWP4Cipher(mat[32:64], mat[80:96])
+			go func() {
+				br := bufio.NewReader(pSrv)
+				for {
+					ft, sid, payload, _, err := sRx.OpenFrame(br, nil)
+					if err != nil {
+						return
+					}
+					switch ft {
+					case FrameSynTCP:
+						f, _ := sTx.SealFrame(FrameSynAck, sid, nil)
+						_, _ = pSrv.Write(f)
+					case FrameData:
+						f, _ := sTx.SealFrame(FrameData, sid, payload)
+						_, _ = pSrv.Write(f)
+					}
+				}
+			}()
+			cleanups = append(cleanups, func() { _ = pSrv.Close() })
+			return NewClientMuxSession(pCli, bufio.NewReader(pCli), &pwp4ClientCodec{rx: cRx, tx: cTx}, node, LicenseMetadata{Proto: "PWP-4", Tier: "paid"}), "HelloChrome_Auto", nil
+		}
+		mux.pwp5FallbackOverride = func(ctx context.Context, role, targetHost string, targetPort int, initialData []byte) (net.Conn, string, error) {
+			hydraCalls.Add(1)
+			return nil, "", errors.New("hydra16 should not be called when full-duplex WS works")
+		}
+		mux.mu.Unlock()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		conn, nodeUsed, err := mux.OpenStreamWithPayload(ctx, "ai", "api.telegram.org", 443, []byte("FAST_WS"))
+		if err != nil {
+			t.Fatalf("OpenStreamWithPayload failed: %v", err)
+		}
+		defer conn.Close()
+		if nodeUsed != "Cloudflare-CDN-WS" || wsDials.Load() != 1 || hydraCalls.Load() != 0 {
+			t.Fatalf("expected full-duplex WS without Hydra-16 fallback: node=%q wsDials=%d hydraCalls=%d", nodeUsed, wsDials.Load(), hydraCalls.Load())
+		}
+		got := make([]byte, len("FAST_WS"))
+		if _, err := io.ReadFull(conn, got); err != nil || string(got) != "FAST_WS" {
+			t.Fatalf("WS stream echo mismatch: got=%q err=%v", string(got), err)
+		}
+	})
+
+	t.Run("16kb_freeze_automatically_activates_hydra16_and_caches_network", func(t *testing.T) {
+		cfg := makeDualConfig()
+		mux := NewMuxManager(cfg, nil)
+		defer mux.Close()
+
+		var wsDials atomic.Int32
+		var hydraCalls atomic.Int32
+
+		mux.mu.Lock()
+		mux.dialNodeOverride = func(ctx context.Context, node NodeConfig, forcePWP3 bool) (*ClientMuxSession, string, error) {
+			wsDials.Add(1)
+			return nil, "", fmt.Errorf("Cloudflare ws: %w", ErrTSPUFreeze16KB)
+		}
+		mux.pwp5FallbackOverride = func(ctx context.Context, role, targetHost string, targetPort int, initialData []byte) (net.Conn, string, error) {
+			hydraCalls.Add(1)
+			c1, c2 := net.Pipe()
+			go func() {
+				defer c2.Close()
+				_, _ = c2.Write(initialData)
+			}()
+			return c1, "Hydra-16:Cloudflare-CDN-WS", nil
+		}
+		mux.mu.Unlock()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+
+		conn1, node1, err := mux.OpenStreamWithPayload(ctx, "ai", "generativelanguage.googleapis.com", 443, []byte("HYDRA_FALLBACK_1"))
+		if err != nil {
+			t.Fatalf("first stream fallback failed: %v", err)
+		}
+		got1 := make([]byte, len("HYDRA_FALLBACK_1"))
+		_, _ = io.ReadFull(conn1, got1)
+		_ = conn1.Close()
+		if node1 != "Hydra-16:Cloudflare-CDN-WS" || string(got1) != "HYDRA_FALLBACK_1" {
+			t.Fatalf("unexpected fallback stream 1: node=%q payload=%q", node1, string(got1))
+		}
+		if !mux.isNetwork16KBClamped(mux.currentNetFingerprint()) {
+			t.Fatal("expected network fingerprint to be cached as 16KB clamped")
+		}
+
+		wsDialsAfterFirst := wsDials.Load()
+		conn2, node2, err := mux.OpenStreamWithPayload(ctx, "media", "youtube.com", 443, []byte("HYDRA_CACHED_2"))
+		if err != nil {
+			t.Fatalf("second stream on clamped network failed: %v", err)
+		}
+		_ = conn2.Close()
+		if node2 != "Hydra-16:Cloudflare-CDN-WS" || wsDials.Load() != wsDialsAfterFirst || hydraCalls.Load() != 2 {
+			t.Fatalf("expected second stream to bypass WS directly into Hydra-16: wsDials=%d->%d hydraCalls=%d", wsDialsAfterFirst, wsDials.Load(), hydraCalls.Load())
+		}
+	})
+}
+
+func TestV301Hydra16UnreliableRetransmitAndSelfHealMigrate(t *testing.T) {
+	// 1. Hydra16ClientCarrier MUST report IsReliableStream() == false so PWP5Session runs SACK RTO retransmit.
+	var zeroKeys PWP5HTTPCodecKeys
+	tmp := newHydra16CarrierBase(Hydra16ClientConfig{SNI: "ws.pixelstore.space", AnycastIPs: []string{"127.0.0.1:443"}}, zeroKeys)
+	if tmp.IsReliableStream() {
+		t.Fatal("Hydra16ClientCarrier.IsReliableStream() must return false to prevent lost-response deadlocks")
+	}
+	tmp.closeTransportsOnly()
+
+	// 2. Simulate an already-deployed v3.0.0 server (IsReliableStream()==true, no server-side RTO)
+	// that drops S2C frame #1 (SynAck) while delivering frame #2 (Data). Client MUST self-heal via PWP5FrameMigrate!
+	c2s := make(chan []byte, 64)
+	s2c := make(chan []byte, 64)
+	var droppedFirstS2C atomic.Bool
+	var clientSentMigrate atomic.Bool
+
+	cliCarrier := &flakyMemPWP5Carrier{
+		name:     "hydra-16",
+		reliable: false,
+		txCh:     c2s,
+		rxCh:     s2c,
+		closedCh: make(chan struct{}),
+		dropOnce: func(raw []byte) bool {
+			if f, err := UnmarshalPWP5Frame(raw); err == nil && f.Type == PWP5FrameMigrate {
+				clientSentMigrate.Store(true)
+			}
+			return false
+		},
+	}
+	srvCarrier := &flakyMemPWP5Carrier{
+		name:     "hydra-16-v300-srv",
+		reliable: true, // simulates already-deployed v3.0.0 VPS without server-side RTO
+		txCh:     s2c,
+		rxCh:     c2s,
+		closedCh: make(chan struct{}),
+		dropOnce: func(raw []byte) bool {
+			if f, err := UnmarshalPWP5Frame(raw); err == nil && f.Type == PWP5FrameSynAck && droppedFirstS2C.CompareAndSwap(false, true) {
+				return true // drop first S2C reliable frame to create rxOutOfOrder gap!
+			}
+			return false
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	cliSess := NewPWP5Session(ctx, cliCarrier, PWP5SessionConfig{SessionID: 0x3011, IsServer: false})
+	srvSess := NewPWP5Session(ctx, srvCarrier, PWP5SessionConfig{SessionID: 0x3011, IsServer: true})
+	defer cliSess.Close()
+	defer srvSess.Close()
+
+	go func() {
+		st, err := srvSess.AcceptStream(ctx)
+		if err != nil {
+			return
+		}
+		defer st.Close()
+		buf := make([]byte, 32)
+		n, err := st.Read(buf)
+		if err == nil && n > 0 {
+			_, _ = st.Write(buf[:n])
+		}
+	}()
+
+	st, err := cliSess.OpenStream(ctx, "example.com:443", []byte("SELF_HEAL_V301"))
+	if err != nil {
+		t.Fatalf("OpenStream failed: %v", err)
+	}
+	defer st.Close()
+
+	got := make([]byte, len("SELF_HEAL_V301"))
+	if _, err := io.ReadFull(st, got); err != nil || string(got) != "SELF_HEAL_V301" {
+		t.Fatalf("expected PWP5FrameMigrate self-healing recovery after dropped S2C frame, got %q err=%v", string(got), err)
+	}
+	if !droppedFirstS2C.Load() || !clientSentMigrate.Load() {
+		t.Fatalf("expected dropped S2C frame (%v) to trigger client PWP5FrameMigrate (%v)", droppedFirstS2C.Load(), clientSentMigrate.Load())
+	}
+}
+
+func TestV301Hydra16TightBackpressureAndMultiWorkerDownlink(t *testing.T) {
+	// 1. Tight TX backpressure prevents 2 MiB FIFO bufferbloat inside Hydra16ClientCarrier.
+	var zeroKeys PWP5HTTPCodecKeys
+	c := newHydra16CarrierBase(Hydra16ClientConfig{SNI: "ws.pixelstore.space", AnycastIPs: []string{"127.0.0.1:443"}}, zeroKeys)
+	defer c.closeTransportsOnly()
+
+	chunk := bytes.Repeat([]byte("B"), 12*1024)
+	if err := c.SendFrameRecord(context.Background(), chunk); err != nil {
+		t.Fatalf("first 12KB SendFrameRecord: %v", err)
+	}
+	if err := c.SendFrameRecord(context.Background(), chunk); err != nil {
+		t.Fatalf("second 12KB SendFrameRecord: %v", err)
+	}
+	// Third 12KB frame exceeds 24KB Hydra16ClientMaxTxQueueBytes and MUST block (backpressure into PWP5PriorityScheduler).
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer shortCancel()
+	if err := c.SendFrameRecord(shortCtx, chunk); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected tight 24KB Hydra-16 TX queue backpressure, got err=%v", err)
+	}
+
+	// 2. Active multi-worker downlink striping: 4 workers pull downlink chunks concurrently when server has queued data.
+	const edgeSecret = "hydra16-stripe-secret"
+	replay := NewPWP5NonceReplayCache(64, time.Minute)
+	var mu sync.Mutex
+	channels := make(map[[16]byte]PWP5HTTPCodecKeys)
+	var srvTxSeq atomic.Uint64
+	var dlQueue [][]byte
+	for i := 0; i < 8; i++ {
+		dlQueue = append(dlQueue, []byte(fmt.Sprintf("CHUNK-%02d-%s", i, strings.Repeat("Z", 1024))))
+	}
+	var inflight atomic.Int32
+	var maxInflight atomic.Int32
+
+	mux := http.NewServeMux()
+	mux.HandleFunc(Hydra16HandshakePath, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(io.LimitReader(r.Body, 8192))
+		_, ephPub, initKey, sec, err := OpenPWP5SessionInit(nil, []string{edgeSecret}, replay, body, time.Now())
+		if err != nil {
+			http.Error(w, "unauth", http.StatusForbidden)
+			return
+		}
+		var ticket [PWP5ResumeTicketWireLen]byte
+		respWire, ikm, salt, _ := SealPWP5SessionResp(ephPub, initKey, sec, PWP5SessionRespFields{
+			Status: PWP5StatusOK, KeyType: "free", SessionID: 0x3012, ResumeTicket: ticket, PaddingScheme: "stop=8",
+		})
+		hk, _ := DerivePWP5HTTPKeys(ikm, salt)
+		mu.Lock()
+		channels[hk.ChannelID] = hk
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write(respWire)
+	})
+	mux.HandleFunc(Hydra16DefaultPath, func(w http.ResponseWriter, r *http.Request) {
+		cur := inflight.Add(1)
+		for {
+			prev := maxInflight.Load()
+			if cur <= prev || maxInflight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		defer inflight.Add(-1)
+
+		ck, err := r.Cookie(Hydra16CookieName)
+		if err != nil {
+			http.Error(w, "no cookie", http.StatusBadRequest)
+			return
+		}
+		raw, _ := base64.RawURLEncoding.DecodeString(strings.TrimSpace(ck.Value))
+		var chID [16]byte
+		var nonce [12]byte
+		copy(chID[:], raw[0:16])
+		copy(nonce[:], raw[16:28])
+		mu.Lock()
+		hk, ok := channels[chID]
+		var oneFrame []byte
+		if ok && len(dlQueue) > 0 {
+			oneFrame = dlQueue[0]
+			dlQueue = dlQueue[1:]
+		}
+		mu.Unlock()
+		if !ok {
+			http.Error(w, "gone", http.StatusGone)
+			return
+		}
+		// Hold briefly so sibling workers overlap cleanly during hot downlink burst.
+		time.Sleep(45 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/octet-stream")
+		if len(oneFrame) > 0 {
+			respBody, _, _ := SealPWP5HTTPBody(hk.S2CHeaderMaskKey, hk.S2CDataKey, nonce, &srvTxSeq, [][]byte{oneFrame}, Hydra16DefaultSyncWireBytes)
+			_, _ = w.Write(respBody)
+		}
+	})
+
+	ts := httptest.NewTLSServer(mux)
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	res, err := DialHydra16(ctx, Hydra16ClientConfig{
+		BaseURL:          ts.URL,
+		AnycastIPs:       []string{ts.Listener.Addr().String()},
+		SNI:              "ws.pixelstore.space",
+		EdgeSecret:       edgeSecret,
+		UUID:             "free",
+		HWID:             "hwid-stripe",
+		InsecureTestOnly: true,
+		Workers:          4,
+	})
+	if err != nil {
+		t.Fatalf("DialHydra16 stripe test: %v", err)
+	}
+	defer res.Carrier.Close()
+
+	for i := 0; i < 8; i++ {
+		if _, err := res.Carrier.RecvFrameRecord(ctx); err != nil {
+			t.Fatalf("RecvFrameRecord(%d): %v", i, err)
+		}
+	}
+	if maxInflight.Load() < 2 {
+		t.Fatalf("expected multi-worker parallel downlink striping (maxInflight>=2), got %d", maxInflight.Load())
+	}
+}

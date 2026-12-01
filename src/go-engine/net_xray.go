@@ -698,33 +698,14 @@ func (x *XRayRunner) cardTSPU(ctx context.Context) XRayCard {
 		return card
 	}
 	var openStream diagStreamOpener
-	if x.mux.SupportsPWP5ZeroRTT() {
-		if p5, _, p5Err := x.mux.getOrConnectPWP5Session(ctx, "ai"); p5Err == nil && p5 != nil {
-			openStream = func(host string, port int) (net.Conn, error) {
-				oCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-				defer cancel()
-				st, sErr := p5.OpenStream(oCtx, net.JoinHostPort(host, strconv.Itoa(port)), nil)
-				if sErr == nil && st != nil {
-					_ = st.SetDeadline(time.Now().Add(15 * time.Second))
-				}
-				return st, sErr
-			}
+	openStream = func(host string, port int) (net.Conn, error) {
+		oCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		defer cancel()
+		st, _, sErr := x.mux.OpenStreamWithPayload(oCtx, "ai", host, port, nil)
+		if sErr == nil && st != nil {
+			_ = st.SetDeadline(time.Now().Add(15 * time.Second))
 		}
-	}
-	if openStream == nil {
-		sess, err := x.mux.GetOrConnectSession(ctx, "ai")
-		if err != nil {
-			card.Status = "fail"
-			card.Summary = fmt.Sprintf("Tunnel connect failed: %v", err)
-			return card
-		}
-		openStream = func(host string, port int) (net.Conn, error) {
-			st, sErr := sess.OpenTCPStream(host, port, 3*time.Second)
-			if sErr == nil && st != nil {
-				_ = st.SetDeadline(time.Now().Add(15 * time.Second))
-			}
-			return st, sErr
-		}
+		return st, sErr
 	}
 
 	t0 := time.Now()
