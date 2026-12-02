@@ -200,7 +200,7 @@ type PWP5PriorityScheduler struct {
 	closed       bool
 	doneCh       chan struct{}
 	notEmpty     chan struct{}
-	notFull      chan struct{}
+	notFullCh    chan struct{}
 	burstCnt     int
 }
 
@@ -214,7 +214,7 @@ func NewPWP5PriorityScheduler(maxBytes int) *PWP5PriorityScheduler {
 		maxControl:   PWP5MaxControlQueueFrames,
 		doneCh:       make(chan struct{}),
 		notEmpty:     make(chan struct{}, 1),
-		notFull:      make(chan struct{}, 1),
+		notFullCh:    make(chan struct{}),
 	}
 }
 
@@ -242,12 +242,13 @@ func (ps *PWP5PriorityScheduler) coalesceControlLocked(f PWP5Frame) bool {
 			}
 		}
 	case PWP5FrameWinUpdate:
-		if len(f.Payload) < 4 {
+		if f.ReliableSeq != 0 || len(f.Payload) < 4 {
 			return false
 		}
 		add := uint64(binary.BigEndian.Uint32(f.Payload[0:4]))
 		for i := len(lane) - 1; i >= 0; i-- {
-			if lane[i].frame.Type == PWP5FrameWinUpdate &&
+			if lane[i].frame.ReliableSeq == 0 &&
+				lane[i].frame.Type == PWP5FrameWinUpdate &&
 				lane[i].frame.StreamID == f.StreamID &&
 				len(lane[i].frame.Payload) >= 4 {
 				cur := uint64(binary.BigEndian.Uint32(lane[i].frame.Payload[0:4]))
@@ -339,6 +340,7 @@ func (ps *PWP5PriorityScheduler) enqueueWith(
 			signalPWP5NonBlocking(ps.notEmpty)
 			return nil
 		}
+		waitCh := ps.notFullCh
 		ps.mu.Unlock()
 
 		if ctx != nil && ctx.Err() != nil {
@@ -385,7 +387,7 @@ func (ps *PWP5PriorityScheduler) enqueueWith(
 				timer.Stop()
 			}
 			return ErrPWP5QueueClosed
-		case <-ps.notFull:
+		case <-waitCh:
 			if timer != nil {
 				timer.Stop()
 			}
@@ -407,8 +409,10 @@ func (ps *PWP5PriorityScheduler) Dequeue(ctx context.Context) (PWP5Frame, error)
 		ps.mu.Lock()
 		if ps.totalFrames > 0 {
 			f := ps.popLocked()
+			waitCh := ps.notFullCh
+			ps.notFullCh = make(chan struct{})
 			ps.mu.Unlock()
-			signalPWP5NonBlocking(ps.notFull)
+			close(waitCh)
 			return f, nil
 		}
 		if ps.closed {
@@ -541,7 +545,7 @@ type pwp5Reliability struct {
 	fastQueue        []uint64
 	rxDirtyAck       bool
 	rxDirtySince     time.Time
-	notFull          chan struct{}
+	notFullCh        chan struct{}
 }
 
 func newPWP5Reliability(isServer bool, maxReplayBytes int) *pwp5Reliability {
@@ -553,16 +557,16 @@ func newPWP5Reliability(isServer bool, maxReplayBytes int) *pwp5Reliability {
 		}
 	}
 	return &pwp5Reliability{
-		isServer:       isServer,
-		maxReplayBytes: maxReplayBytes,
-		nextTxSeq:      1,
+		isServer:          isServer,
+		maxReplayBytes:    maxReplayBytes,
+		nextTxSeq:         1,
 		unacked:           make(map[uint64]*pwp5InflightEntry),
 		rxOutOfOrder:      make(map[uint64]PWP5Frame),
 		rto:               PWP5DefaultInitialRTO,
 		minRTO:            250 * time.Millisecond,
 		maxRTO:            2500 * time.Millisecond,
 		fastRetransMinAge: 250 * time.Millisecond,
-		notFull:           make(chan struct{}, 1),
+		notFullCh:         make(chan struct{}),
 	}
 }
 
@@ -602,6 +606,7 @@ func (re *pwp5Reliability) WaitReplaySpace(ctx context.Context, abortCh <-chan s
 			re.mu.Unlock()
 			return nil
 		}
+		waitCh := re.notFullCh
 		re.mu.Unlock()
 
 		if ctx != nil && ctx.Err() != nil {
@@ -643,7 +648,7 @@ func (re *pwp5Reliability) WaitReplaySpace(ctx context.Context, abortCh <-chan s
 			return ErrPWP5StreamClosed
 		case <-timerCh:
 			return os.ErrDeadlineExceeded
-		case <-re.notFull:
+		case <-waitCh:
 			if timer != nil {
 				timer.Stop()
 			}
@@ -755,11 +760,11 @@ func pwp5Clamp01(v float64) float64 {
 
 func (re *pwp5Reliability) ProcessPeerAckAt(peerAckBase, peerSackMask uint64, now time.Time) (ackedBytes int, rttSample time.Duration, lossRate float64) {
 	re.mu.Lock()
-	freed := false
+	var notifyCh chan struct{}
 	defer func() {
 		re.mu.Unlock()
-		if freed {
-			signalPWP5NonBlocking(re.notFull)
+		if notifyCh != nil {
+			close(notifyCh)
 		}
 	}()
 
@@ -791,7 +796,10 @@ func (re *pwp5Reliability) ProcessPeerAckAt(peerAckBase, peerSackMask uint64, no
 			if re.unackedBytes < 0 {
 				re.unackedBytes = 0
 			}
-			freed = true
+			if notifyCh == nil && re.notFullCh != nil {
+				notifyCh = re.notFullCh
+				re.notFullCh = make(chan struct{})
+			}
 			re.deliveredTotal++
 			if ent.retransCnt == 0 {
 				re.lossEWMA *= 0.95
@@ -1241,7 +1249,11 @@ func (s *PWP5Stream) Read(p []byte) (int, error) {
 			s.rxMu.Unlock()
 
 			if winDelta > 0 {
-				s.sess.sendWindowUpdate(s.id, uint32(winDelta))
+				if err := s.sess.sendWindowUpdate(s.id, uint32(winDelta)); err != nil {
+					s.rxMu.Lock()
+					s.rxConsumed += winDelta
+					s.rxMu.Unlock()
+				}
 			}
 			return n, nil
 		}
@@ -1332,6 +1344,7 @@ func (s *PWP5Stream) Write(p []byte) (int, error) {
 		isTG := s.isTelegram.Load()
 		toSend := stepBuf[:allowed]
 		segments := s.shaper.ShapeNextWrite(toSend)
+		queued := 0
 		for _, seg := range segments {
 			if seg.IsWaste {
 				_ = s.sess.enqueueStreamFrame(s.closedCh, deadline, PWP5Frame{
@@ -1356,8 +1369,15 @@ func (s *PWP5Stream) Write(p []byte) (int, error) {
 					Payload:  bytes.Clone(part[:take]),
 					PadLen:   pad,
 				}, isRT, isBulk); err != nil {
+					if refund := allowed - queued; refund > 0 {
+						s.txMu.Lock()
+						s.sendWindow += int64(refund)
+						s.txMu.Unlock()
+						signalPWP5NonBlocking(s.txWinNotify)
+					}
 					return totalWritten, err
 				}
+				queued += take
 				if !isAI && !isBulk && take > 0 {
 					demoteAt := int64(65536)
 					if isTG {
@@ -1537,11 +1557,13 @@ type PWP5Session struct {
 	nextStreamID atomic.Uint32
 	acceptCh     chan *PWP5Stream
 
-	lastRxNano         atomic.Int64
-	txBytes            atomic.Uint64
-	rxBytes            atomic.Uint64
-	rttNanos           atomic.Int64
-	pingWatchdogActive atomic.Bool
+	lastRxNano            atomic.Int64
+	lastMigrateReplayNano atomic.Int64
+	migrateReplayRunning  atomic.Bool
+	txBytes               atomic.Uint64
+	rxBytes               atomic.Uint64
+	rttNanos              atomic.Int64
+	pingWatchdogActive    atomic.Bool
 }
 
 func NewPWP5Session(parentCtx context.Context, initialCarrier PWP5Carrier, cfg PWP5SessionConfig) *PWP5Session {
@@ -1750,11 +1772,13 @@ func (s *PWP5Session) SwitchCarrierWithPeerAck(newCarrier PWP5Carrier, peerAckBa
 
 	unacked := s.reliability.SnapshotAllUnackedForMigration(now)
 	sentNow := 0
+	var queueErr error
 	for sentNow < len(unacked) {
 		f := unacked[sentNow]
 		prio := ClassifyPWP5Frame(f, true, false)
 		ok, qErr := s.scheduler.tryEnqueueNonBlocking(prio, f)
 		if qErr != nil {
+			queueErr = qErr
 			if errors.Is(qErr, ErrPWP5ControlOverflow) {
 				go func() {
 					_ = s.Close()
@@ -1767,23 +1791,29 @@ func (s *PWP5Session) SwitchCarrierWithPeerAck(newCarrier PWP5Carrier, peerAckBa
 		}
 		sentNow++
 	}
-	if sentNow < len(unacked) {
-		rem := unacked[sentNow:]
-		s.wg.Add(1)
-		go func(expectedGen uint64, frames []PWP5Frame) {
-			defer s.wg.Done()
-			for _, f := range frames {
-				s.carrierMu.RLock()
-				sameCarrier := !s.closed && s.carrierGen == expectedGen
-				s.carrierMu.RUnlock()
-				if !sameCarrier || s.ctx.Err() != nil {
-					return
+	if queueErr == nil && sentNow < len(unacked) {
+		s.carrierMu.RLock()
+		if !s.closed && s.ctx.Err() == nil && s.carrierGen == gen {
+			s.wg.Add(1)
+			s.carrierMu.RUnlock()
+			rem := unacked[sentNow:]
+			go func(expectedGen uint64, frames []PWP5Frame) {
+				defer s.wg.Done()
+				for _, f := range frames {
+					s.carrierMu.RLock()
+					sameCarrier := !s.closed && s.carrierGen == expectedGen
+					s.carrierMu.RUnlock()
+					if !sameCarrier || s.ctx.Err() != nil {
+						return
+					}
+					if err := s.enqueueFrame(f, true, false); err != nil {
+						return
+					}
 				}
-				if err := s.enqueueFrame(f, true, false); err != nil {
-					return
-				}
-			}
-		}(gen, rem)
+			}(gen, rem)
+		} else {
+			s.carrierMu.RUnlock()
+		}
 	}
 	if s.cfg.OnMigration != nil {
 		s.cfg.OnMigration(oldName, newCarrier.Name(), len(unacked))
@@ -1971,13 +2001,12 @@ func (s *PWP5Session) dispatchFrame(f PWP5Frame) {
 			}
 		}
 	case PWP5FramePolicyUpdate:
-		_ = s.shaper.UpdateFromSpec(string(f.Payload))
+		if !s.cfg.IsServer && s.shaper != nil {
+			_ = s.shaper.UpdateFromSpec(string(f.Payload))
+		}
 	case PWP5FrameMigrate:
 		if s.cfg.IsServer {
-			unacked := s.reliability.SnapshotAllUnackedForMigration(time.Now())
-			for _, uf := range unacked {
-				_ = s.enqueueFrame(uf, true, false)
-			}
+			s.triggerNonBlockingMigrateReplay()
 		}
 	case PWP5FrameUDP:
 		if s.cfg.OnDatagram != nil {
@@ -2195,10 +2224,83 @@ func (s *PWP5Session) EnqueueControlFrame(f PWP5Frame) error {
 	return s.enqueueFrame(f, false, false)
 }
 
-func (s *PWP5Session) sendWindowUpdate(streamID, delta uint32) {
+func (s *PWP5Session) triggerNonBlockingMigrateReplay() {
+	now := time.Now()
+	nowNano := now.UnixNano()
+	last := s.lastMigrateReplayNano.Load()
+	if last > 0 && nowNano-last < int64(250*time.Millisecond) {
+		return
+	}
+	if !s.migrateReplayRunning.CompareAndSwap(false, true) {
+		return
+	}
+	s.lastMigrateReplayNano.Store(nowNano)
+
+	unacked := s.reliability.SnapshotAllUnackedForMigration(now)
+	if len(unacked) == 0 {
+		s.migrateReplayRunning.Store(false)
+		return
+	}
+
+	sentNow := 0
+	var queueErr error
+	for sentNow < len(unacked) {
+		f := unacked[sentNow]
+		prio := ClassifyPWP5Frame(f, true, false)
+		ok, qErr := s.scheduler.tryEnqueueNonBlocking(prio, f)
+		if qErr != nil {
+			queueErr = qErr
+			if errors.Is(qErr, ErrPWP5ControlOverflow) {
+				go func() {
+					_ = s.Close()
+				}()
+			}
+			break
+		}
+		if !ok {
+			break
+		}
+		sentNow++
+	}
+	if queueErr != nil || sentNow >= len(unacked) {
+		s.migrateReplayRunning.Store(false)
+		return
+	}
+
+	s.carrierMu.RLock()
+	if !s.closed && s.ctx.Err() == nil {
+		gen := s.carrierGen
+		s.wg.Add(1)
+		s.carrierMu.RUnlock()
+		rem := unacked[sentNow:]
+		go func(expectedGen uint64, frames []PWP5Frame) {
+			defer s.wg.Done()
+			defer s.migrateReplayRunning.Store(false)
+			for _, f := range frames {
+				s.carrierMu.RLock()
+				sameCarrier := !s.closed && s.carrierGen == expectedGen
+				s.carrierMu.RUnlock()
+				if !sameCarrier || s.ctx.Err() != nil {
+					return
+				}
+				if err := s.enqueueFrame(f, true, false); err != nil {
+					return
+				}
+			}
+		}(gen, rem)
+		return
+	}
+	s.carrierMu.RUnlock()
+	s.migrateReplayRunning.Store(false)
+}
+
+func (s *PWP5Session) sendWindowUpdate(streamID, delta uint32) error {
+	if delta == 0 || streamID == 0 {
+		return nil
+	}
 	var buf [4]byte
 	binary.BigEndian.PutUint32(buf[:], delta)
-	_ = s.enqueueFrame(PWP5Frame{
+	return s.enqueueFrame(PWP5Frame{
 		Type:     PWP5FrameWinUpdate,
 		StreamID: streamID,
 		Payload:  buf[:],

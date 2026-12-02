@@ -2641,8 +2641,8 @@ func TestV305PhantomTLSGateNegCacheAndMigrationOrder(t *testing.T) {
 func TestV305ConfigV5TransportsUpgradeAndDiagMatrixAPI(t *testing.T) {
 	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "1")
 
-	if EngineVersion != "3.0.6" {
-		t.Fatalf("EngineVersion = %q, want 3.0.6", EngineVersion)
+	if EngineVersion != "3.1.0" {
+		t.Fatalf("EngineVersion = %q, want 3.1.0", EngineVersion)
 	}
 
 	// 1. active_config.json v5_transports parsing via LoadConfigBytes.

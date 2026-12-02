@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -13,7 +14,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -52,6 +55,22 @@ type LocalProxyServer struct {
 	wslSOCKSPort      int
 	findWSLBridgeIPFn func() (string, error)
 	listenWSLFunc     func(network, address string) (net.Listener, error)
+
+	lanMu         sync.Mutex
+	lanHTTPLn     net.Listener
+	lanSOCKSLn    net.Listener
+	lanShareIP    string
+	lanShareNet   *net.IPNet
+	lanHTTPPort   int
+	lanSOCKSPort  int
+	findLANIPFn   func() (string, *net.IPNet, error)
+	listenLANFunc func(network, address string) (net.Listener, error)
+	lanQRURL      string
+	lanQRSize     int
+	lanQRBits     string
+
+	speedtestClient *http.Client
+	speedtestURL    string
 
 	pacRev          atomic.Uint64
 	activeConns     atomic.Int64
@@ -112,6 +131,8 @@ func NewLocalProxyServer(opts LocalProxyOptions) *LocalProxyServer {
 		onRulesReloaded:   opts.OnRulesReloaded,
 		findWSLBridgeIPFn: FindWSLBridgeIP,
 		listenWSLFunc:     net.Listen,
+		findLANIPFn:       FindPrimaryLANIP,
+		listenLANFunc:     net.Listen,
 		stopCh:            make(chan struct{}),
 	}
 	initRev := uint64(1)
@@ -257,6 +278,29 @@ func (s *LocalProxyServer) collectBypassNodeIPs() []net.IP {
 			ep = strings.Trim(ep, "[]")
 			if ip := net.ParseIP(ep); ip != nil {
 				addIP(ip)
+				continue
+			}
+			if os.Getenv("PIXEL_TEST_LOCAL_SANDBOX") == "1" {
+				continue
+			}
+			if s.resolver != nil {
+				rctx, rcancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+				ips, rerr := s.resolver.LookupHost(rctx, ep)
+				rcancel()
+				if rerr == nil {
+					for _, ip := range ips {
+						addIP(ip)
+					}
+					continue
+				}
+			}
+			rctx, rcancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+			addrs, lerr := net.DefaultResolver.LookupIPAddr(rctx, ep)
+			rcancel()
+			if lerr == nil {
+				for _, a := range addrs {
+					addIP(a.IP)
+				}
 			}
 		}
 	}
@@ -342,19 +386,193 @@ func (s *LocalProxyServer) Start() error {
 	s.socksLn = socksLn
 
 	httpSrv := &http.Server{
-		Handler:           http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { s.serveLoopbackHTTP(w, r, false) }),
+		Handler:           http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { s.serveProxyHTTP(w, r, originLoopback) }),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() { _ = httpSrv.Serve(httpLn) }()
-	go s.acceptSOCKSLoop(socksLn, false)
+	go s.acceptSOCKSLoopWithOrigin(socksLn, originLoopback)
 
 	if cfg.EnableWSLBridge {
 		s.syncWSLBridge()
+	}
+	if cfg.EnableLANSharing {
+		s.syncLANSharing()
 	}
 	if cfg.V2.TunMode {
 		go s.syncTUNState()
 	}
 	return nil
+}
+
+// LANShareIP returns the currently bound physical LAN IPv4 address, or "".
+func (s *LocalProxyServer) LANShareIP() string {
+	s.mu.RLock()
+	ip := s.lanShareIP
+	s.mu.RUnlock()
+	return ip
+}
+
+// BindLANShareOnIP binds LAN sharing listeners on an explicit RFC1918 IP and subnet (used by tests).
+func (s *LocalProxyServer) BindLANShareOnIP(ipStr string, lanNet *net.IPNet, httpPort, socksPort int) error {
+	s.lanMu.Lock()
+	defer s.lanMu.Unlock()
+	return s.bindLANShareLocked(ipStr, lanNet, httpPort, socksPort)
+}
+
+func (s *LocalProxyServer) syncLANSharing() {
+	if s == nil {
+		return
+	}
+	s.lanMu.Lock()
+	defer s.lanMu.Unlock()
+
+	cfg := s.getConfig()
+	want := cfg != nil && cfg.EnableLANSharing
+	select {
+	case <-s.stopCh:
+		want = false
+	default:
+	}
+
+	if !want {
+		s.unbindLANSharingLocked()
+		return
+	}
+
+	httpPort := s.HTTPPort()
+	socksPort := s.SOCKSPort()
+
+	s.mu.RLock()
+	alreadyBound := s.lanHTTPLn != nil && s.lanSOCKSLn != nil && s.lanShareIP != ""
+	s.mu.RUnlock()
+	if alreadyBound {
+		return
+	}
+
+	findFn := s.findLANIPFn
+	if findFn == nil {
+		findFn = FindPrimaryLANIP
+	}
+	lanIP, lanNet, lErr := findFn()
+	if lErr != nil || lanIP == "" || lanIP == "0.0.0.0" {
+		return
+	}
+	_ = s.bindLANShareLocked(lanIP, lanNet, httpPort, socksPort)
+}
+
+func (s *LocalProxyServer) unbindLANSharingLocked() {
+	s.mu.Lock()
+	lHTTP := s.lanHTTPLn
+	lSOCKS := s.lanSOCKSLn
+	s.lanHTTPLn = nil
+	s.lanSOCKSLn = nil
+	s.lanShareIP = ""
+	s.lanShareNet = nil
+	s.lanHTTPPort = 0
+	s.lanSOCKSPort = 0
+	s.lanQRURL = ""
+	s.lanQRSize = 0
+	s.lanQRBits = ""
+	s.mu.Unlock()
+
+	if lHTTP != nil {
+		_ = lHTTP.Close()
+	}
+	if lSOCKS != nil {
+		_ = lSOCKS.Close()
+	}
+}
+
+type subnetFilterListener struct {
+	net.Listener
+	allowedNet *net.IPNet
+}
+
+func (l *subnetFilterListener) Accept() (net.Conn, error) {
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		if isLANClientAllowed(c.RemoteAddr(), l.allowedNet) {
+			return c, nil
+		}
+		_ = c.Close()
+	}
+}
+
+func (s *LocalProxyServer) bindLANShareLocked(ipStr string, lanNet *net.IPNet, httpPort, socksPort int) error {
+	ip := net.ParseIP(strings.TrimSpace(ipStr))
+	if ip == nil || ip.IsUnspecified() || !isRFC1918IPv4(ip) {
+		return fmt.Errorf("refusing non-LAN bind IP %q (must be RFC1918, never 0.0.0.0)", ipStr)
+	}
+	if lanNet == nil {
+		v4 := ip.To4()
+		mask := net.CIDRMask(24, 32)
+		lanNet = &net.IPNet{IP: v4.Mask(mask), Mask: mask}
+	}
+	listenFn := s.listenLANFunc
+	if listenFn == nil {
+		listenFn = net.Listen
+	}
+	rawHTTP, err := listenFn("tcp", net.JoinHostPort(ip.String(), strconv.Itoa(httpPort)))
+	if err != nil {
+		return err
+	}
+	rawSOCKS, err := listenFn("tcp", net.JoinHostPort(ip.String(), strconv.Itoa(socksPort)))
+	if err != nil {
+		_ = rawHTTP.Close()
+		return err
+	}
+	s.unbindLANSharingLocked()
+
+	lHTTP := &subnetFilterListener{Listener: rawHTTP, allowedNet: lanNet}
+	lSOCKS := &subnetFilterListener{Listener: rawSOCKS, allowedNet: lanNet}
+
+	s.mu.Lock()
+	s.lanShareIP = ip.String()
+	s.lanShareNet = lanNet
+	s.lanHTTPLn = lHTTP
+	s.lanSOCKSLn = lSOCKS
+	if ta, ok := rawHTTP.Addr().(*net.TCPAddr); ok {
+		s.lanHTTPPort = ta.Port
+	}
+	if ta, ok := rawSOCKS.Addr().(*net.TCPAddr); ok {
+		s.lanSOCKSPort = ta.Port
+	}
+	s.mu.Unlock()
+
+	lanSrv := &http.Server{
+		Handler:           http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { s.serveProxyHTTP(w, r, originLAN) }),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	go func() { _ = lanSrv.Serve(lHTTP) }()
+	go s.acceptSOCKSLoopWithOrigin(lSOCKS, originLAN)
+	return nil
+}
+
+func (s *LocalProxyServer) getLANQRForURL(setupURL string) (int, string) {
+	if setupURL == "" {
+		return 0, ""
+	}
+	s.mu.RLock()
+	if s.lanQRURL == setupURL && s.lanQRSize > 0 && len(s.lanQRBits) == s.lanQRSize*s.lanQRSize {
+		sz, bits := s.lanQRSize, s.lanQRBits
+		s.mu.RUnlock()
+		return sz, bits
+	}
+	s.mu.RUnlock()
+
+	sz, bits, err := EncodeQRByteL(setupURL)
+	if err != nil || sz <= 0 {
+		return 0, ""
+	}
+	s.mu.Lock()
+	s.lanQRURL = setupURL
+	s.lanQRSize = sz
+	s.lanQRBits = bits
+	s.mu.Unlock()
+	return sz, bits
 }
 
 // BindWSLBridgeOnIP allows tests or explicit callers to bind WSL listeners on a validated 172.16.0.0/12 IP.
@@ -457,11 +675,11 @@ func (s *LocalProxyServer) bindWSLBridge(ipStr string, httpPort, socksPort int) 
 	s.mu.Unlock()
 
 	wslSrv := &http.Server{
-		Handler:           http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { s.serveLoopbackHTTP(w, r, true) }),
+		Handler:           http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { s.serveProxyHTTP(w, r, originWSL) }),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() { _ = wslSrv.Serve(wHTTP) }()
-	go s.acceptSOCKSLoop(wSOCKS, true)
+	go s.acceptSOCKSLoopWithOrigin(wSOCKS, originWSL)
 	return nil
 }
 
@@ -485,6 +703,9 @@ func (s *LocalProxyServer) Close() {
 		s.wslMu.Lock()
 		s.unbindWSLBridgeLocked()
 		s.wslMu.Unlock()
+		s.lanMu.Lock()
+		s.unbindLANSharingLocked()
+		s.lanMu.Unlock()
 	})
 }
 
@@ -544,29 +765,56 @@ func (s *LocalProxyServer) UpdateManifestDoc(doc *ManifestDocument, src string) 
 	return updated
 }
 
+type listenerOrigin uint8
+
+const (
+	originLoopback listenerOrigin = iota
+	originWSL
+	originLAN
+)
+
 func (s *LocalProxyServer) isSelfTarget(host string, port int) bool {
 	s.mu.RLock()
 	wslIP := s.wslBridgeIP
 	wslHTTP := s.wslHTTPPort
 	wslSOCKS := s.wslSOCKSPort
+	lanIP := s.lanShareIP
+	lanHTTP := s.lanHTTPPort
+	lanSOCKS := s.lanSOCKSPort
 	s.mu.RUnlock()
 
 	if port <= 0 {
 		return false
 	}
 	isOwnPort := port == s.HTTPPort() || port == s.SOCKSPort() ||
-		(wslHTTP > 0 && port == wslHTTP) || (wslSOCKS > 0 && port == wslSOCKS)
+		(wslHTTP > 0 && port == wslHTTP) || (wslSOCKS > 0 && port == wslSOCKS) ||
+		(lanHTTP > 0 && port == lanHTTP) || (lanSOCKS > 0 && port == lanSOCKS)
 	if !isOwnPort {
 		return false
 	}
 	h := normalizeHostForMatch(host)
-	if h == "127.0.0.1" || h == "localhost" || h == "::1" || (wslIP != "" && h == wslIP) {
+	if h == "127.0.0.1" || h == "localhost" || h == "::1" ||
+		(wslIP != "" && h == wslIP) || (lanIP != "" && h == lanIP) {
 		return true
 	}
 	if ip := net.ParseIP(h); ip != nil && (ip.IsLoopback() || ip.IsUnspecified()) {
 		return true
 	}
 	return false
+}
+
+func (s *LocalProxyServer) isTargetForbiddenForOrigin(origin listenerOrigin, host string, port int) bool {
+	if s.isSelfTarget(host, port) {
+		return true
+	}
+	switch origin {
+	case originWSL:
+		return s.isWSLRestrictedHost(host)
+	case originLAN:
+		return s.isLANRestrictedHost(host)
+	default:
+		return false
+	}
 }
 
 func (s *LocalProxyServer) isWSLRestrictedHost(host string) bool {
@@ -600,6 +848,26 @@ func (s *LocalProxyServer) isWSLRestrictedIP(ip net.IP) bool {
 }
 
 func (s *LocalProxyServer) serveLoopbackHTTP(w http.ResponseWriter, r *http.Request, isWSL bool) {
+	origin := originLoopback
+	if isWSL {
+		origin = originWSL
+	}
+	s.serveProxyHTTP(w, r, origin)
+}
+
+func (s *LocalProxyServer) serveProxyHTTP(w http.ResponseWriter, r *http.Request, origin listenerOrigin) {
+	if origin == originLAN && r.RemoteAddr != "" {
+		s.mu.RLock()
+		lanNet := s.lanShareNet
+		s.mu.RUnlock()
+		if addr, err := net.ResolveTCPAddr("tcp", r.RemoteAddr); err == nil {
+			if !isLANClientAllowed(addr, lanNet) {
+				http.Error(w, "Forbidden outside LAN subnet", http.StatusForbidden)
+				return
+			}
+		}
+	}
+
 	if r.Method == http.MethodConnect {
 		chost, cportStr, err := net.SplitHostPort(r.Host)
 		cport := 443
@@ -608,11 +876,11 @@ func (s *LocalProxyServer) serveLoopbackHTTP(w http.ResponseWriter, r *http.Requ
 		} else {
 			cport, _ = strconv.Atoi(cportStr)
 		}
-		if s.isSelfTarget(chost, cport) || (isWSL && s.isWSLRestrictedHost(chost)) {
+		if s.isTargetForbiddenForOrigin(origin, chost, cport) {
 			http.Error(w, "Forbidden proxy target", http.StatusForbidden)
 			return
 		}
-		s.handleHTTPConnect(w, r, isWSL)
+		s.handleHTTPConnectWithOrigin(w, r, origin)
 		return
 	}
 	if r.URL.IsAbs() {
@@ -623,22 +891,22 @@ func (s *LocalProxyServer) serveLoopbackHTTP(w http.ResponseWriter, r *http.Requ
 		} else if strings.EqualFold(r.URL.Scheme, "https") {
 			aport = 443
 		}
-		if s.isSelfTarget(ahost, aport) || (isWSL && s.isWSLRestrictedHost(ahost)) {
+		if s.isTargetForbiddenForOrigin(origin, ahost, aport) {
 			http.Error(w, "Forbidden proxy target", http.StatusForbidden)
 			return
 		}
-		if isWSL && strings.HasPrefix(r.URL.Path, "/__pixelcore") {
-			http.Error(w, "Forbidden on WSL bridge", http.StatusForbidden)
+		if (origin == originWSL || origin == originLAN) && (strings.HasPrefix(r.URL.Path, "/__pixelcore") || r.URL.Path == "/ui" || strings.HasPrefix(r.URL.Path, "/ui/")) {
+			http.Error(w, "Forbidden on bridge", http.StatusForbidden)
 			return
 		}
-		s.handleHTTPForward(w, r, isWSL)
+		s.handleHTTPForwardWithOrigin(w, r, origin)
 		return
 	}
 
 	path := r.URL.Path
 
-	// WSL2 bridge MUST NOT access /__pixelcore/* or /ui local control endpoints.
-	if isWSL {
+	// WSL2 bridge & LAN share MUST NOT access /__pixelcore/* or /ui local control endpoints.
+	if origin == originWSL {
 		if path == "/proxy.pac" {
 			w.Header().Set("Content-Type", "application/x-ns-proxy-autoconfig; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
@@ -646,6 +914,24 @@ func (s *LocalProxyServer) serveLoopbackHTTP(w http.ResponseWriter, r *http.Requ
 			return
 		}
 		http.Error(w, "Forbidden on WSL bridge", http.StatusForbidden)
+		return
+	}
+	if origin == originLAN {
+		cfg := s.getConfig()
+		lanIP := s.LANShareIP()
+		if path == "/proxy.pac" {
+			w.Header().Set("Content-Type", "application/x-ns-proxy-autoconfig; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			_, _ = io.WriteString(w, GenerateLANPACJS(cfg, lanIP))
+			return
+		}
+		if path == "/lan-setup" || path == "/" {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			_, _ = io.WriteString(w, RenderLANSetupHTML(lanIP, s.HTTPPort(), s.SOCKSPort(), cfg != nil && cfg.LANProxyAll))
+			return
+		}
+		http.Error(w, "Forbidden on LAN listener", http.StatusForbidden)
 		return
 	}
 
@@ -698,9 +984,11 @@ func (s *LocalProxyServer) serveLoopbackHTTP(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *LocalProxyServer) isValidLoopbackHost(r *http.Request) bool {
-	// Require exact Host: 127.0.0.1:<port> to block DNS-rebinding attacks
-	expectedHost := fmt.Sprintf("127.0.0.1:%d", s.HTTPPort())
-	if r.Host != expectedHost {
+	// Require loopback Host: 127.0.0.1:<port>, localhost:<port>, or [::1]:<port> to block DNS-rebinding attacks
+	portStr := strconv.Itoa(s.HTTPPort())
+	if r.Host != "127.0.0.1:"+portStr &&
+		!strings.EqualFold(r.Host, "localhost:"+portStr) &&
+		r.Host != "[::1]:"+portStr {
 		return false
 	}
 	// Verify peer TCP IP is also loopback when coming over real socket
@@ -734,6 +1022,9 @@ func (s *LocalProxyServer) handleLegacyTelemetry(w http.ResponseWriter) {
 	tier := "FREE"
 	if snap.License.Tier != "" {
 		tier = strings.ToUpper(snap.License.Tier)
+		if tier == "PAID" {
+			tier = "PRO"
+		}
 	} else if !IsTrialOrFreeKey(cfg.ClientUUID) {
 		tier = "PRO"
 	}
@@ -853,6 +1144,14 @@ func (s *LocalProxyServer) handleV4API(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		qFast := strings.TrimSpace(r.URL.Query().Get("fast"))
+		fast := qFast == "1" || strings.EqualFold(qFast, "true")
+		if fast {
+			ctx, cancel := context.WithTimeout(r.Context(), 1350*time.Millisecond)
+			defer cancel()
+			writeJSON(w, http.StatusOK, s.xray.RunXRayWithOptions(ctx, "", RunXRayOptions{SkipTSPU: true}))
+			return
+		}
 		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 		defer cancel()
 		writeJSON(w, http.StatusOK, s.xray.RunXRay(ctx))
@@ -863,6 +1162,27 @@ func (s *LocalProxyServer) handleV4API(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handleDiagMatrix(w, r)
+
+	case "/__pixelcore/v4/discover-deps":
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		s.handleDiscoverDeps(w, r)
+
+	case "/__pixelcore/v4/test-site":
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		s.handleTestSite(w, r)
+
+	case "/__pixelcore/v4/speedtest":
+		if r.Method != http.MethodGet && r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		s.handleSpeedtest(w, r)
 
 	case "/__pixelcore/v4/activate":
 		if r.Method != http.MethodPost {
@@ -880,14 +1200,19 @@ func (s *LocalProxyServer) handleV4API(w http.ResponseWriter, r *http.Request) {
 
 	case "/__pixelcore/v4/heal-mcp":
 		if r.Method == http.MethodGet {
-			ver, supportsEnv, warning := DetectNodeVersion()
+			rep := InspectMCPConfigs(s.HTTPPort(), mcpHealerTestPaths)
 			writeJSON(w, http.StatusOK, map[string]any{
 				"ok":                      true,
-				"node_version":            ver,
-				"node_supports_env_proxy": supportsEnv,
-				"node_needs_upgrade":      ver != "" && !supportsEnv,
-				"node_warning":            warning,
-				"paths":                   DefaultMCPConfigPaths(""),
+				"configs_scanned":         rep.ConfigsScanned,
+				"servers_total":           rep.ServersTotal,
+				"servers_needing_heal":    rep.ServersNeedingHeal,
+				"stale_port_configs":      rep.StalePortConfigs,
+				"node_version":            rep.NodeVersion,
+				"node_supports_env_proxy": rep.NodeSupportsEnv,
+				"node_needs_upgrade":      rep.NodeNeedsUpgrade,
+				"node_warning":            rep.NodeWarning,
+				"paths":                   rep.Paths,
+				"errors":                  rep.Errors,
 			})
 			return
 		}
@@ -909,10 +1234,23 @@ func (s *LocalProxyServer) handleV4API(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		summary := PatchAntigravityLanguageServers(AntigravityPatchOptions{
+		opts := AntigravityPatchOptions{
 			TiersOnly:        true,
-			RestartProcesses: true,
-		})
+			RestartProcesses: r.URL.Query().Get("restart") != "0",
+		}
+		if r.Body != nil {
+			var body struct {
+				ExplicitPaths []string `json:"explicit_paths"`
+			}
+			_ = json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&body)
+			if len(body.ExplicitPaths) > 0 {
+				opts.ExplicitPaths = body.ExplicitPaths
+			}
+		}
+		if patchTiersTestOptsHook != nil {
+			patchTiersTestOptsHook(&opts)
+		}
+		summary := PatchAntigravityLanguageServers(opts)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":      true,
 			"summary": summary,
@@ -932,6 +1270,9 @@ func (s *LocalProxyServer) writeV4Status(w http.ResponseWriter) {
 	tier := "FREE"
 	if snap.License.Tier != "" {
 		tier = strings.ToUpper(snap.License.Tier)
+		if tier == "PAID" {
+			tier = "PRO"
+		}
 	} else if !IsTrialOrFreeKey(cfg.ClientUUID) {
 		tier = "PRO"
 	}
@@ -940,6 +1281,19 @@ func (s *LocalProxyServer) writeV4Status(w http.ResponseWriter) {
 	pwp5Diag := PWP5DiagSnapshot{DPITrace: []string{}, PhantomNegCached: []string{}}
 	if s.mux != nil {
 		pwp5Diag = s.mux.DiagSnapshot()
+	}
+	lanIP := ""
+	lanSetupURL := ""
+	lanPacURL := ""
+	lanQRSize := 0
+	lanQRBits := ""
+	if cfg.EnableLANSharing {
+		lanIP = s.LANShareIP()
+		if lanIP != "" {
+			lanSetupURL = fmt.Sprintf("http://%s:%d/lan-setup", lanIP, s.HTTPPort())
+			lanPacURL = fmt.Sprintf("http://%s:%d/proxy.pac", lanIP, s.HTTPPort())
+			lanQRSize, lanQRBits = s.getLANQRForURL(lanSetupURL)
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                    true,
@@ -969,9 +1323,16 @@ func (s *LocalProxyServer) writeV4Status(w http.ResponseWriter) {
 		"pac_rev":               s.pacRev.Load(),
 		"http_port":             s.HTTPPort(),
 		"socks_port":            s.SOCKSPort(),
-		"ping_ms":               snap.PingMs,
-		"wsl_bridge_ip":         s.WSLBridgeIP(),
-		"license_tier":          tier,
+		"ping_ms":                 snap.PingMs,
+		"wsl_bridge_ip":           s.WSLBridgeIP(),
+		"lan_sharing":             cfg.EnableLANSharing,
+		"lan_proxy_all":           cfg.LANProxyAll,
+		"lan_ip":                  lanIP,
+		"lan_setup_url":           lanSetupURL,
+		"lan_pac_url":             lanPacURL,
+		"lan_qr_size":             lanQRSize,
+		"lan_qr_bits":             lanQRBits,
+		"license_tier":            tier,
 		"days_left":             snap.License.DaysLeft,
 		"hours_left":            snap.License.HoursLeft,
 		"devices_used":          snap.License.DevicesUsed,
@@ -995,6 +1356,9 @@ func (s *LocalProxyServer) writeV4Status(w http.ResponseWriter) {
 		"tun_mode":                cfg.V2.TunMode,
 		"tun_active":              tunSnap.Active,
 		"tun_status":              tunSnap.Status,
+		"tun_last_error":          tunSnap.LastError,
+		"is_elevated":             IsProcessElevated(),
+		"clock_offset_sec":        snap.ClockOffsetSec,
 		"fakeip_entries":          tunSnap.FakeIPEntries,
 		"instant_wake":            cfg.IsInstantWakeEnabled(),
 		"temporary_proxy_domains": cfg.ActiveTemporaryProxy(time.Now()),
@@ -1003,7 +1367,7 @@ func (s *LocalProxyServer) writeV4Status(w http.ResponseWriter) {
 }
 
 func (s *LocalProxyServer) handleDiagMatrix(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), 3500*time.Millisecond)
+	ctx, cancel := context.WithTimeout(r.Context(), 4800*time.Millisecond)
 	defer cancel()
 
 	s.mu.RLock()
@@ -1015,10 +1379,862 @@ func (s *LocalProxyServer) handleDiagMatrix(w http.ResponseWriter, r *http.Reque
 	}
 	cfg := s.getConfig()
 	if s.mux != nil {
-		writeJSON(w, http.StatusOK, s.mux.RunDiagMatrix(ctx, cfg, s.resolver, s.currentDialControl()))
+	writeJSON(w, http.StatusOK, s.mux.RunDiagMatrix(ctx, cfg, s.resolver, s.currentDialControl()))
 		return
 	}
 	writeJSON(w, http.StatusOK, runDiagMatrixStandalone(ctx, cfg, s.resolver, nil, false, s.currentDialControl()))
+}
+
+var (
+	discoverDepsTestClient *http.Client
+	testSiteDirectClient   *http.Client
+	testSiteProxyClient    *http.Client
+	testSiteTunnelClient   *http.Client
+	mcpHealerTestPaths     []string
+	patchTiersTestOptsHook func(*AntigravityPatchOptions)
+	discoverDepsAttrRe     = regexp.MustCompile(`(?is)(?:src|href)\s*=\s*["']([^"'<>]+)["']`)
+	discoverDepsCssUrlRe   = regexp.MustCompile(`(?is)url\(\s*["']?([^"')<>]+)["']?\s*\)`)
+)
+
+func normalizeDiscoverDomain(raw string) (string, bool) {
+	d := strings.TrimSpace(strings.ToLower(raw))
+	if d == "" {
+		return "", false
+	}
+	if strings.Contains(d, "://") {
+		if u, err := url.Parse(d); err == nil {
+			d = strings.ToLower(strings.TrimSpace(u.Hostname()))
+		}
+	} else {
+		if idx := strings.IndexAny(d, "/?#"); idx >= 0 {
+			d = d[:idx]
+		}
+		if h, _, err := net.SplitHostPort(d); err == nil {
+			d = h
+		}
+	}
+	d = strings.Trim(d, "[]")
+	d = strings.TrimSuffix(d, ".")
+	if len(d) < 3 || len(d) > 253 || !strings.Contains(d, ".") {
+		return "", false
+	}
+	if net.ParseIP(d) != nil {
+		return "", false
+	}
+	for i := 0; i < len(d); i++ {
+		c := d[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-') {
+			return "", false
+		}
+	}
+	if isDiscoverPrivateOrIgnoredHost(d) {
+		return "", false
+	}
+	return d, true
+}
+
+func isDiscoverPrivateOrIgnoredHost(h string) bool {
+	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") ||
+		strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") ||
+		strings.HasSuffix(h, ".lan") || strings.HasSuffix(h, ".home") ||
+		strings.HasSuffix(h, ".arpa") || strings.HasSuffix(h, ".localdomain") {
+		return true
+	}
+	return false
+}
+
+func isDiscoverBlockedSuffixOrAnalytics(h string) bool {
+	for _, sfx := range []string{".ru", ".su", ".by", ".xn--p1ai"} {
+		if strings.HasSuffix(h, sfx) {
+			return true
+		}
+	}
+	for _, ads := range []string{
+		"google-analytics.com",
+		"googletagmanager.com",
+		"doubleclick.net",
+		"mc.yandex.ru",
+		"facebook.net",
+		"hotjar.com",
+		"clarity.ms",
+	} {
+		if h == ads || strings.HasSuffix(h, "."+ads) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *LocalProxyServer) handleDiscoverDeps(w http.ResponseWriter, r *http.Request) {
+	domain, ok := normalizeDiscoverDomain(r.URL.Query().Get("domain"))
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"ok":     false,
+			"domain": strings.TrimSpace(r.URL.Query().Get("domain")),
+			"error":  "invalid domain",
+			"deps":   []string{},
+		})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 4500*time.Millisecond)
+	defer cancel()
+
+	deps, err := s.discoverSiteDependencies(ctx, domain)
+	if deps == nil {
+		deps = []string{}
+	}
+	resp := map[string]any{
+		"ok":     err == nil,
+		"domain": domain,
+		"deps":   deps,
+	}
+	if err != nil {
+		resp["error"] = err.Error()
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *LocalProxyServer) localProxyAddrString() string {
+	if p := s.HTTPPort(); p > 0 {
+		return fmt.Sprintf("127.0.0.1:%d", p)
+	}
+	s.mu.RLock()
+	ln := s.httpListener
+	s.mu.RUnlock()
+	if ln != nil {
+		return ln.Addr().String()
+	}
+	return ""
+}
+
+func (s *LocalProxyServer) testMuxTLSConfig() *tls.Config {
+	rootCAs := getRootCAsFromMux(s.mux)
+	insecure := isInsecureTestFromMux(s.mux)
+	if rootCAs == nil && !insecure {
+		return nil
+	}
+	return &tls.Config{
+		RootCAs:            rootCAs,
+		InsecureSkipVerify: insecure,
+	}
+}
+
+func (s *LocalProxyServer) newLocalProxyHTTPClient(timeout time.Duration) (*http.Client, *http.Transport, error) {
+	proxyAddr := s.localProxyAddrString()
+	if proxyAddr == "" {
+		return nil, nil, errors.New("local proxy listener unavailable")
+	}
+	tr := &http.Transport{
+		Proxy:           http.ProxyURL(&url.URL{Scheme: "http", Host: proxyAddr}),
+		TLSClientConfig: s.testMuxTLSConfig(),
+	}
+	return newSiteProbeHTTPClient(tr, timeout), tr, nil
+}
+
+func (s *LocalProxyServer) newForcedTunnelHTTPClient(timeout time.Duration) (*http.Client, *http.Transport, error) {
+	if s.mux == nil || s.mux.isStopped() {
+		return nil, nil, errors.New("engine stopped")
+	}
+	tr := &http.Transport{
+		TLSClientConfig: s.testMuxTLSConfig(),
+		DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+			host, portStr, err := net.SplitHostPort(addr)
+			if err != nil {
+				host = addr
+				portStr = "443"
+			}
+			portNum := 443
+			if portStr != "" {
+				if p, pErr := strconv.Atoi(portStr); pErr == nil && p > 0 && p <= 65535 {
+					portNum = p
+				}
+			}
+			if s.isSelfTarget(host, portNum) {
+				return nil, fmt.Errorf("blocked proxy target %s:%d", host, portNum)
+			}
+			conn, _, dialErr := s.mux.OpenStreamWithPayload(dctx, "media", host, portNum, nil)
+			return conn, dialErr
+		},
+	}
+	return newSiteProbeHTTPClient(tr, timeout), tr, nil
+}
+
+func (s *LocalProxyServer) newDirectHTTPClient(timeout time.Duration) (*http.Client, *http.Transport, error) {
+	if s.resolver == nil {
+		return nil, nil, errors.New("doh resolver unavailable")
+	}
+	tr := &http.Transport{
+		TLSClientConfig: s.testMuxTLSConfig(),
+		DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+			host, portStr, err := net.SplitHostPort(addr)
+			if err != nil {
+				host = addr
+				portStr = "443"
+			}
+			portNum := 443
+			if portStr != "" {
+				if p, pErr := strconv.Atoi(portStr); pErr == nil && p > 0 && p <= 65535 {
+					portNum = p
+				}
+			}
+			if s.isSelfTarget(host, portNum) {
+				return nil, fmt.Errorf("blocked target %s:%d", host, portNum)
+			}
+			dialHost := host
+			if net.ParseIP(host) == nil {
+				ips, rErr := s.resolver.LookupHost(dctx, host)
+				if rErr != nil || len(ips) == 0 {
+					if rErr == nil {
+						rErr = errors.New("doh returned no addresses")
+					}
+					return nil, rErr
+				}
+				for _, ip := range ips {
+					if !s.isSelfTarget(ip.String(), portNum) {
+						dialHost = ip.String()
+						break
+					}
+				}
+				if dialHost == host {
+					return nil, fmt.Errorf("blocked resolved target %s:%d", host, portNum)
+				}
+			}
+			return (&net.Dialer{
+				Timeout: timeout,
+				Control: s.currentDialControl(),
+			}).DialContext(dctx, network, net.JoinHostPort(dialHost, strconv.Itoa(portNum)))
+		},
+	}
+	return newSiteProbeHTTPClient(tr, timeout), tr, nil
+}
+
+func newSiteProbeHTTPClient(tr http.RoundTripper, timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 3 {
+				return errors.New("too many redirects")
+			}
+			return nil
+		},
+	}
+}
+
+type siteProbeOutcome struct {
+	ok        bool
+	status    int
+	ms        int64
+	errStr    string
+	finalHost string
+	body      []byte
+}
+
+func isTestSiteHTTPHealthy(status int) bool {
+	return status >= 100 && status <= 499 && status != 451
+}
+
+func probeSiteHTTP(ctx context.Context, cl *http.Client, domain string) siteProbeOutcome {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+domain+"/", nil)
+	if err != nil {
+		return siteProbeOutcome{errStr: err.Error()}
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+	req.Header.Set("Accept", "text/html,application/xhtml+xml")
+
+	t0 := time.Now()
+	resp, err := cl.Do(req)
+	ms := time.Since(t0).Milliseconds()
+	if err != nil {
+		return siteProbeOutcome{ms: ms, errStr: err.Error()}
+	}
+	defer resp.Body.Close()
+
+	finalHost := ""
+	if resp.Request != nil && resp.Request.URL != nil {
+		fh := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(resp.Request.URL.Hostname()), "."))
+		fh = strings.Trim(fh, "[]")
+		if fh != "" {
+			finalHost = fh
+		}
+	}
+	body, rErr := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	ok := isTestSiteHTTPHealthy(resp.StatusCode)
+	errStr := ""
+	if !ok {
+		errStr = fmt.Sprintf("HTTP %d", resp.StatusCode)
+	} else if rErr != nil && len(body) == 0 {
+		errStr = rErr.Error()
+	}
+	return siteProbeOutcome{
+		ok:        ok,
+		status:    resp.StatusCode,
+		ms:        ms,
+		errStr:    errStr,
+		finalHost: finalHost,
+		body:      body,
+	}
+}
+
+func (s *LocalProxyServer) siteMatcher() *DomainRuleMatcher {
+	if s.matcher != nil {
+		return s.matcher
+	}
+	return NewDomainRuleMatcher(s.getConfig())
+}
+
+func (s *LocalProxyServer) extractFilteredDeps(domain, finalHost string, body []byte) []string {
+	if len(body) == 0 {
+		return []string{}
+	}
+	matcher := s.siteMatcher()
+	base := finalHost
+	if base == "" {
+		base = domain
+	}
+	rawDeps := extractDiscoverDepsFromHTML(base, body, func(host string) bool {
+		if domain != "" && (host == domain || strings.HasSuffix(host, "."+domain)) {
+			return true
+		}
+		act := matcher.Classify(host)
+		return strings.EqualFold(strings.TrimSpace(act.Action), "PROXY")
+	})
+	if rawDeps == nil {
+		return []string{}
+	}
+	return rawDeps
+}
+
+func (s *LocalProxyServer) discoverSiteDependencies(ctx context.Context, domain string) ([]string, error) {
+	matcher := s.siteMatcher()
+	decision := matcher.Classify(domain)
+	useForcedTunnel := !strings.EqualFold(strings.TrimSpace(decision.Action), "PROXY") && s.mux != nil && !s.mux.isStopped()
+
+	cl := discoverDepsTestClient
+	var ownedTransport *http.Transport
+	if cl == nil {
+		var err error
+		if useForcedTunnel {
+			cl, ownedTransport, err = s.newForcedTunnelHTTPClient(4 * time.Second)
+		} else {
+			cl, ownedTransport, err = s.newLocalProxyHTTPClient(4 * time.Second)
+		}
+		if err != nil {
+			return []string{}, err
+		}
+	}
+	if ownedTransport != nil {
+		defer ownedTransport.CloseIdleConnections()
+	}
+
+	probe := probeSiteHTTP(ctx, cl, domain)
+	if probe.status == 0 && probe.errStr != "" {
+		return []string{}, errors.New(probe.errStr)
+	}
+	return s.extractFilteredDeps(domain, probe.finalHost, probe.body), nil
+}
+
+type testSiteResponse struct {
+	OK             bool     `json:"ok"`
+	Domain         string   `json:"domain"`
+	FinalHost      string   `json:"final_host"`
+	PACRoute       string   `json:"pac_route"`
+	PACRule        string   `json:"pac_rule"`
+	PACRole        string   `json:"pac_role"`
+	TUNActive      bool     `json:"tun_active"`
+	DohOK          bool     `json:"doh_ok"`
+	DohIPs         []string `json:"doh_ips"`
+	DirectOK       bool     `json:"direct_ok"`
+	DirectStatus   int      `json:"direct_status"`
+	DirectMs       int64    `json:"direct_ms"`
+	DirectErr      string   `json:"direct_err"`
+	ProxyOK        bool     `json:"proxy_ok"`
+	ProxyStatus    int      `json:"proxy_status"`
+	ProxyMs        int64    `json:"proxy_ms"`
+	ProxyErr       string   `json:"proxy_err"`
+	TunnelOK       bool     `json:"tunnel_ok"`
+	TunnelStatus   int      `json:"tunnel_status"`
+	TunnelMs       int64    `json:"tunnel_ms"`
+	TunnelErr      string   `json:"tunnel_err"`
+	Deps           []string `json:"deps"`
+	VerdictCode    string   `json:"verdict_code"`
+	VerdictRu      string   `json:"verdict_ru"`
+	CanAddToTunnel bool     `json:"can_add_to_tunnel"`
+}
+
+func (s *LocalProxyServer) handleTestSite(w http.ResponseWriter, r *http.Request) {
+	domain, ok := normalizeDiscoverDomain(r.URL.Query().Get("domain"))
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"ok":     false,
+			"domain": strings.TrimSpace(r.URL.Query().Get("domain")),
+			"error":  "invalid domain",
+		})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 6500*time.Millisecond)
+	defer cancel()
+
+	matcher := s.siteMatcher()
+	decision := matcher.Classify(domain)
+	pacRoute := strings.ToUpper(strings.TrimSpace(decision.Action))
+	if pacRoute == "" {
+		pacRoute = "DIRECT"
+	}
+	tunSnap := s.tunStatusSnapshot()
+	engineRunning := s.mux != nil && !s.mux.isStopped()
+	isRU := IsRUEcosystemDomain(domain) ||
+		decision.Rule == "direct_tld" ||
+		decision.Rule == "direct_builtin" ||
+		decision.Rule == "ru_cidr"
+
+	var (
+		dohOK     bool
+		dohIPs    = []string{}
+		dohAllRU  bool
+		directRes siteProbeOutcome
+		proxyRes  siteProbeOutcome
+		tunnelRes siteProbeOutcome
+	)
+
+	var wg sync.WaitGroup
+
+	// 1. DoH lookup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if s.resolver == nil {
+			return
+		}
+		dCtx, dCancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+		defer dCancel()
+		ips, err := s.resolver.LookupHost(dCtx, domain)
+		if err == nil && len(ips) > 0 {
+			dohOK = true
+			allRU := true
+			seen := make(map[string]struct{}, len(ips))
+			for _, ip := range ips {
+				if ip == nil {
+					continue
+				}
+				if !IsRussianIP(ip) {
+					allRU = false
+				}
+				sIP := ip.String()
+				if _, dup := seen[sIP]; !dup {
+					seen[sIP] = struct{}{}
+					dohIPs = append(dohIPs, sIP)
+					if len(dohIPs) >= 8 {
+						break
+					}
+				}
+			}
+			dohAllRU = allRU && len(dohIPs) > 0
+		}
+	}()
+
+	// 2. Direct probe (bounded 2.2s)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		dCtx, dCancel := context.WithTimeout(ctx, 2200*time.Millisecond)
+		defer dCancel()
+		cl := testSiteDirectClient
+		var tr *http.Transport
+		if cl == nil {
+			var err error
+			cl, tr, err = s.newDirectHTTPClient(2200 * time.Millisecond)
+			if err != nil {
+				directRes = siteProbeOutcome{errStr: err.Error()}
+				return
+			}
+		}
+		if tr != nil {
+			defer tr.CloseIdleConnections()
+		}
+		directRes = probeSiteHTTP(dCtx, cl, domain)
+	}()
+
+	// 3. Proxy probe via local 127.0.0.1:HTTPPort
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if !engineRunning {
+			proxyRes = siteProbeOutcome{errStr: "engine stopped"}
+			return
+		}
+		pCtx, pCancel := context.WithTimeout(ctx, 3500*time.Millisecond)
+		defer pCancel()
+		cl := testSiteProxyClient
+		var tr *http.Transport
+		if cl == nil {
+			var err error
+			cl, tr, err = s.newLocalProxyHTTPClient(3500 * time.Millisecond)
+			if err != nil {
+				proxyRes = siteProbeOutcome{errStr: err.Error()}
+				return
+			}
+		}
+		if tr != nil {
+			defer tr.CloseIdleConnections()
+		}
+		proxyRes = probeSiteHTTP(pCtx, cl, domain)
+	}()
+
+	// 4. Forced tunnel probe via s.mux when PAC route != PROXY
+	if pacRoute != "PROXY" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if !engineRunning {
+				tunnelRes = siteProbeOutcome{errStr: "engine stopped"}
+				return
+			}
+			tCtx, tCancel := context.WithTimeout(ctx, 4000*time.Millisecond)
+			defer tCancel()
+			cl := testSiteTunnelClient
+			var tr *http.Transport
+			if cl == nil {
+				var err error
+				cl, tr, err = s.newForcedTunnelHTTPClient(4000 * time.Millisecond)
+				if err != nil {
+					tunnelRes = siteProbeOutcome{errStr: err.Error()}
+					return
+				}
+			}
+			if tr != nil {
+				defer tr.CloseIdleConnections()
+			}
+			tunnelRes = probeSiteHTTP(tCtx, cl, domain)
+		}()
+	} else if !engineRunning {
+		tunnelRes = siteProbeOutcome{errStr: "engine stopped"}
+	}
+
+	wg.Wait()
+
+	if dohAllRU && pacRoute != "PROXY" {
+		isRU = true
+	}
+
+	finalHost := domain
+	switch {
+	case pacRoute != "PROXY" && tunnelRes.finalHost != "":
+		finalHost = tunnelRes.finalHost
+	case proxyRes.finalHost != "":
+		finalHost = proxyRes.finalHost
+	case directRes.finalHost != "":
+		finalHost = directRes.finalHost
+	}
+
+	var htmlForDeps []byte
+	switch {
+	case pacRoute != "PROXY" && tunnelRes.ok && len(tunnelRes.body) > 0:
+		htmlForDeps = tunnelRes.body
+	case pacRoute == "PROXY" && proxyRes.ok && len(proxyRes.body) > 0:
+		htmlForDeps = proxyRes.body
+	case !isRU && directRes.ok && len(directRes.body) > 0:
+		htmlForDeps = directRes.body
+	}
+	deps := s.extractFilteredDeps(domain, finalHost, htmlForDeps)
+
+	var verdictCode, verdictRu string
+	var canAddToTunnel bool
+
+	switch {
+	case !engineRunning:
+		verdictCode = "ENGINE_STOPPED"
+		verdictRu = "Туннель выключен — запустите подключение, чтобы проверить сайт через обход."
+		canAddToTunnel = false
+
+	case pacRoute == "PROXY":
+		if proxyRes.ok {
+			verdictCode = "TUNNEL_OK"
+			verdictRu = "Сайт уже настроен через туннель и открывается нормально."
+			canAddToTunnel = false
+		} else {
+			var muxSnap MuxManagerSnapshot
+			if s.mux != nil {
+				muxSnap = s.mux.Snapshot()
+			}
+			if directRes.ok || (!muxSnap.Connected && muxSnap.LastConnectError != "") {
+				verdictCode = "TUNNEL_STALLED"
+				verdictRu = "Сайт должен идти через туннель, но соединение через туннель не прошло — нажмите «Починить всё» или смените узел."
+			} else {
+				verdictCode = "SITE_UNREACHABLE_BOTH"
+				verdictRu = "Сайт не открывается ни напрямую, ни через туннель — проверьте адрес или доступность сервиса."
+			}
+			canAddToTunnel = false
+		}
+
+	default:
+		geoBlockedDirect := !isRU &&
+			(directRes.status == http.StatusForbidden || directRes.status == http.StatusUnavailableForLegalReasons) &&
+			tunnelRes.ok && tunnelRes.status >= 200 && tunnelRes.status < 400
+		switch {
+		case (!directRes.ok || geoBlockedDirect) && tunnelRes.ok:
+			verdictCode = "NEEDS_TUNNEL_RULE"
+			verdictRu = "Сайт не открывается напрямую (или заблокирован для региона), но загружается через туннель — добавьте его в туннель."
+			canAddToTunnel = true
+		case directRes.ok && isRU:
+			verdictCode = "DIRECT_OK_RU"
+			verdictRu = "Российский сайт — идёт напрямую без туннеля и открывается нормально."
+			canAddToTunnel = false
+		case directRes.ok:
+			verdictCode = "DIRECT_OK"
+			verdictRu = "Сайт идёт напрямую (без туннеля) и открывается нормально."
+			canAddToTunnel = tunnelRes.ok
+		default:
+			verdictCode = "SITE_UNREACHABLE_BOTH"
+			verdictRu = "Сайт не открывается ни напрямую, ни через туннель — проверьте адрес или доступность сервиса."
+			canAddToTunnel = false
+		}
+	}
+
+	writeJSON(w, http.StatusOK, testSiteResponse{
+		OK:             true,
+		Domain:         domain,
+		FinalHost:      finalHost,
+		PACRoute:       pacRoute,
+		PACRule:        decision.Rule,
+		PACRole:        decision.Role,
+		TUNActive:      tunSnap.Active,
+		DohOK:          dohOK,
+		DohIPs:         dohIPs,
+		DirectOK:       directRes.ok,
+		DirectStatus:   directRes.status,
+		DirectMs:       directRes.ms,
+		DirectErr:      directRes.errStr,
+		ProxyOK:        proxyRes.ok,
+		ProxyStatus:    proxyRes.status,
+		ProxyMs:        proxyRes.ms,
+		ProxyErr:       proxyRes.errStr,
+		TunnelOK:       tunnelRes.ok,
+		TunnelStatus:   tunnelRes.status,
+		TunnelMs:       tunnelRes.ms,
+		TunnelErr:      tunnelRes.errStr,
+		Deps:           deps,
+		VerdictCode:    verdictCode,
+		VerdictRu:      verdictRu,
+		CanAddToTunnel: canAddToTunnel,
+	})
+}
+
+func (s *LocalProxyServer) handleSpeedtest(w http.ResponseWriter, r *http.Request) {
+	reqBytes := int64(5000000)
+	if q := strings.TrimSpace(r.URL.Query().Get("bytes")); q != "" {
+		if n, err := strconv.ParseInt(q, 10, 64); err == nil {
+			reqBytes = n
+		}
+	}
+	if reqBytes < 500000 {
+		reqBytes = 500000
+	} else if reqBytes > 10000000 {
+		reqBytes = 10000000
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+	defer cancel()
+
+	cl := s.speedtestClient
+	var tr *http.Transport
+	if cl == nil {
+		if s.mux == nil || s.mux.isStopped() {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":            false,
+				"download_mbps": 0.0,
+				"ttfb_ms":       0,
+				"bytes_read":    0,
+				"elapsed_ms":    0,
+				"grade":         "stopped",
+				"verdict_ru":    "Туннель не запущен — нажмите «Запустить» для замера скорости",
+				"error":         "engine_stopped",
+			})
+			return
+		}
+		var err error
+		cl, tr, err = s.newForcedTunnelHTTPClient(11 * time.Second)
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":            false,
+				"download_mbps": 0.0,
+				"ttfb_ms":       0,
+				"bytes_read":    0,
+				"elapsed_ms":    0,
+				"grade":         "stopped",
+				"verdict_ru":    "Туннель не готов — попробуйте через пару секунд",
+				"error":         err.Error(),
+			})
+			return
+		}
+	}
+	if tr != nil {
+		defer tr.CloseIdleConnections()
+	}
+
+	targetURL := strings.TrimSpace(s.speedtestURL)
+	if targetURL == "" {
+		targetURL = fmt.Sprintf("https://speed.cloudflare.com/__down?bytes=%d", reqBytes)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0")
+	req.Header.Set("Cache-Control", "no-store")
+
+	tStart := time.Now()
+	resp, err := cl.Do(req)
+	ttfbMs := time.Since(tStart).Milliseconds()
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":            false,
+			"download_mbps": 0.0,
+			"ttfb_ms":       ttfbMs,
+			"bytes_read":    0,
+			"elapsed_ms":    ttfbMs,
+			"grade":         "error",
+			"verdict_ru":    "Не удалось замерить скорость через туннель — проверьте диагностику",
+			"error":         err.Error(),
+		})
+		return
+	}
+	defer resp.Body.Close()
+
+	bodyCtx, bodyCancel := context.WithTimeout(ctx, 5*time.Second)
+	doneCh := make(chan struct{})
+	defer func() {
+		close(doneCh)
+		bodyCancel()
+	}()
+	go func() {
+		select {
+		case <-bodyCtx.Done():
+			_ = resp.Body.Close()
+		case <-doneCh:
+		}
+	}()
+
+	tBody := time.Now()
+	buf := make([]byte, 64*1024)
+	var bytesRead int64
+	for bytesRead < reqBytes {
+		rem := reqBytes - bytesRead
+		if int64(len(buf)) > rem {
+			buf = buf[:rem]
+		}
+		n, rErr := resp.Body.Read(buf)
+		if n > 0 {
+			bytesRead += int64(n)
+		}
+		if rErr != nil {
+			break
+		}
+	}
+	dlDur := time.Since(tBody)
+	if dlDur < time.Millisecond {
+		dlDur = time.Millisecond
+	}
+	totalMs := time.Since(tStart).Milliseconds()
+	mbps := (float64(bytesRead) * 8.0) / (dlDur.Seconds() * 1000000.0)
+	if resp.StatusCode >= 400 && bytesRead == 0 {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":            false,
+			"download_mbps": 0.0,
+			"ttfb_ms":       ttfbMs,
+			"bytes_read":    0,
+			"elapsed_ms":    totalMs,
+			"grade":         "error",
+			"verdict_ru":    fmt.Sprintf("Сервер замера вернул HTTP %d", resp.StatusCode),
+			"error":         fmt.Sprintf("HTTP %d", resp.StatusCode),
+		})
+		return
+	}
+
+	grade := "slow"
+	verdictRu := "Низкая скорость — запустите диагностику или проверьте сеть"
+	switch {
+	case mbps >= 35.0:
+		grade = "excellent"
+		verdictRu = "Отлично — потянет YouTube 4K, Discord и AI без задержек"
+	case mbps >= 12.0:
+		grade = "good"
+		verdictRu = "Хорошо — хватит для YouTube 1080p/2K, Discord и AI"
+	case mbps >= 3.0:
+		grade = "fair"
+		verdictRu = "Умеренно — хватит для AI, сайтов и YouTube 720p"
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            bytesRead > 0,
+		"download_mbps": float64(int(mbps*10+0.5)) / 10.0,
+		"ttfb_ms":       ttfbMs,
+		"bytes_read":    bytesRead,
+		"elapsed_ms":    totalMs,
+		"grade":         grade,
+		"verdict_ru":    verdictRu,
+		"error":         "",
+	})
+}
+
+func extractDiscoverDepsFromHTML(baseDomain string, html []byte, isAlreadyProxied func(string) bool) []string {
+	text := string(html)
+	var rawVals []string
+	for _, m := range discoverDepsAttrRe.FindAllStringSubmatch(text, -1) {
+		if len(m) > 1 {
+			rawVals = append(rawVals, m[1])
+		}
+	}
+	for _, m := range discoverDepsCssUrlRe.FindAllStringSubmatch(text, -1) {
+		if len(m) > 1 {
+			rawVals = append(rawVals, m[1])
+		}
+	}
+
+	deps := make([]string, 0, 8)
+	seen := make(map[string]struct{})
+	for _, rv := range rawVals {
+		v := strings.TrimSpace(rv)
+		if v == "" || strings.HasPrefix(v, "data:") || strings.HasPrefix(v, "javascript:") || strings.HasPrefix(v, "mailto:") || strings.HasPrefix(v, "#") {
+			continue
+		}
+		if strings.HasPrefix(v, "//") {
+			v = "https:" + v
+		}
+		if !strings.HasPrefix(strings.ToLower(v), "http://") && !strings.HasPrefix(strings.ToLower(v), "https://") {
+			continue
+		}
+		u, err := url.Parse(v)
+		if err != nil {
+			continue
+		}
+		h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+		h = strings.Trim(h, "[]")
+		if h == "" || !strings.Contains(h, ".") || net.ParseIP(h) != nil {
+			continue
+		}
+		if h == baseDomain || strings.HasSuffix(h, "."+baseDomain) {
+			continue
+		}
+		if isDiscoverPrivateOrIgnoredHost(h) || isDiscoverBlockedSuffixOrAnalytics(h) {
+			continue
+		}
+		if isAlreadyProxied != nil && isAlreadyProxied(h) {
+			continue
+		}
+		if _, ok := seen[h]; ok {
+			continue
+		}
+		seen[h] = struct{}{}
+		deps = append(deps, h)
+		if len(deps) >= 8 {
+			break
+		}
+	}
+	return deps
 }
 
 func (s *LocalProxyServer) scheduleTempExpiryLocked(expiresAt time.Time) {
@@ -1078,6 +2294,8 @@ func (s *LocalProxyServer) handleReloadRules(w http.ResponseWriter, r *http.Requ
 		ProxyAll             *bool           `json:"proxy_all"`
 		TunMode              *bool           `json:"tun_mode"`
 		WSLBridge            *bool           `json:"wsl_bridge"`
+		LANSharing           *bool           `json:"lan_sharing"`
+		LANProxyAll          *bool           `json:"lan_proxy_all"`
 		InstantWake          *bool           `json:"instant_wake"`
 	}
 	raw, _ := io.ReadAll(io.LimitReader(r.Body, 512*1024))
@@ -1140,6 +2358,14 @@ func (s *LocalProxyServer) handleReloadRules(w http.ResponseWriter, r *http.Requ
 			cfg.EnableWSLBridge = *body.WSLBridge
 			cfg.V2.WSLBridge = *body.WSLBridge
 		}
+		if body.LANSharing != nil {
+			cfg.EnableLANSharing = *body.LANSharing
+			cfg.V2.LANSharing = *body.LANSharing
+		}
+		if body.LANProxyAll != nil {
+			cfg.LANProxyAll = *body.LANProxyAll
+			cfg.V2.LANProxyAll = *body.LANProxyAll
+		}
 		if body.InstantWake != nil {
 			iw := *body.InstantWake
 			cfg.V2.InstantWake = &iw
@@ -1190,6 +2416,7 @@ func (s *LocalProxyServer) handleReloadRules(w http.ResponseWriter, r *http.Requ
 	s.mu.Unlock()
 
 	s.syncWSLBridge()
+	s.syncLANSharing()
 	s.syncTUNState()
 	tunSnap := s.tunStatusSnapshot()
 	curCfg := s.getConfig()
@@ -1209,6 +2436,9 @@ func (s *LocalProxyServer) handleReloadRules(w http.ResponseWriter, r *http.Requ
 		"tun_status":              tunSnap.Status,
 		"wsl_bridge":              curCfg.EnableWSLBridge,
 		"wsl_bridge_ip":           s.WSLBridgeIP(),
+		"lan_sharing":             curCfg.EnableLANSharing,
+		"lan_proxy_all":           curCfg.LANProxyAll,
+		"lan_ip":                  s.LANShareIP(),
 	})
 }
 
@@ -1365,7 +2595,7 @@ func (s *LocalProxyServer) handleHealMCPAPI(w http.ResponseWriter, r *http.Reque
 	}
 	_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body)
 	if strings.EqualFold(strings.TrimSpace(body.Action), "rollback") {
-		n, err := RollbackMCPConfigs()
+		n, err := RollbackMCPConfigs(mcpHealerTestPaths...)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 			return
@@ -1379,7 +2609,7 @@ func (s *LocalProxyServer) handleHealMCPAPI(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "restored": n})
 		return
 	}
-	rep := HealMCPConfigs(s.HTTPPort())
+	rep := HealMCPConfigs(s.HTTPPort(), mcpHealerTestPaths...)
 	if s.mux != nil {
 		s.mux.PublishXRayEvent(XRayEvent{
 			Kind:   "mcp_heal",
@@ -1393,6 +2623,14 @@ func (s *LocalProxyServer) handleHealMCPAPI(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *LocalProxyServer) handleHTTPConnect(w http.ResponseWriter, r *http.Request, isWSL bool) {
+	origin := originLoopback
+	if isWSL {
+		origin = originWSL
+	}
+	s.handleHTTPConnectWithOrigin(w, r, origin)
+}
+
+func (s *LocalProxyServer) handleHTTPConnectWithOrigin(w http.ResponseWriter, r *http.Request, origin listenerOrigin) {
 	host, portStr, err := net.SplitHostPort(r.Host)
 	port := 443
 	if err != nil {
@@ -1423,7 +2661,7 @@ func (s *LocalProxyServer) handleHTTPConnect(w http.ResponseWriter, r *http.Requ
 	if rw.Reader.Buffered() > 0 {
 		wrapped = &prefixedConn{Conn: clientConn, r: rw.Reader}
 	}
-	s.bridgeTCPConnection(r.Context(), wrapped, host, port, "CONNECT", isWSL)
+	s.bridgeTCPConnectionWithOrigin(r.Context(), wrapped, host, port, "CONNECT", origin)
 }
 
 var hopByHopHeaders = []string{
@@ -1456,6 +2694,14 @@ func stripHopByHopHeaders(h http.Header) {
 }
 
 func (s *LocalProxyServer) handleHTTPForward(w http.ResponseWriter, r *http.Request, isWSL bool) {
+	origin := originLoopback
+	if isWSL {
+		origin = originWSL
+	}
+	s.handleHTTPForwardWithOrigin(w, r, origin)
+}
+
+func (s *LocalProxyServer) handleHTTPForwardWithOrigin(w http.ResponseWriter, r *http.Request, origin listenerOrigin) {
 	host := r.URL.Hostname()
 	port := 80
 	if p := r.URL.Port(); p != "" {
@@ -1468,6 +2714,12 @@ func (s *LocalProxyServer) handleHTTPForward(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	decision := s.matcher.Classify(host)
+	if origin == originLAN && s.getConfig() != nil && s.getConfig().LANProxyAll && decision.Action == "DIRECT" &&
+		decision.Rule != "custom_direct" && decision.Rule != "direct_builtin" && decision.Rule != "direct_tld" &&
+		decision.Rule != "self_bypass" && decision.Rule != "ru_cidr" && net.ParseIP(host) == nil && !IsRUEcosystemDomain(host) {
+		decision.Action = "PROXY"
+		decision.Rule = "lan_all"
+	}
 	var pid int
 	var proc string
 	if ra, rerr := net.ResolveTCPAddr("tcp", r.RemoteAddr); rerr == nil {
@@ -1476,25 +2728,26 @@ func (s *LocalProxyServer) handleHTTPForward(w http.ResponseWriter, r *http.Requ
 
 	dialCtx, dialCancel := context.WithTimeout(r.Context(), 10*time.Second)
 	t0 := time.Now()
-	upstream, nodeUsed, err := s.dialUpstreamTCPDetailed(dialCtx, &decision, host, port, isWSL)
+	upstream, nodeUsed, err := s.dialUpstreamTCPDetailedWithOrigin(dialCtx, &decision, host, port, origin, nil)
 	dialCancel()
 	pingMs := time.Since(t0).Milliseconds()
 	errStr := ""
 	if err != nil {
 		errStr = err.Error()
 	}
-	s.radar.Record(RouteRadarEntry{
-		PID:     pid,
-		Process: proc,
-		Domain:  host,
-		Port:    port,
-		Proto:   "HTTP",
-		Action:  decision.Action,
-		Rule:    decision.Rule,
-		Node:    nodeUsed,
-		Role:    decision.Role,
-		PingMs:  pingMs,
-		Error:   errStr,
+	seq := s.radar.Record(RouteRadarEntry{
+		PID:              pid,
+		Process:          proc,
+		Domain:           host,
+		Port:             port,
+		Proto:            "HTTP",
+		Action:           decision.Action,
+		Rule:             decision.Rule,
+		Node:             nodeUsed,
+		Role:             decision.Role,
+		PingMs:           pingMs,
+		Error:            errStr,
+		SuspectedBlocked: isSuspectedBlockError(decision.Action, host, errStr),
 	})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
@@ -1507,6 +2760,9 @@ func (s *LocalProxyServer) handleHTTPForward(w http.ResponseWriter, r *http.Requ
 	outReq.RequestURI = ""
 	stripHopByHopHeaders(outReq.Header)
 	if err := outReq.Write(upstream); err != nil {
+		if isSuspectedBlockError(decision.Action, host, err.Error()) {
+			s.radar.MarkBlocked(seq, err.Error())
+		}
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
@@ -1515,6 +2771,9 @@ func (s *LocalProxyServer) handleHTTPForward(w http.ResponseWriter, r *http.Requ
 	_ = upstream.SetReadDeadline(time.Now().Add(30 * time.Second))
 	resp, err := http.ReadResponse(bufio.NewReader(upstream), outReq)
 	if err != nil {
+		if isSuspectedBlockError(decision.Action, host, err.Error()) {
+			s.radar.MarkBlocked(seq, err.Error())
+		}
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
@@ -1532,6 +2791,14 @@ func (s *LocalProxyServer) handleHTTPForward(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *LocalProxyServer) acceptSOCKSLoop(ln net.Listener, isWSL bool) {
+	origin := originLoopback
+	if isWSL {
+		origin = originWSL
+	}
+	s.acceptSOCKSLoopWithOrigin(ln, origin)
+}
+
+func (s *LocalProxyServer) acceptSOCKSLoopWithOrigin(ln net.Listener, origin listenerOrigin) {
 	for {
 		c, err := ln.Accept()
 		if err != nil {
@@ -1545,11 +2812,12 @@ func (s *LocalProxyServer) acceptSOCKSLoop(ln net.Listener, isWSL bool) {
 				continue
 			}
 		}
-		go s.handleSOCKS5Conn(c, isWSL)
+		go s.handleSOCKS5ConnWithOrigin(c, origin)
 	}
 }
 
-func (s *LocalProxyServer) handleSOCKS5Conn(c net.Conn, isWSL bool) {
+func (s *LocalProxyServer) handleSOCKS5ConnWithOrigin(c net.Conn, origin listenerOrigin) {
+	isWSL := origin == originWSL
 	defer c.Close()
 	_ = c.SetDeadline(time.Now().Add(15 * time.Second))
 
@@ -1582,15 +2850,21 @@ func (s *LocalProxyServer) handleSOCKS5Conn(c net.Conn, isWSL bool) {
 
 	switch cmd {
 	case 0x01: // CONNECT
-		if targetPort <= 0 || targetPort > 65535 || s.isSelfTarget(targetHost, targetPort) || (isWSL && s.isWSLRestrictedHost(targetHost)) {
+		if targetPort <= 0 || targetPort > 65535 || s.isTargetForbiddenForOrigin(origin, targetHost, targetPort) {
 			_, _ = c.Write([]byte{0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 			return
 		}
 		decision := s.matcher.Classify(targetHost)
+		if origin == originLAN && s.getConfig() != nil && s.getConfig().LANProxyAll && decision.Action == "DIRECT" &&
+			decision.Rule != "custom_direct" && decision.Rule != "direct_builtin" && decision.Rule != "direct_tld" &&
+			decision.Rule != "self_bypass" && decision.Rule != "ru_cidr" && net.ParseIP(targetHost) == nil && !IsRUEcosystemDomain(targetHost) {
+			decision.Action = "PROXY"
+			decision.Rule = "lan_all"
+		}
 		pid, proc := LookupProcessForConnection(c.RemoteAddr(), s.HTTPPort(), s.SOCKSPort())
 		t0 := time.Now()
 		dialCtx, cancelDial := context.WithTimeout(context.Background(), 15*time.Second)
-		upstream, nodeUsed, uerr := s.dialUpstreamTCPDetailed(dialCtx, &decision, targetHost, targetPort, isWSL)
+		upstream, nodeUsed, uerr := s.dialUpstreamTCPDetailedWithOrigin(dialCtx, &decision, targetHost, targetPort, origin, nil)
 		cancelDial()
 		lat := time.Since(t0).Milliseconds()
 		errStr := ""
@@ -1598,17 +2872,18 @@ func (s *LocalProxyServer) handleSOCKS5Conn(c net.Conn, isWSL bool) {
 			errStr = uerr.Error()
 		}
 		seq := s.radar.Record(RouteRadarEntry{
-			PID:     pid,
-			Process: proc,
-			Domain:  targetHost,
-			Port:    targetPort,
-			Proto:   "SOCKS5",
-			Action:  decision.Action,
-			Rule:    decision.Rule,
-			Node:    nodeUsed,
-			Role:    decision.Role,
-			PingMs:  lat,
-			Error:   errStr,
+			PID:              pid,
+			Process:          proc,
+			Domain:           targetHost,
+			Port:             targetPort,
+			Proto:            "SOCKS5",
+			Action:           decision.Action,
+			Rule:             decision.Rule,
+			Node:             nodeUsed,
+			Role:             decision.Role,
+			PingMs:           lat,
+			Error:            errStr,
+			SuspectedBlocked: isSuspectedBlockError(decision.Action, targetHost, errStr),
 		})
 		if uerr != nil {
 			_, _ = c.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
@@ -1616,8 +2891,11 @@ func (s *LocalProxyServer) handleSOCKS5Conn(c net.Conn, isWSL bool) {
 		}
 		defer upstream.Close()
 		_, _ = c.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
-		up, down := s.relayBidirectional(c, upstream)
+		up, down, upReadErr := s.relayBidirectionalWithErr(c, upstream)
 		s.radar.UpdateTraffic(seq, up, down, "")
+		if decision.Action == "DIRECT" && up > 0 && down == 0 && upReadErr != nil && isSuspectedBlockError("DIRECT", targetHost, upReadErr.Error()) {
+			s.radar.MarkBlocked(seq, upReadErr.Error())
+		}
 
 	case 0x03: // UDP ASSOCIATE
 		s.handleSOCKS5UDPAssociate(c, isWSL)
@@ -1730,7 +3008,21 @@ func (s *LocalProxyServer) handleSOCKS5UDPAssociate(tcpCtrl net.Conn, isWSL bool
 }
 
 func (s *LocalProxyServer) bridgeTCPConnection(ctx context.Context, client net.Conn, host string, port int, protoLabel string, isWSL bool) {
+	origin := originLoopback
+	if isWSL {
+		origin = originWSL
+	}
+	s.bridgeTCPConnectionWithOrigin(ctx, client, host, port, protoLabel, origin)
+}
+
+func (s *LocalProxyServer) bridgeTCPConnectionWithOrigin(ctx context.Context, client net.Conn, host string, port int, protoLabel string, origin listenerOrigin) {
 	decision := s.matcher.Classify(host)
+	if origin == originLAN && s.getConfig() != nil && s.getConfig().LANProxyAll && decision.Action == "DIRECT" &&
+		decision.Rule != "custom_direct" && decision.Rule != "direct_builtin" && decision.Rule != "direct_tld" &&
+		decision.Rule != "self_bypass" && decision.Rule != "ru_cidr" && net.ParseIP(host) == nil && !IsRUEcosystemDomain(host) {
+		decision.Action = "PROXY"
+		decision.Rule = "lan_all"
+	}
 	pid, proc := LookupProcessForConnection(client.RemoteAddr(), s.HTTPPort(), s.SOCKSPort())
 	if strings.EqualFold(decision.Action, "PROXY") && IsAIProcessName(proc) && !IsMediaOnlyDomain(host) {
 		decision.Role = "ai"
@@ -1742,31 +3034,35 @@ func (s *LocalProxyServer) bridgeTCPConnection(ctx context.Context, client net.C
 		dialCtx, dialCancel = context.WithTimeout(ctx, 15*time.Second)
 		defer dialCancel()
 	}
-	upstream, nodeUsed, err := s.dialUpstreamTCPDetailedWithClient(dialCtx, &decision, host, port, isWSL, &client)
+	upstream, nodeUsed, err := s.dialUpstreamTCPDetailedWithOrigin(dialCtx, &decision, host, port, origin, &client)
 	lat := time.Since(t0).Milliseconds()
 	errStr := ""
 	if err != nil {
 		errStr = err.Error()
 	}
 	seq := s.radar.Record(RouteRadarEntry{
-		PID:     pid,
-		Process: proc,
-		Domain:  host,
-		Port:    port,
-		Proto:   protoLabel,
-		Action:  decision.Action,
-		Rule:    decision.Rule,
-		Node:    nodeUsed,
-		Role:    decision.Role,
-		PingMs:  lat,
-		Error:   errStr,
+		PID:              pid,
+		Process:          proc,
+		Domain:           host,
+		Port:             port,
+		Proto:            protoLabel,
+		Action:           decision.Action,
+		Rule:             decision.Rule,
+		Node:             nodeUsed,
+		Role:             decision.Role,
+		PingMs:           lat,
+		Error:            errStr,
+		SuspectedBlocked: isSuspectedBlockError(decision.Action, host, errStr),
 	})
 	if err != nil {
 		return
 	}
 	defer upstream.Close()
-	up, down := s.relayBidirectional(client, upstream)
+	up, down, upReadErr := s.relayBidirectionalWithErr(client, upstream)
 	s.radar.UpdateTraffic(seq, up, down, "")
+	if decision.Action == "DIRECT" && up > 0 && down == 0 && upReadErr != nil && isSuspectedBlockError("DIRECT", host, upReadErr.Error()) {
+		s.radar.MarkBlocked(seq, upReadErr.Error())
+	}
 }
 
 func (s *LocalProxyServer) dialUpstreamTCP(ctx context.Context, decision RuleAction, host string, port int, isWSL bool) (net.Conn, string, error) {
@@ -1778,20 +3074,28 @@ func (s *LocalProxyServer) dialUpstreamTCPDetailed(ctx context.Context, decision
 }
 
 func (s *LocalProxyServer) dialUpstreamTCPDetailedWithClient(ctx context.Context, decision *RuleAction, host string, port int, isWSL bool, clientPtr *net.Conn) (net.Conn, string, error) {
+	origin := originLoopback
+	if isWSL {
+		origin = originWSL
+	}
+	return s.dialUpstreamTCPDetailedWithOrigin(ctx, decision, host, port, origin, clientPtr)
+}
+
+func (s *LocalProxyServer) dialUpstreamTCPDetailedWithOrigin(ctx context.Context, decision *RuleAction, host string, port int, origin listenerOrigin, clientPtr *net.Conn) (net.Conn, string, error) {
 	if decision == nil {
 		decision = &RuleAction{Action: "DIRECT", Rule: "empty", Role: "ai"}
 	}
 	if port <= 0 || port > 65535 {
 		return nil, decision.Action, fmt.Errorf("invalid port %d", port)
 	}
-	if s.isSelfTarget(host, port) || (isWSL && s.isWSLRestrictedHost(host)) {
+	if s.isTargetForbiddenForOrigin(origin, host, port) {
 		return nil, decision.Action, fmt.Errorf("blocked proxy target %s:%d", host, port)
 	}
 
 	var preResolvedIPs []net.IP
-	// Only for catch-all proxy_all (never override explicit ai/antigravity/custom_proxy rules),
+	// Only for catch-all proxy_all / lan_all (never override explicit ai/antigravity/custom_proxy rules),
 	// if host resolves exclusively to Russian ISP/cloud IPs, route DIRECT under rule "ru_cidr".
-	if decision.Action == "PROXY" && decision.Rule == "proxy_all" && net.ParseIP(host) == nil && s.resolver != nil {
+	if decision.Action == "PROXY" && (decision.Rule == "proxy_all" || decision.Rule == "lan_all") && net.ParseIP(host) == nil && s.resolver != nil {
 		if ips, err := s.resolver.LookupHost(ctx, host); err == nil && len(ips) > 0 {
 			allRU := true
 			for _, ip := range ips {
@@ -1819,10 +3123,19 @@ func (s *LocalProxyServer) dialUpstreamTCPDetailedWithClient(ctx context.Context
 	}
 
 	// Direct outbound: strictly resolve hostnames via DoH without falling back to OS DNS,
-	// and block DNS rebinding into local proxy ports or restricted WSL targets.
+	// and block DNS rebinding into local proxy ports or restricted WSL/LAN targets.
+	isIPRestricted := func(ip net.IP) bool {
+		if origin == originWSL {
+			return s.isWSLRestrictedIP(ip)
+		}
+		if origin == originLAN {
+			return s.isLANRestrictedIP(ip)
+		}
+		return false
+	}
 	dialHost := host
 	if ip := net.ParseIP(host); ip != nil {
-		if s.isSelfTarget(ip.String(), port) || (isWSL && s.isWSLRestrictedIP(ip)) {
+		if s.isSelfTarget(ip.String(), port) || isIPRestricted(ip) {
 			return nil, "DIRECT", fmt.Errorf("blocked direct IP target %s:%d", ip.String(), port)
 		}
 	} else {
@@ -1845,8 +3158,8 @@ func (s *LocalProxyServer) dialUpstreamTCPDetailedWithClient(ctx context.Context
 			if s.isSelfTarget(ip.String(), port) {
 				return nil, "DIRECT", fmt.Errorf("doh resolved to blocked self target %s:%d", ip.String(), port)
 			}
-			if isWSL && s.isWSLRestrictedIP(ip) {
-				return nil, "DIRECT", fmt.Errorf("doh resolved to restricted wsl ip %s", ip.String())
+			if isIPRestricted(ip) {
+				return nil, "DIRECT", fmt.Errorf("doh resolved to restricted bridge ip %s", ip.String())
 			}
 			if chosen == nil {
 				chosen = ip
@@ -1862,6 +3175,11 @@ func (s *LocalProxyServer) dialUpstreamTCPDetailedWithClient(ctx context.Context
 }
 
 func (s *LocalProxyServer) relayBidirectional(a, b net.Conn) (up int64, down int64) {
+	up, down, _ = s.relayBidirectionalWithErr(a, b)
+	return up, down
+}
+
+func (s *LocalProxyServer) relayBidirectionalWithErr(a, b net.Conn) (up int64, down int64, bReadErr error) {
 	s.activeConns.Add(1)
 	defer s.activeConns.Add(-1)
 
@@ -1882,6 +3200,7 @@ func (s *LocalProxyServer) relayBidirectional(a, b net.Conn) (up int64, down int
 		defer wg.Done()
 		n, copyErr := io.Copy(a, b)
 		down = n
+		bReadErr = copyErr
 		s.bytesDown.Add(n)
 		if cw, ok := a.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
@@ -1893,7 +3212,7 @@ func (s *LocalProxyServer) relayBidirectional(a, b net.Conn) (up int64, down int
 		}
 	}()
 	wg.Wait()
-	return up, down
+	return up, down, bReadErr
 }
 
 func readSOCKSAddr(r io.Reader, atyp byte) (string, error) {

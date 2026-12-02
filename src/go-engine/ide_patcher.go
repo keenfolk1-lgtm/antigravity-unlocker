@@ -41,11 +41,12 @@ var (
 
 // AntigravityPatchOptions controls discovery, check-only inspection, and binary patching.
 type AntigravityPatchOptions struct {
-	CheckOnly        bool
-	TiersOnly        bool
-	RestartProcesses bool
-	ExplicitPaths    []string
-	ResignFunc       func(string) error
+	CheckOnly         bool
+	TiersOnly         bool
+	RestartProcesses  bool
+	ExplicitPaths     []string
+	ResignFunc        func(string) error
+	StopProcessesFunc func(string)
 }
 
 // AntigravityBinaryPatchResult describes the inspection or patch outcome for one language_server binary.
@@ -455,7 +456,11 @@ func PatchSingleLanguageServerBinary(binPath string, opts AntigravityPatchOption
 	res.ProxyVerified, _ = hasAnyOffsets(binPath, patAgLsProxy)
 
 	if res.PatchedNow && opts.RestartProcesses {
-		StopLanguageServerProcessesForPath(binPath)
+		stopFn := opts.StopProcessesFunc
+		if stopFn == nil {
+			stopFn = StopLanguageServerProcessesForPath
+		}
+		stopFn(binPath)
 	}
 	return res
 }

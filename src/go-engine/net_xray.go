@@ -36,10 +36,11 @@ type RouteRadarEntry struct {
 	Rule      string `json:"rule"`
 	Node      string `json:"node"`
 	Role      string `json:"role"`
-	PingMs    int64  `json:"ping_ms"`
-	BytesUp   int64  `json:"bytes_up"`
-	BytesDown int64  `json:"bytes_down"`
-	Error     string `json:"error,omitempty"`
+	PingMs           int64  `json:"ping_ms"`
+	BytesUp          int64  `json:"bytes_up"`
+	BytesDown        int64  `json:"bytes_down"`
+	Error            string `json:"error,omitempty"`
+	SuspectedBlocked bool   `json:"suspected_blocked,omitempty"`
 }
 
 type radarUDPKey struct {
@@ -211,6 +212,52 @@ func (r *RouteRadar) UpdateTraffic(seq uint64, bytesUp, bytesDown int64, errStr 
 		}
 	}
 	r.mu.Unlock()
+}
+
+// MarkBlocked flags an existing RouteRadar entry as suspected blocked when a DIRECT transfer fails/resets.
+func (r *RouteRadar) MarkBlocked(seq uint64, errStr string) {
+	if r == nil || seq == 0 {
+		return
+	}
+	r.mu.Lock()
+	if node, ok := r.seqIndex[seq]; ok && node != nil {
+		node.entry.SuspectedBlocked = true
+		if errStr != "" && node.entry.Error == "" {
+			node.entry.Error = errStr
+		}
+	}
+	r.mu.Unlock()
+}
+
+func isSuspectedBlockError(action, domain, errStr string) bool {
+	if !strings.EqualFold(action, "DIRECT") || strings.TrimSpace(errStr) == "" {
+		return false
+	}
+	d := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
+	if d == "" || !strings.Contains(d, ".") || net.ParseIP(d) != nil {
+		return false
+	}
+	if strings.HasSuffix(d, ".ru") || strings.HasSuffix(d, ".su") || strings.HasSuffix(d, ".xn--p1ai") ||
+		strings.HasSuffix(d, ".local") || isPixelStoreSNI(d) {
+		return false
+	}
+	for _, noise := range []string{
+		"google-analytics.com", "googletagmanager.com", "doubleclick.net",
+		"mc.yandex", "sentry.io", "amplitude.com", "segment.io",
+	} {
+		if d == noise || strings.HasSuffix(d, "."+noise) {
+			return false
+		}
+	}
+	el := strings.ToLower(errStr)
+	for _, sig := range []string{
+		"reset", "wsarecv", "broken pipe", "eof", "timeout", "deadline", "refused", "aborted",
+	} {
+		if strings.Contains(el, sig) {
+			return true
+		}
+	}
+	return false
 }
 
 // List returns up to limit entries ordered newest-first.
@@ -423,7 +470,7 @@ func (x *XRayRunner) fetchMuxDiagAIPulse(ctx context.Context, nodeName string) (
 	var st net.Conn
 	var err error
 	if p5, _ := x.mux.ActivePWP5Session(); p5 != nil {
-		oCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		oCtx, cancel := context.WithTimeout(ctx, remainingTimeout(ctx, 4*time.Second))
 		st, err = p5.OpenStream(oCtx, "diag.internal.pixel:443", nil)
 		cancel()
 	} else {
@@ -431,7 +478,7 @@ func (x *XRayRunner) fetchMuxDiagAIPulse(ctx context.Context, nodeName string) (
 		if sess == nil || sess.IsClosed() {
 			return nil, false
 		}
-		st, err = sess.OpenTCPStream("diag.internal.pixel", 443, 3*time.Second)
+		st, err = sess.OpenTCPStream("diag.internal.pixel", 443, remainingTimeout(ctx, 3*time.Second))
 	}
 	if err != nil || st == nil {
 		return nil, false
@@ -501,7 +548,7 @@ func (x *XRayRunner) fetchNodeAIPulse(ctx context.Context, cfg *EngineConfig) (*
 		RootCAs:          rootCAs,
 		ForceHTTP1ALPN:   true,
 		InsecureTestOnly: insecure,
-		ConnectTimeout:   4 * time.Second,
+		ConnectTimeout:   remainingTimeout(ctx, 4*time.Second),
 		DialControl:      x.resolver.currentDialControl(),
 	})
 	if err != nil {
@@ -596,20 +643,106 @@ func (x *XRayRunner) probeSingleAIHost(ctx context.Context, host string) AIProvi
 	return out
 }
 
+// RunXRayOptions configures optional Diagnostics 4.0 execution behavior.
+type RunXRayOptions struct {
+	SkipTSPU bool
+}
+
+func remainingTimeout(ctx context.Context, fallback time.Duration) time.Duration {
+	if ctx == nil {
+		return fallback
+	}
+	if dl, ok := ctx.Deadline(); ok {
+		rem := time.Until(dl)
+		if rem <= 0 {
+			return 50 * time.Millisecond
+		}
+		if rem < fallback {
+			return rem
+		}
+	}
+	return fallback
+}
+
 // RunXRay runs all 6 non-destructive Diagnostics 4.0 cards and returns a copyable/downloadable report.
 func (x *XRayRunner) RunXRay(ctx context.Context) *XRayReport {
+	rep := x.RunXRayWithOptions(ctx, "", RunXRayOptions{})
+	return &rep
+}
+
+// RunXRayWithOptions runs Diagnostics 4.0 cards with optional fast mode (SkipTSPU) and optional serverAddr override.
+func (x *XRayRunner) RunXRayWithOptions(ctx context.Context, serverAddr string, opts RunXRayOptions) XRayReport {
 	started := time.Now()
-	cfg := x.cfgFn()
+	if x == nil {
+		return XRayReport{
+			OK:        false,
+			CheckedAt: time.Now().Unix(),
+			Overall:   "fail",
+			Cards:     []XRayCard{},
+		}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	var cfg *EngineConfig
+	if x.cfgFn != nil {
+		cfg = x.cfgFn()
+	}
+	if addr := strings.TrimSpace(serverAddr); addr != "" {
+		var cloned EngineConfig
+		if cfg != nil {
+			cloned = *cfg
+		} else {
+			cloned = *DefaultEngineConfig()
+		}
+		host, portStr, err := net.SplitHostPort(addr)
+		if err != nil {
+			host = addr
+		}
+		if host = strings.TrimSpace(host); host != "" {
+			cloned.ActiveNode.Host = host
+		}
+		if portStr != "" {
+			if p, pErr := strconv.Atoi(portStr); pErr == nil && p > 0 && p <= 65535 {
+				cloned.ActiveNode.Port = p
+			}
+		}
+		cfg = &cloned
+	}
+
+	probeCtx := ctx
+	var probeCancel context.CancelFunc
+	if opts.SkipTSPU {
+		const fastBudget = 1100 * time.Millisecond
+		if dl, ok := ctx.Deadline(); !ok || time.Until(dl) > fastBudget {
+			probeCtx, probeCancel = context.WithTimeout(ctx, fastBudget)
+			defer probeCancel()
+		}
+	}
 
 	cards := make([]XRayCard, 6)
 	var wg sync.WaitGroup
 	wg.Add(6)
-	go func() { defer wg.Done(); cards[0] = x.cardISPHosts(ctx) }()
-	go func() { defer wg.Done(); cards[1] = x.cardTSPU(ctx) }()
-	go func() { defer wg.Done(); cards[2] = x.cardUTLSMITM(ctx, cfg) }()
-	go func() { defer wg.Done(); cards[3] = x.cardNodeMatrix(ctx, cfg) }()
+	go func() { defer wg.Done(); cards[0] = x.cardISPHosts(probeCtx) }()
+	go func() {
+		defer wg.Done()
+		if opts.SkipTSPU {
+			cards[1] = XRayCard{
+				ID:      "tspu_mtu",
+				Title:   "TSPU & MTU (64KB DL / 32KB UL)",
+				Status:  "ok",
+				Summary: "Skipped in fast mode",
+				Metrics: map[string]any{"skipped": true, "fast_mode": true},
+			}
+			return
+		}
+		cards[1] = x.cardTSPU(probeCtx)
+	}()
+	go func() { defer wg.Done(); cards[2] = x.cardUTLSMITMWithOptions(probeCtx, cfg, opts.SkipTSPU) }()
+	go func() { defer wg.Done(); cards[3] = x.cardNodeMatrixWithOptions(probeCtx, cfg, !opts.SkipTSPU) }()
 	go func() { defer wg.Done(); cards[4] = x.cardIDESockets(cfg) }()
-	go func() { defer wg.Done(); cards[5] = x.cardAIPulse(ctx) }()
+	go func() { defer wg.Done(); cards[5] = x.cardAIPulse(probeCtx) }()
 	wg.Wait()
 
 	overall := "ok"
@@ -623,7 +756,7 @@ func (x *XRayRunner) RunXRay(ctx context.Context) *XRayReport {
 		}
 	}
 
-	rep := &XRayReport{
+	rep := XRayReport{
 		OK:         overall != "fail",
 		CheckedAt:  time.Now().Unix(),
 		DurationMs: time.Since(started).Milliseconds(),
@@ -634,7 +767,7 @@ func (x *XRayRunner) RunXRay(ctx context.Context) *XRayReport {
 		st := x.tunFn()
 		rep.TUNStatus = &st
 	}
-	rep.ReportText = FormatLocalDiagnosticReport(rep, cfg, x.mux, x.radar)
+	rep.ReportText = FormatLocalDiagnosticReport(&rep, cfg, x.mux, x.radar)
 	return rep
 }
 
@@ -748,6 +881,10 @@ func (x *XRayRunner) cardTSPU(ctx context.Context) XRayCard {
 }
 
 func (x *XRayRunner) cardUTLSMITM(ctx context.Context, cfg *EngineConfig) XRayCard {
+	return x.cardUTLSMITMWithOptions(ctx, cfg, false)
+}
+
+func (x *XRayRunner) cardUTLSMITMWithOptions(ctx context.Context, cfg *EngineConfig, fast bool) XRayCard {
 	card := XRayCard{
 		ID:     "utls_mitm",
 		Title:  "Chrome uTLS & SSL MITM",
@@ -797,6 +934,10 @@ func (x *XRayRunner) cardUTLSMITM(ctx context.Context, cfg *EngineConfig) XRayCa
 		tuner = x.mux.getAutoTuner()
 		netFP = x.mux.currentNetFingerprint()
 	}
+	stepTimeout := 2000 * time.Millisecond
+	if fast {
+		stepTimeout = 700 * time.Millisecond
+	}
 	isDomainNode := net.ParseIP(strings.TrimSpace(cfg.ActiveNode.Host)) == nil
 	res, usedStrat, err := tuner.DialAdaptiveTLS(ctx, AdaptiveDialOptions{
 		Address:          net.JoinHostPort(dialHost, strconv.Itoa(port)),
@@ -811,7 +952,7 @@ func (x *XRayRunner) cardUTLSMITM(ctx context.Context, cfg *EngineConfig) XRayCa
 		RootCAs:          rootCAs,
 		ForceHTTP1ALPN:   true,
 		InsecureTestOnly: insecure,
-		StepTimeout:      2000 * time.Millisecond,
+		StepTimeout:      stepTimeout,
 		NetFingerprint:   netFP,
 		DialControl:      x.resolver.currentDialControl(),
 	})
@@ -862,6 +1003,10 @@ func (x *XRayRunner) cardUTLSMITM(ctx context.Context, cfg *EngineConfig) XRayCa
 }
 
 func (x *XRayRunner) cardNodeMatrix(ctx context.Context, cfg *EngineConfig) XRayCard {
+	return x.cardNodeMatrixWithOptions(ctx, cfg, true)
+}
+
+func (x *XRayRunner) cardNodeMatrixWithOptions(ctx context.Context, cfg *EngineConfig, allowConnect bool) XRayCard {
 	card := XRayCard{
 		ID:     "node_matrix",
 		Title:  "Node Matrix & Warm Standby",
@@ -874,7 +1019,7 @@ func (x *XRayRunner) cardNodeMatrix(ctx context.Context, cfg *EngineConfig) XRay
 	}
 	t0 := time.Now()
 	snap := x.mux.Snapshot()
-	if !snap.Connected {
+	if !snap.Connected && allowConnect {
 		if _, err := x.mux.GetOrConnectSession(ctx, "ai"); err == nil {
 			snap = x.mux.Snapshot()
 		}

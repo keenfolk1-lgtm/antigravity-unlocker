@@ -539,3 +539,8 @@ func StopLanguageServerProcessesForPath(binPath string) {
 		}
 	}
 }
+
+// IsProcessElevated reports whether the current Linux process runs as root (euid == 0).
+func IsProcessElevated() bool {
+	return os.Geteuid() == 0
+}

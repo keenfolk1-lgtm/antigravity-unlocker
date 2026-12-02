@@ -1322,6 +1322,18 @@ namespace PixelTunnel
         private static string _lastUsedEngineLabel = "Не запускался";
         private static string _lastGoEngineFailureReason = "";
         public static bool UsingGoEngine { get; private set; }
+        public static bool GoTunActive { get; private set; }
+        public static string GoTunStatus { get; private set; }
+        public static string GoTunLastError { get; private set; }
+        public static bool GoIsElevated { get; private set; }
+        public static long GoClockOffsetSec { get; private set; }
+        public static bool GoLanSharing { get; private set; }
+        public static bool GoLanProxyAll { get; private set; }
+        public static string GoLanIp { get; private set; }
+        public static string GoLanSetupUrl { get; private set; }
+        public static string GoLanPacUrl { get; private set; }
+        public static int GoLanQrSize { get; private set; }
+        public static string GoLanQrBits { get; private set; }
         public static string GoEngineFallbackReason { get; private set; }
         public static string GoEngineUnexpectedExitReason { get; private set; }
         public static event Action<string> OnUnexpectedGoEngineExit;
@@ -1437,6 +1449,7 @@ namespace PixelTunnel
             set { Interlocked.Exchange(ref _clockOffsetSeconds, value); }
         }
         public static bool ClockSkewCompensated { get { return Math.Abs(Interlocked.Read(ref _clockOffsetSeconds)) >= 45L; } }
+        public static bool LastClockProbeSucceeded { get; private set; }
         public static string LastDetectedSslMitm { get; private set; }
         public static string LastCertIssuer { get; private set; }
 
@@ -2031,6 +2044,18 @@ namespace PixelTunnel
                 FailoverCount = 0;
                 ResetPwp5DiagSnapshot();
                 UsingGoEngine = false;
+                GoTunActive = false;
+                GoTunStatus = "";
+                GoTunLastError = "";
+                GoIsElevated = false;
+                GoClockOffsetSec = 0;
+                GoLanSharing = false;
+                GoLanProxyAll = false;
+                GoLanIp = "";
+                GoLanSetupUrl = "";
+                GoLanPacUrl = "";
+                GoLanQrSize = 0;
+                GoLanQrBits = "";
                 GoEngineFallbackReason = "";
                 GoEngineUnexpectedExitReason = "";
                 lock (_speedLock)
@@ -2124,6 +2149,18 @@ namespace PixelTunnel
             {
                 IsRunning = false;
                 UsingGoEngine = false;
+                GoTunActive = false;
+                GoTunStatus = "";
+                GoTunLastError = "";
+                GoIsElevated = false;
+                GoClockOffsetSec = 0;
+                GoLanSharing = false;
+                GoLanProxyAll = false;
+                GoLanIp = "";
+                GoLanSetupUrl = "";
+                GoLanPacUrl = "";
+                GoLanQrSize = 0;
+                GoLanQrBits = "";
                 ActiveNodeLatencyMs = 0;
                 LivePingMs = 0;
                 ActiveWslBridgeIp = "";
@@ -5831,6 +5868,7 @@ namespace PixelTunnel
         /// </summary>
         public static bool ProbeAndSyncClockOffset(out long driftSeconds, out string sourceHost)
         {
+            LastClockProbeSucceeded = false;
             driftSeconds = Interlocked.Read(ref _clockOffsetSeconds);
             sourceHost = "";
 
@@ -5874,6 +5912,7 @@ namespace PixelTunnel
                             Interlocked.Exchange(ref _clockOffsetSeconds, Math.Abs(driftSeconds) >= 45L ? driftSeconds : 0L);
                             Uri u = new Uri(url);
                             sourceHost = u.Host;
+                            LastClockProbeSucceeded = true;
                             return true;
                         }
                     }
@@ -6638,6 +6677,12 @@ namespace PixelTunnel
                 string standby = MiniJson.GetStr(obj, "standby_node");
                 if (!string.IsNullOrEmpty(standby)) StandbyNodeName = standby;
                 StandbyReady = MiniJson.GetBool(obj, "standby_ready", StandbyReady);
+                GoTunActive = MiniJson.GetBool(obj, "tun_active", false);
+                GoTunStatus = MiniJson.GetStr(obj, "tun_status") ?? "";
+                GoTunLastError = MiniJson.GetStr(obj, "tun_last_error") ?? "";
+                GoIsElevated = MiniJson.GetBool(obj, "is_elevated", GoIsElevated);
+                long goClkOff = MiniJson.GetLong(obj, "clock_offset_sec", long.MinValue);
+                if (goClkOff != long.MinValue) GoClockOffsetSec = goClkOff;
                 LastAntiFreezeProbePassed = MiniJson.GetBool(obj, "anti_freeze_ok", LastAntiFreezeProbePassed);
                 FailoverCount = MiniJson.GetInt(obj, "failover_count", FailoverCount);
                 InstantWakeCount = MiniJson.GetInt(obj, "instant_wake_count", InstantWakeCount);
@@ -6648,6 +6693,13 @@ namespace PixelTunnel
                 if (pr > 0) _pacRevision = pr;
                 string wsl = MiniJson.GetStr(obj, "wsl_bridge_ip");
                 if (wsl != null) ActiveWslBridgeIp = wsl;
+                GoLanSharing = MiniJson.GetBool(obj, "lan_sharing", false);
+                GoLanProxyAll = MiniJson.GetBool(obj, "lan_proxy_all", false);
+                GoLanIp = MiniJson.GetStr(obj, "lan_ip") ?? "";
+                GoLanSetupUrl = MiniJson.GetStr(obj, "lan_setup_url") ?? "";
+                GoLanPacUrl = MiniJson.GetStr(obj, "lan_pac_url") ?? "";
+                GoLanQrSize = MiniJson.GetInt(obj, "lan_qr_size", 0);
+                GoLanQrBits = MiniJson.GetStr(obj, "lan_qr_bits") ?? "";
                 string tier = MiniJson.GetStr(obj, "license_tier");
                 if (!string.IsNullOrEmpty(tier)) ServerLicenseTier = tier;
                 int dl = MiniJson.GetInt(obj, "days_left", int.MinValue);
@@ -6942,7 +6994,8 @@ namespace PixelTunnel
             sb.AppendLine("  if (/^127\\./.test(h) || /^10\\./.test(h) || /^192\\.168\\./.test(h) || /^169\\.254\\./.test(h)) return true;");
             sb.AppendLine("  var m = /^172\\.(\\d+)\\./.exec(h);");
             sb.AppendLine("  if (m) { var sec = parseInt(m[1], 10); if (sec >= 16 && sec <= 31) return true; }");
-            sb.AppendLine("  if (/^(fc|fd|fe80)/i.test(h.replace(/^\\[|\\]$/g, ''))) return true;");
+            sb.AppendLine("  var raw6 = h.replace(/^\\[|\\]$/g, '');");
+            sb.AppendLine("  if (raw6.indexOf(':') >= 0 && /^(fc|fd|fe80)/i.test(raw6)) return true;");
             sb.AppendLine("  return false;");
             sb.AppendLine("}");
             sb.AppendLine("function _isTelegramDCIP(h) {");
@@ -7139,6 +7192,9 @@ namespace PixelTunnel
                 { "hours_left", ServerHoursLeft },
                 { "license_error", LastLicenseError ?? "" },
                 { "last_error", LastConnectError ?? "" },
+                { "clock_offset_sec", ClockOffsetSeconds },
+                { "tun_last_error", GoTunLastError ?? "" },
+                { "is_elevated", NativeUtlsEngineHost.IsRunningAsAdministrator() },
                 { "speed_mbps", LiveTotalMbps },
                 { "manifest_ver", ManifestVersion },
                 { "manifest_src", ManifestSource ?? "Embedded" },
@@ -7874,10 +7930,316 @@ namespace PixelTunnel
             return RunCSharpXrayAsync();
         }
 
+        public static Task<string> RunXrayFastV4JsonAsync()
+        {
+            if (UsingGoEngine && IsRunning) return QueryLocalEndpointAsync("POST", "/__pixelcore/v4/run-xray?fast=1", "{}", 5500);
+            return RunCSharpXrayAsync();
+        }
+
+        public static Task<string> InspectMcpV4Async()
+        {
+            if (UsingGoEngine && IsRunning) return QueryLocalEndpointAsync("GET", "/__pixelcore/v4/heal-mcp", null, 3500);
+            return Task.FromResult("");
+        }
+
+        public static Task<string> HealMcpV4Async()
+        {
+            if (UsingGoEngine && IsRunning) return QueryLocalEndpointAsync("POST", "/__pixelcore/v4/heal-mcp", "{}", 5000);
+            return Task.FromResult("");
+        }
+
+        public static Task<string> InspectTiersV4Async()
+        {
+            if (UsingGoEngine && IsRunning) return QueryLocalEndpointAsync("GET", "/__pixelcore/v4/patch-tiers", null, 3500);
+            return Task.FromResult("");
+        }
+
+        public static Task<string> PatchTiersV4Async(bool restartProcesses = false)
+        {
+            if (UsingGoEngine && IsRunning)
+            {
+                string path = "/__pixelcore/v4/patch-tiers" + (restartProcesses ? "" : "?restart=0");
+                return QueryLocalEndpointAsync("POST", path, "{}", 5000);
+            }
+            return Task.FromResult("");
+        }
+
+        public static Task<string> TestSiteV4Async(string domain)
+        {
+            string trimmed = (domain ?? "").Trim();
+            if (string.IsNullOrEmpty(trimmed))
+            {
+                return Task.FromResult(MiniJson.Serialize(new Dictionary<string, object>
+                {
+                    { "ok", false },
+                    { "domain", "" },
+                    { "verdict_code", "SITE_UNREACHABLE_BOTH" },
+                    { "verdict_ru", "Введите адрес сайта для проверки." },
+                    { "can_add_to_tunnel", false }
+                }));
+            }
+            if (UsingGoEngine && IsRunning)
+            {
+                return QueryLocalEndpointAsync("GET", "/__pixelcore/v4/test-site?domain=" + Uri.EscapeDataString(trimmed), null, 7500);
+            }
+            return Task.FromResult(MiniJson.Serialize(new Dictionary<string, object>
+            {
+                { "ok", false },
+                { "domain", trimmed },
+                { "verdict_code", "ENGINE_STOPPED" },
+                { "verdict_ru", "Туннель выключен — включите подключение или нажмите «Починить всё», чтобы проверить сайт через обход." },
+                { "can_add_to_tunnel", false }
+            }));
+        }
+
+        public static Task<string> RunSpeedtestV4Async(int bytes = 5000000)
+        {
+            if (bytes < 500000) bytes = 500000;
+            if (bytes > 10000000) bytes = 10000000;
+            if (UsingGoEngine && IsRunning)
+            {
+                string path = string.Format(CultureInfo.InvariantCulture, "/__pixelcore/v4/speedtest?bytes={0}", bytes);
+                return QueryLocalEndpointAsync("POST", path, "{}", 15000);
+            }
+            return Task.FromResult(MiniJson.Serialize(new Dictionary<string, object>
+            {
+                { "ok", false },
+                { "download_mbps", 0.0 },
+                { "ttfb_ms", 0 },
+                { "bytes_read", 0 },
+                { "elapsed_ms", 0 },
+                { "grade", "stopped" },
+                { "verdict_ru", "Туннель не запущен — включите подключение и повторите замер." },
+                { "error", "engine_stopped" }
+            }));
+        }
+
+        [DllImport("dnsapi.dll", EntryPoint = "DnsFlushResolverCache")]
+        private static extern uint DnsFlushResolverCacheNative();
+
+        /// <summary>
+        /// Flushes Windows DNS client cache via dnsapi.dll!DnsFlushResolverCache (falls back to ipconfig /flushdns).
+        /// </summary>
+        public static bool DnsFlushResolverCache()
+        {
+            try
+            {
+                uint res = DnsFlushResolverCacheNative();
+                if (res != 0) return true;
+            }
+            catch { }
+            try
+            {
+                var psi = new ProcessStartInfo("ipconfig.exe", "/flushdns")
+                {
+                    CreateNoWindow = true,
+                    UseShellExecute = false
+                };
+                using (var p = Process.Start(psi))
+                {
+                    if (p != null)
+                    {
+                        p.WaitForExit(1500);
+                        return p.ExitCode == 0;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static List<string> CollectFirewallBlockRuleNames()
+        {
+            var blockedRuleNames = new List<string>();
+            var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string[] regPaths = new[]
+            {
+                @"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules",
+                @"SOFTWARE\Policies\Microsoft\WindowsFirewall\FirewallRules"
+            };
+            string engineExe = NativeUtlsEngineHost.ExpectedEngineExePath ?? "";
+            string appExe = "";
+            try { appExe = Process.GetCurrentProcess().MainModule.FileName ?? ""; } catch { }
+
+            foreach (string regPath in regPaths)
+            {
+                try
+                {
+                    using (var key = Registry.LocalMachine.OpenSubKey(regPath, false))
+                    {
+                        if (key == null) continue;
+                        string[] valNames = key.GetValueNames();
+                        for (int i = 0; i < valNames.Length; i++)
+                        {
+                            string raw = key.GetValue(valNames[i], null) as string;
+                            if (string.IsNullOrEmpty(raw)) continue;
+                            if (raw.IndexOf("Action=Block|", StringComparison.OrdinalIgnoreCase) < 0 &&
+                                !raw.EndsWith("Action=Block", StringComparison.OrdinalIgnoreCase))
+                                continue;
+                            if (raw.IndexOf("Active=TRUE", StringComparison.OrdinalIgnoreCase) < 0)
+                                continue;
+
+                            bool matchesTarget =
+                                raw.IndexOf("pixelcore-utls", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                raw.IndexOf("pixeltunnel.exe", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                (!string.IsNullOrEmpty(engineExe) && raw.IndexOf(engineExe, StringComparison.OrdinalIgnoreCase) >= 0) ||
+                                (!string.IsNullOrEmpty(appExe) && raw.IndexOf(appExe, StringComparison.OrdinalIgnoreCase) >= 0);
+                            if (!matchesTarget) continue;
+
+                            string ruleName = valNames[i];
+                            int nameIdx = raw.IndexOf("Name=", StringComparison.OrdinalIgnoreCase);
+                            if (nameIdx >= 0)
+                            {
+                                int start = nameIdx + 5;
+                                int end = raw.IndexOf('|', start);
+                                string extracted = end > start ? raw.Substring(start, end - start) : raw.Substring(start);
+                                if (!string.IsNullOrWhiteSpace(extracted)) ruleName = extracted.Trim();
+                            }
+                            if (!string.IsNullOrEmpty(ruleName) && seenNames.Add(ruleName))
+                            {
+                                blockedRuleNames.Add(ruleName);
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+            return blockedRuleNames;
+        }
+
+        /// <summary>
+        /// Checks Windows Defender Firewall rules in Registry for explicit outbound/inbound block rules on PixelTunnel / Go core.
+        /// </summary>
+        public static bool DetectWindowsFirewallBlock(out string blockSummary)
+        {
+            blockSummary = "";
+            List<string> names = CollectFirewallBlockRuleNames();
+            if (names.Count == 0) return false;
+            blockSummary = string.Join(", ", names.ToArray());
+            return true;
+        }
+
+        private static int RunNetshFirewallArgs(string arguments)
+        {
+            try
+            {
+                var psi = new ProcessStartInfo("netsh.exe", arguments)
+                {
+                    CreateNoWindow = true,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                using (var p = Process.Start(psi))
+                {
+                    if (p == null) return -1;
+                    try { p.StandardOutput.ReadToEnd(); } catch { }
+                    try { p.StandardError.ReadToEnd(); } catch { }
+                    if (!p.WaitForExit(4500))
+                    {
+                        try { p.Kill(); } catch { }
+                        return -1;
+                    }
+                    return p.ExitCode;
+                }
+            }
+            catch { return -1; }
+        }
+
+        /// <summary>
+        /// Idempotently removes conflicting block rules and ensures an outbound Allow rule for the Go core via netsh advfirewall.
+        /// </summary>
+        public static bool EnsureWindowsFirewallAllowRule(out string detail, out bool needsAdmin)
+        {
+            detail = "";
+            needsAdmin = false;
+            if (!NativeUtlsEngineHost.IsRunningAsAdministrator())
+            {
+                needsAdmin = true;
+                detail = "Требуются права Администратора для настройки правил Брандмауэра Windows.";
+                return false;
+            }
+
+            List<string> blockNames = CollectFirewallBlockRuleNames();
+            int removed = 0;
+            for (int i = 0; i < blockNames.Count; i++)
+            {
+                string safeName = blockNames[i].Replace("\"", "");
+                if (string.IsNullOrEmpty(safeName)) continue;
+                int delRc = RunNetshFirewallArgs("advfirewall firewall delete rule name=\"" + safeName + "\"");
+                if (delRc == 0) removed++;
+            }
+
+            string engineExe = NativeUtlsEngineHost.ExpectedEngineExePath;
+            if (string.IsNullOrEmpty(engineExe))
+            {
+                detail = "Не определён путь исполняемого файла Go-ядра.";
+                return false;
+            }
+
+            RunNetshFirewallArgs("advfirewall firewall delete rule name=\"PixelTunnel Core Outbound\"");
+            int addRc = RunNetshFirewallArgs(
+                "advfirewall firewall add rule name=\"PixelTunnel Core Outbound\" dir=out action=allow program=\"" +
+                engineExe.Replace("\"", "") + "\" enable=yes profile=any");
+            if (addRc != 0)
+            {
+                detail = "Не удалось добавить правило Брандмауэра Windows (код " + addRc.ToString(CultureInfo.InvariantCulture) + ").";
+                return false;
+            }
+
+            detail = removed > 0
+                ? string.Format(CultureInfo.InvariantCulture, "Удалено блокирующих правил: {0}, добавлено разрешение PixelTunnel Core Outbound.", removed)
+                : "Добавлено разрешение PixelTunnel Core Outbound.";
+            return true;
+        }
+
+        /// <summary>
+        /// Opens inbound TCP ports for LAN sharing on Windows Private networks (requires Admin).
+        /// </summary>
+        public static bool EnsureLanFirewallAllowRule(int httpPort, int socksPort, out string detail, out bool needsAdmin)
+        {
+            detail = "";
+            needsAdmin = false;
+            if (!NativeUtlsEngineHost.IsRunningAsAdministrator())
+            {
+                needsAdmin = true;
+                detail = "Для открытия портов в Брандмауэре запустите PixelTunnel от имени Администратора.";
+                return false;
+            }
+            if (httpPort <= 0 || httpPort > 65535) httpPort = 17890;
+            if (socksPort <= 0 || socksPort > 65535) socksPort = 17891;
+
+            RunNetshFirewallArgs("advfirewall firewall delete rule name=\"PixelTunnel LAN HTTP\"");
+            RunNetshFirewallArgs("advfirewall firewall delete rule name=\"PixelTunnel LAN SOCKS\"");
+
+            int rcHttp = RunNetshFirewallArgs(string.Format(
+                CultureInfo.InvariantCulture,
+                "advfirewall firewall add rule name=\"PixelTunnel LAN HTTP\" dir=in action=allow protocol=TCP localport={0} enable=yes profile=private",
+                httpPort));
+            int rcSocks = RunNetshFirewallArgs(string.Format(
+                CultureInfo.InvariantCulture,
+                "advfirewall firewall add rule name=\"PixelTunnel LAN SOCKS\" dir=in action=allow protocol=TCP localport={0} enable=yes profile=private",
+                socksPort));
+            if (rcHttp != 0 || rcSocks != 0)
+            {
+                detail = "Не удалось добавить правило Брандмауэра Windows для LAN.";
+                return false;
+            }
+            detail = string.Format(CultureInfo.InvariantCulture, "Порты {0} и {1} открыты для домашней сети (Private).", httpPort, socksPort);
+            return true;
+        }
+
         public static Task<string> QueryDiagMatrixV4JsonAsync()
         {
             if (UsingGoEngine) return QueryLocalEndpointAsync("GET", "/__pixelcore/v4/diag-matrix", null, 6000);
             return Task.FromResult("");
+        }
+
+        public static Task<string> DiscoverSiteDependenciesV4Async(string domain)
+        {
+            if (UsingGoEngine && !string.IsNullOrWhiteSpace(domain))
+                return QueryLocalEndpointAsync("GET", "/__pixelcore/v4/discover-deps?domain=" + Uri.EscapeDataString(domain.Trim()), null, 5500);
+            return Task.FromResult("{\"ok\":false,\"deps\":[]}");
         }
 
         public static DiagMatrixResult ParseDiagMatrixJson(string raw)
@@ -8156,7 +8518,7 @@ namespace PixelTunnel
         private static StreamWriter _goStdin;
         private static Win32JobObject _job;
 
-        private static bool IsRunningAsAdministrator()
+        internal static bool IsRunningAsAdministrator()
         {
             try
             {
@@ -8215,6 +8577,11 @@ namespace PixelTunnel
         public static string EngineCacheDir
         {
             get { return ResolveEngineCacheDir(); }
+        }
+
+        public static string ExpectedEngineExePath
+        {
+            get { return Path.Combine(ResolveEngineCacheDir(), "pixelcore-utls-" + EmbeddedEngineMeta.EngineVersion + ".exe"); }
         }
 
         public static bool IsAlive()

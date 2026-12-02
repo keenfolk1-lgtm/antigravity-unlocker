@@ -127,7 +127,7 @@ namespace PixelTunnel
     internal static class EmbeddedEngineMeta
     {
         public const string ExpectedSha256 = "$expectedSha";
-        public const string EngineVersion = "3.0.6";
+        public const string EngineVersion = "3.1.0";
         public const string ResourceName = "PixelTunnel.pixelcore_utls.gz";
     }
 }
@@ -170,11 +170,13 @@ namespace PixelTunnel
         "/reference:$refs",
         "$src\PixelTunnelNext.cs",
         "$src\PixelCoreEngineV3.cs",
+        "$src\PixelDiagnostics3.cs",
+        "$src\PixelFeatures310.cs",
         "$src\PixelTunnelAsciiRenderer.cs",
         $metaPath
     )
 
-    Write-Host "Building PixelTunnel.exe v3.0.6 from open source..."
+    Write-Host "Building PixelTunnel.exe v3.1.0 from open source..."
     & $csc @cscArgs
     if ($LASTEXITCODE -ne 0) {
         throw "Build failed with exit code $LASTEXITCODE"

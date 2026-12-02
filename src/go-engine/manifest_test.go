@@ -487,8 +487,8 @@ func TestFilterRetiredManifestNodesAndSingleNodeGuard(t *testing.T) {
 }
 
 func TestV210DefaultsAndClusterHostNormalization(t *testing.T) {
-	if EngineVersion != "3.0.6" {
-		t.Fatalf("expected EngineVersion=3.0.6, got %q", EngineVersion)
+	if EngineVersion != "3.1.0" {
+		t.Fatalf("expected EngineVersion=3.1.0, got %q", EngineVersion)
 	}
 	if DefaultHost != "185.103.103.162" {
 		t.Fatalf("expected DefaultHost=185.103.103.162, got %q", DefaultHost)

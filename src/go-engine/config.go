@@ -21,7 +21,7 @@ import (
 
 const (
 	EngineName    = "PixelCore_v4_Go"
-	EngineVersion = "3.0.6"
+	EngineVersion = "3.1.0"
 
 	DefaultHost              = "185.103.103.162"
 	DefaultSNI               = "ai.pixelstore.space"
@@ -498,6 +498,8 @@ type V2Config struct {
 	StandbyEnabled    bool            `json:"standby_enabled"`
 	FailoverTimeoutMs int             `json:"failover_timeout_ms"`
 	WSLBridge         bool            `json:"wsl_bridge"`
+	LANSharing        bool            `json:"lan_sharing"`
+	LANProxyAll       bool            `json:"lan_proxy_all"`
 	TunMode           bool            `json:"tun_mode"`
 	SmartPAC          bool            `json:"smart_pac"`
 	PACRev            uint64          `json:"pac_rev,omitempty"`
@@ -514,6 +516,8 @@ type EngineConfig struct {
 	HTTPPort                int                `json:"http_port"`
 	SOCKSPort               int                `json:"socks_port"`
 	EnableWSLBridge         bool               `json:"wsl_bridge"`
+	EnableLANSharing        bool               `json:"lan_sharing"`
+	LANProxyAll             bool               `json:"lan_proxy_all"`
 	PreferredRegion         string             `json:"preferred_region"`
 	ActiveNode              NodeConfig         `json:"active_node"`
 	Nodes                   []NodeConfig       `json:"nodes,omitempty"`
@@ -677,6 +681,8 @@ type activeConfigRaw struct {
 		StandbyEnabled    *bool           `json:"standby_enabled"`
 		FailoverTimeoutMs *int            `json:"failover_timeout_ms"`
 		WSLBridge         *bool           `json:"wsl_bridge"`
+		LANSharing        *bool           `json:"lan_sharing"`
+		LANProxyAll       *bool           `json:"lan_proxy_all"`
 		TunMode           *bool           `json:"tun_mode"`
 		SmartPAC          *bool           `json:"smart_pac"`
 		PACRev            uint64          `json:"pac_rev"`
@@ -731,6 +737,8 @@ type activeConfigRaw struct {
 	HTTPPort          int             `json:"http_port"`
 	SOCKSPort         int             `json:"socks_port"`
 	EnableWSLBridge   *bool           `json:"wsl_bridge"`
+	EnableLANSharing  *bool           `json:"lan_sharing"`
+	LANProxyAll       *bool           `json:"lan_proxy_all"`
 	TunMode           *bool           `json:"tun_mode"`
 	Address           string          `json:"address"`
 	ID                string          `json:"id"`
@@ -814,6 +822,12 @@ func LoadConfigBytes(raw []byte) (*EngineConfig, error) {
 	}
 	if doc.EnableWSLBridge != nil {
 		cfg.EnableWSLBridge = *doc.EnableWSLBridge
+	}
+	if doc.EnableLANSharing != nil {
+		cfg.EnableLANSharing = *doc.EnableLANSharing
+	}
+	if doc.LANProxyAll != nil {
+		cfg.LANProxyAll = *doc.LANProxyAll
 	}
 	if doc.TunMode != nil {
 		cfg.V2.TunMode = *doc.TunMode
@@ -1079,6 +1093,14 @@ func LoadConfigBytes(raw []byte) (*EngineConfig, error) {
 		if doc.V2.WSLBridge != nil {
 			cfg.EnableWSLBridge = *doc.V2.WSLBridge
 			cfg.V2.WSLBridge = *doc.V2.WSLBridge
+		}
+		if doc.V2.LANSharing != nil {
+			cfg.EnableLANSharing = *doc.V2.LANSharing
+			cfg.V2.LANSharing = *doc.V2.LANSharing
+		}
+		if doc.V2.LANProxyAll != nil {
+			cfg.LANProxyAll = *doc.V2.LANProxyAll
+			cfg.V2.LANProxyAll = *doc.V2.LANProxyAll
 		}
 		if doc.V2.TunMode != nil {
 			cfg.V2.TunMode = *doc.V2.TunMode
@@ -1410,6 +1432,8 @@ func SaveConfig(path string, cfg *EngineConfig) error {
 		return err
 	}
 	cfg.V2.WSLBridge = cfg.EnableWSLBridge
+	cfg.V2.LANSharing = cfg.EnableLANSharing
+	cfg.V2.LANProxyAll = cfg.LANProxyAll
 	cfg.V2.ProxyAll = cfg.ProxyAll
 	cfg.V2.Categories = cfg.Categories
 	cfg.V2.CustomProxy = cfg.CustomProxy
@@ -2003,14 +2027,14 @@ func (m *DomainRuleMatcher) UpdateFromConfig(cfg *EngineConfig) {
 		if cfg.ActiveNode.Host != "" {
 			appendDomainRuleToSet(cfg.ActiveNode.Host, exactBypass, &suffixBypass)
 		}
-		if cfg.ActiveNode.SNI != "" {
+		if cfg.ActiveNode.SNI != "" && isPixelStoreSNI(cfg.ActiveNode.SNI) {
 			appendDomainRuleToSet(cfg.ActiveNode.SNI, exactBypass, &suffixBypass)
 		}
 		for _, n := range cfg.Nodes {
 			if n.Host != "" {
 				appendDomainRuleToSet(n.Host, exactBypass, &suffixBypass)
 			}
-			if n.SNI != "" {
+			if n.SNI != "" && isPixelStoreSNI(n.SNI) {
 				appendDomainRuleToSet(n.SNI, exactBypass, &suffixBypass)
 			}
 		}

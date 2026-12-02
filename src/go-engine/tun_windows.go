@@ -562,12 +562,14 @@ func (c *TUNController) handleRelayTCPConn(clientConn net.Conn) {
 			decision.Action = "DIRECT"
 		}
 	}
+	radarDomain := host
 	if !isFakeIP && !isDirectIP && !strings.EqualFold(decision.Action, "PROXY") &&
 		(port == 443 || port == 8443 || port == 2053 || port == 2083 || port == 2087 || port == 2096) &&
 		c.opts.ClassifyFn != nil {
 		sni, wrappedConn := PeekConnTLSClientHelloSNI(clientConn, 250*time.Millisecond)
 		clientConn = wrappedConn
 		if sni != "" && !IsECHCoverDomain(sni) {
+			radarDomain = sni
 			sniDecision := c.opts.ClassifyFn(sni)
 			if strings.EqualFold(sniDecision.Action, "PROXY") {
 				decision = sniDecision
@@ -701,7 +703,7 @@ func (c *TUNController) handleRelayTCPConn(clientConn net.Conn) {
 		radarSeq = c.opts.Radar.Record(RouteRadarEntry{
 			PID:     pid,
 			Process: proc,
-			Domain:  host,
+			Domain:  radarDomain,
 			Port:    port,
 			Proto:   "TUN-TCP",
 			Action:  action,
@@ -908,12 +910,64 @@ func isVirtualTunnelAlias(alias string) bool {
 		"pixeltunnel", "pixeltun", "wintun", "sing-tun", "singbox", "sing-box",
 		"wireguard", "nekoray", "nekobox", "hiddify", "amnezia", "outline",
 		"clash", "mihomo", "tailscale", "zerotier", "nordlynx", "tap-windows",
+		"radmin", "vgate", "tun2socks", "xray", "v2ray", "proton", "mullvad",
+		"windscribe", "kaspersky", "adguard", "openvpn", "softether", "teredo",
 	} {
 		if strings.Contains(al, marker) {
 			return true
 		}
 	}
 	return false
+}
+
+type nicAdapterMeta struct {
+	ifIndex      uint32
+	luid         uint64
+	ifType       uint32
+	operStatus   uint32
+	friendlyName string
+	description  string
+}
+
+func loadIPv4AdapterInfoMap() (map[uint64]nicAdapterMeta, map[uint32]nicAdapterMeta) {
+	byLuid := make(map[uint64]nicAdapterMeta)
+	byIdx := make(map[uint32]nicAdapterMeta)
+	size := uint32(16384)
+	for attempt := 0; attempt < 3; attempt++ {
+		if size < 4096 {
+			size = 4096
+		}
+		buf := make([]byte, size)
+		aa := (*windows.IpAdapterAddresses)(unsafe.Pointer(&buf[0]))
+		err := windows.GetAdaptersAddresses(windows.AF_INET, 0, 0, aa, &size)
+		if err == nil {
+			for cur := aa; cur != nil; cur = cur.Next {
+				meta := nicAdapterMeta{
+					ifIndex:    cur.IfIndex,
+					luid:       cur.Luid,
+					ifType:     cur.IfType,
+					operStatus: cur.OperStatus,
+				}
+				if cur.FriendlyName != nil {
+					meta.friendlyName = windows.UTF16PtrToString(cur.FriendlyName)
+				}
+				if cur.Description != nil {
+					meta.description = windows.UTF16PtrToString(cur.Description)
+				}
+				if cur.Luid != 0 {
+					byLuid[cur.Luid] = meta
+				}
+				if cur.IfIndex != 0 {
+					byIdx[cur.IfIndex] = meta
+				}
+			}
+			return byLuid, byIdx
+		}
+		if !errors.Is(err, windows.ERROR_BUFFER_OVERFLOW) {
+			break
+		}
+	}
+	return byLuid, byIdx
 }
 
 func detectPrimaryPhysicalNIC() (uint32, uint64, net.IP, error) {
@@ -927,6 +981,8 @@ func detectPrimaryPhysicalNIC() (uint32, uint64, net.IP, error) {
 	}
 	defer windows.FreeMibTable(unsafe.Pointer(table))
 
+	adaptersByLuid, adaptersByIdx := loadIPv4AdapterInfoMap()
+
 	var bestRow *windows.MibIpForwardRow2
 	for _, row := range table.Rows() {
 		if row.DestinationPrefix.PrefixLength != 0 || row.Loopback != 0 || row.InterfaceIndex <= 1 {
@@ -936,8 +992,34 @@ func detectPrimaryPhysicalNIC() (uint32, uint64, net.IP, error) {
 		if prefix4.Family != windows.AF_INET || prefix4.Addr != ([4]byte{}) {
 			continue
 		}
-		if alias, err := luidToInterfaceAlias(row.InterfaceLuid); err == nil {
-			if isVirtualTunnelAlias(alias) {
+		nh := (*windows.RawSockaddrInet4)(unsafe.Pointer(&row.NextHop))
+		isZeroNextHop := nh.Addr == ([4]byte{})
+
+		meta, hasMeta := adaptersByLuid[row.InterfaceLuid]
+		if !hasMeta {
+			meta, hasMeta = adaptersByIdx[row.InterfaceIndex]
+		}
+		if hasMeta {
+			if meta.operStatus != windows.IfOperStatusUp {
+				continue
+			}
+			if meta.ifType == 131 || meta.ifType == 53 || meta.ifType == 24 {
+				continue
+			}
+			if isVirtualTunnelAlias(meta.friendlyName) || isVirtualTunnelAlias(meta.description) {
+				continue
+			}
+			isPPPOrWWAN := meta.ifType == 23 || meta.ifType == 243 || meta.ifType == 244
+			if isZeroNextHop && !isPPPOrWWAN {
+				continue
+			}
+		} else {
+			if alias, err := luidToInterfaceAlias(row.InterfaceLuid); err == nil {
+				if isVirtualTunnelAlias(alias) {
+					continue
+				}
+			}
+			if isZeroNextHop {
 				continue
 			}
 		}

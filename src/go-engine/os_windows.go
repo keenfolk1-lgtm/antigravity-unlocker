@@ -572,3 +572,8 @@ func ResignPatchedBinary(tmpPath string) error {
 	_ = tmpPath
 	return nil
 }
+
+// IsProcessElevated reports whether the current Windows process token has Administrator elevation.
+func IsProcessElevated() bool {
+	return windows.GetCurrentProcessToken().IsElevated()
+}

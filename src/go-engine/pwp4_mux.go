@@ -564,11 +564,13 @@ type MuxManager struct {
 	pwp5Sess             *PWP5Session
 	pwp5Hydra            *Hydra16ClientCarrier
 	pwp5Label            string
+	pwp5OriginHost       string
 	pwp5Migrating        atomic.Bool
 	pwp5BulkDialMu       sync.Mutex
 	pwp5BulkSess         *PWP5Session
 	pwp5BulkHydra        *Hydra16ClientCarrier
 	pwp5BulkLabel        string
+	pwp5BulkOriginHost   string
 	pwp5BulkMigrating    atomic.Bool
 	pwp5BulkLastUsedNano atomic.Int64
 	pwp5StreamPingGrace  time.Duration
@@ -1248,6 +1250,9 @@ func (m *MuxManager) dialFreshMediaSession(ctx context.Context) (*ClientMuxSessi
 }
 
 func (m *MuxManager) hasLiveAISession() bool {
+	if s, _ := m.ActivePWP5Session(); s != nil {
+		return true
+	}
 	m.mu.Lock()
 	s := m.sessions["ai"]
 	m.mu.Unlock()
@@ -2929,7 +2934,14 @@ func (m *MuxManager) Snapshot() MuxManagerSnapshot {
 		}
 		snap.Protocol = "PWP-5/" + dispSess.ActiveCarrierName()
 		snap.ActiveNode = dispLabel
-		snap.License = LicenseMetadata{Proto: "PWP-5", Tier: dispSess.Role()}
+		snap.License = LicenseMetadata{
+			Proto:       "PWP-5",
+			Tier:        dispSess.Role(),
+			DaysLeft:    -1,
+			HoursLeft:   -1,
+			DevicesUsed: -1,
+			DevicesMax:  -1,
+		}
 		for _, p5 := range []*PWP5Session{aiSess, bulkSess} {
 			if p5 == nil {
 				continue

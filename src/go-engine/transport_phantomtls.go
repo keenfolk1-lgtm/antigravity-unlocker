@@ -567,7 +567,7 @@ func dialPhantomTLSOnce(
 			ResumeTicket:  respFields.ResumeTicket,
 			PaddingScheme: respFields.PaddingScheme,
 			PreservePQ:    preservePQ,
-		}, fmt.Errorf("phantomtls auth status=%d", respFields.Status)
+		}, mapPWP5StatusErr("phantomtls auth", respFields.Status)
 	}
 
 	rxCipher, txCipher, err := DerivePWP5DirectionalCiphers(ikm, salt, false)

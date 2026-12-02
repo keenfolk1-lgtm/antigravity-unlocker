@@ -1302,7 +1302,9 @@ func dialHydra16Internal(
 		}
 		ct := strings.ToLower(resp.Header.Get("Content-Type"))
 		if strings.Contains(ct, "text/html") {
-			RecordHydra16AnycastPenalty(tmpCarrier.pickDialAddr(), time.Now())
+			if !isResume {
+				RecordHydra16AnycastPenalty(tmpCarrier.pickDialAddr(), time.Now())
+			}
 			tmpCarrier.decoyHTMLs.Add(1)
 			lastErr = errors.New("hydra16 handshake rejected as decoy html")
 			if attempt+1 < maxAttempts {
@@ -1340,7 +1342,7 @@ func dialHydra16Internal(
 			Status:        respFields.Status,
 			ResumeTicket:  respFields.ResumeTicket,
 			PaddingScheme: respFields.PaddingScheme,
-		}, fmt.Errorf("hydra16 auth status=%d", respFields.Status)
+		}, mapPWP5StatusErr("hydra16 auth", respFields.Status)
 	}
 
 	rxCipher, txCipher, err := DerivePWP5DirectionalCiphers(ikm, salt, false)
@@ -2090,9 +2092,8 @@ func (c *Hydra16ClientCarrier) exchangeOnce(workerID int, frames [][]byte, budge
 	return len(rxFrames), len(respBody), usedTxCount, nil, nil
 }
 
-func (c *Hydra16ClientCarrier) closeTransportsOnly() {
-	c.cancel()
-	c.drainPreDialPool()
+// CloseIdleHTTPConnections closes idle HTTP keep-alive sockets without canceling the carrier context.
+func (c *Hydra16ClientCarrier) CloseIdleHTTPConnections() {
 	for _, cl := range []*http.Client{c.h1Client, c.h1UnclampedClient, c.h2Client} {
 		if cl != nil && cl.Transport != nil {
 			if ic, ok := cl.Transport.(interface{ CloseIdleConnections() }); ok {
@@ -2100,6 +2101,12 @@ func (c *Hydra16ClientCarrier) closeTransportsOnly() {
 			}
 		}
 	}
+}
+
+func (c *Hydra16ClientCarrier) closeTransportsOnly() {
+	c.cancel()
+	c.drainPreDialPool()
+	c.CloseIdleHTTPConnections()
 }
 
 func (c *Hydra16ClientCarrier) Close() error {

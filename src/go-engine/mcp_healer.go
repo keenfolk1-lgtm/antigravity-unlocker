@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -29,6 +30,20 @@ type MCPHealReport struct {
 	NodeNeedsUpgrade bool     `json:"node_needs_upgrade"`
 	NodeWarning      string   `json:"node_warning,omitempty"`
 	Errors           []string `json:"errors,omitempty"`
+}
+
+// MCPInspectReport summarizes non-mutating inspection of MCP configs and Node runtime support.
+type MCPInspectReport struct {
+	ConfigsScanned     int      `json:"configs_scanned"`
+	ServersTotal       int      `json:"servers_total"`
+	ServersNeedingHeal int      `json:"servers_needing_heal"`
+	StalePortConfigs   []string `json:"stale_port_configs"`
+	Paths              []string `json:"paths"`
+	NodeVersion        string   `json:"node_version,omitempty"`
+	NodeSupportsEnv    bool     `json:"node_supports_env_proxy"`
+	NodeNeedsUpgrade   bool     `json:"node_needs_upgrade"`
+	NodeWarning        string   `json:"node_warning,omitempty"`
+	Errors             []string `json:"errors,omitempty"`
 }
 
 type mcpHealSavedEntry struct {
@@ -105,6 +120,145 @@ func DetectNodeVersion() (version string, supportsEnvProxy bool, warning string)
 	return clean, true, ""
 }
 
+func resolveMCPTargetPaths(explicitPaths []string) []string {
+	var paths []string
+	for _, raw := range explicitPaths {
+		if p := strings.TrimSpace(raw); p != "" {
+			paths = append(paths, p)
+		}
+	}
+	if len(paths) == 0 {
+		paths = DefaultMCPConfigPaths("")
+	}
+	if paths == nil {
+		return []string{}
+	}
+	return paths
+}
+
+func desiredMCPEnv(httpPort int) (int, map[string]string) {
+	if httpPort <= 0 {
+		httpPort = DefaultHTTPPort
+	}
+	proxyURL := fmt.Sprintf("http://127.0.0.1:%d", httpPort)
+	return httpPort, map[string]string{
+		"NODE_USE_ENV_PROXY": "1",
+		"HTTP_PROXY":         proxyURL,
+		"HTTPS_PROXY":        proxyURL,
+		"NO_PROXY":           "localhost,127.0.0.1,.ru",
+	}
+}
+
+func visitMCPServerMaps(doc map[string]any, fn func(prefix string, servers map[string]any)) {
+	if topServers, ok := doc["mcpServers"].(map[string]any); ok && len(topServers) > 0 {
+		fn("root:", topServers)
+		doc["mcpServers"] = topServers
+	}
+	if projects, ok := doc["projects"].(map[string]any); ok {
+		for projPath, rawProj := range projects {
+			projObj, ok := rawProj.(map[string]any)
+			if !ok {
+				continue
+			}
+			if pServers, ok := projObj["mcpServers"].(map[string]any); ok && len(pServers) > 0 {
+				fn("proj:"+projPath+":", pServers)
+				projObj["mcpServers"] = pServers
+				projects[projPath] = projObj
+			}
+		}
+	}
+}
+
+func isStaleLoopbackProxyURL(rawVal string, expectedPort int) bool {
+	u, err := url.Parse(strings.TrimSpace(rawVal))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+		return false
+	}
+	portStr := u.Port()
+	if portStr == "" {
+		return false
+	}
+	portNum, err := strconv.Atoi(portStr)
+	return err == nil && portNum > 0 && portNum != expectedPort
+}
+
+// InspectMCPConfigs scans MCP config targets read-only (zero disk writes) and reports
+// how many configs exist, how many servers need proxy healing, and which configs carry a stale port.
+func InspectMCPConfigs(httpPort int, explicitPaths []string) MCPInspectReport {
+	ver, sup, warn := DetectNodeVersion()
+	httpPort, desired := desiredMCPEnv(httpPort)
+	paths := resolveMCPTargetPaths(explicitPaths)
+	rep := MCPInspectReport{
+		StalePortConfigs: []string{},
+		Paths:            append([]string(nil), paths...),
+		NodeVersion:      ver,
+		NodeSupportsEnv:  sup,
+		NodeNeedsUpgrade: ver != "" && !sup,
+		NodeWarning:      warn,
+	}
+
+	for _, p := range paths {
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			rep.Errors = append(rep.Errors, fmt.Sprintf("%s: %v", p, err))
+			continue
+		}
+		rep.ConfigsScanned++
+		if len(strings.TrimSpace(string(raw))) == 0 {
+			continue
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			rep.Errors = append(rep.Errors, fmt.Sprintf("%s: parse json: %v", p, err))
+			continue
+		}
+
+		fileHasStalePort := false
+		if rawMeta, mErr := os.ReadFile(p + ".pixel_meta.json"); mErr == nil {
+			var meta mcpHealMeta
+			if json.Unmarshal(rawMeta, &meta) == nil && meta.HTTPPort > 0 && meta.HTTPPort != httpPort && len(meta.Entries) > 0 {
+				fileHasStalePort = true
+			}
+		}
+
+		visitMCPServerMaps(doc, func(_ string, servers map[string]any) {
+			for _, rawSrv := range servers {
+				srvObj, ok := rawSrv.(map[string]any)
+				if !ok || srvObj == nil {
+					continue
+				}
+				rep.ServersTotal++
+				envObj, _ := srvObj["env"].(map[string]any)
+				needsHeal := envObj == nil
+				for k, v := range desired {
+					if cur, ok := envObj[k].(string); !ok || cur != v {
+						needsHeal = true
+					}
+				}
+				for _, pk := range []string{"HTTP_PROXY", "HTTPS_PROXY"} {
+					if cur, ok := envObj[pk].(string); ok && isStaleLoopbackProxyURL(cur, httpPort) {
+						fileHasStalePort = true
+					}
+				}
+				if needsHeal {
+					rep.ServersNeedingHeal++
+				}
+			}
+		})
+		if fileHasStalePort {
+			rep.StalePortConfigs = append(rep.StalePortConfigs, p)
+		}
+	}
+	return rep
+}
+
 // HealMCPConfigs scopes NODE_USE_ENV_PROXY=1, HTTP_PROXY, HTTPS_PROXY, and NO_PROXY=localhost,127.0.0.1,.ru
 // strictly inside each MCP server's "env" object (never mutating OS global env), saving backups for lossless rollback.
 func HealMCPConfigs(httpPort int, customPaths ...string) MCPHealReport {
@@ -115,26 +269,10 @@ func HealMCPConfigs(httpPort int, customPaths ...string) MCPHealReport {
 	rep.NodeNeedsUpgrade = ver != "" && !sup
 	rep.NodeWarning = warn
 
-	if httpPort <= 0 {
-		httpPort = DefaultHTTPPort
-	}
-	paths := customPaths
-	if len(paths) == 0 {
-		paths = DefaultMCPConfigPaths("")
-	}
-	proxyURL := fmt.Sprintf("http://127.0.0.1:%d", httpPort)
-	desired := map[string]string{
-		"NODE_USE_ENV_PROXY": "1",
-		"HTTP_PROXY":         proxyURL,
-		"HTTPS_PROXY":        proxyURL,
-		"NO_PROXY":           "localhost,127.0.0.1,.ru",
-	}
+	httpPort, desired := desiredMCPEnv(httpPort)
+	paths := resolveMCPTargetPaths(customPaths)
 
 	for _, p := range paths {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			continue
-		}
 		raw, err := os.ReadFile(p)
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -202,23 +340,7 @@ func HealMCPConfigs(httpPort int, customPaths ...string) MCPHealReport {
 			}
 		}
 
-		if topServers, ok := doc["mcpServers"].(map[string]any); ok && len(topServers) > 0 {
-			healMap("root:", topServers)
-			doc["mcpServers"] = topServers
-		}
-		if projects, ok := doc["projects"].(map[string]any); ok {
-			for projPath, rawProj := range projects {
-				projObj, ok := rawProj.(map[string]any)
-				if !ok {
-					continue
-				}
-				if pServers, ok := projObj["mcpServers"].(map[string]any); ok && len(pServers) > 0 {
-					healMap("proj:"+projPath+":", pServers)
-					projObj["mcpServers"] = pServers
-					projects[projPath] = projObj
-				}
-			}
-		}
+		visitMCPServerMaps(doc, healMap)
 
 		if healedHere == 0 {
 			continue

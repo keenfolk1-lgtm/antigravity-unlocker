@@ -7,6 +7,12 @@ import (
 	"time"
 )
 
+// isPixelStoreSNI reports whether sni belongs to pixelstore.space.
+func isPixelStoreSNI(sni string) bool {
+	s := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(sni), "."))
+	return s == "pixelstore.space" || strings.HasSuffix(s, ".pixelstore.space")
+}
+
 // GenerateSmartPACJS generates a zero-DNS Smart PAC script with ZERO dnsResolve() calls
 // implementing the unified 4-tier precedence:
 // Tier 0 self-bypass -> Tier 1 custom/temporary proxy -> Tier 2 custom direct ->
@@ -34,14 +40,14 @@ func GenerateSmartPACJS(cfg *EngineConfig, proxyHost string) string {
 		if cfg.ActiveNode.Host != "" {
 			bypassInputs = append(bypassInputs, cfg.ActiveNode.Host)
 		}
-		if cfg.ActiveNode.SNI != "" {
+		if cfg.ActiveNode.SNI != "" && isPixelStoreSNI(cfg.ActiveNode.SNI) {
 			bypassInputs = append(bypassInputs, cfg.ActiveNode.SNI)
 		}
 		for _, n := range cfg.Nodes {
 			if n.Host != "" {
 				bypassInputs = append(bypassInputs, n.Host)
 			}
-			if n.SNI != "" {
+			if n.SNI != "" && isPixelStoreSNI(n.SNI) {
 				bypassInputs = append(bypassInputs, n.SNI)
 			}
 		}
@@ -151,7 +157,8 @@ function _isPrivateIPLiteral(h) {
     var sec100 = parseInt(m100[1], 10);
     if (sec100 >= 64 && sec100 <= 127) return true;
   }
-  if (/^(fc|fd|fe80)/i.test(h.replace(/^\[|\]$/g, ''))) return true;
+  var raw6 = h.replace(/^\[|\]$/g, '');
+  if (raw6.indexOf(':') >= 0 && /^(fc|fd|fe80)/i.test(raw6)) return true;
   return false;
 }
 

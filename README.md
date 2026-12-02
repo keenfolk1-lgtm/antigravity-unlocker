@@ -2,7 +2,7 @@
   <img src="docs/avatar.png" alt="PixelTunnel" width="68" />
 </p>
 
-# PixelTunnel v3.0.6 — Open-Source AI & IDE Unlocker (Antigravity, Cursor, Claude Code, Windsurf)
+# PixelTunnel v3.1.0 — Open-Source AI & IDE Unlocker (Antigravity, Cursor, Claude Code, Windsurf)
 
 [![Release](https://img.shields.io/github/v/release/keenfolk1-lgtm/antigravity-unlocker?label=release&color=2ea44f)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-blue)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
@@ -17,10 +17,10 @@
 - 📢 **Telegram-канал по обходу (обновления, гайды и помощь)**: [t.me/pixel_antigravity_fix](https://t.me/pixel_antigravity_fix)
 - 🌐 **Официальный сайт / Статус проекта**: [pixelstore.space](https://pixelstore.space/)
 - 💖 **Поддержать бесплатные серверы (Донат)**: [ai.pixelstore.space/donate](https://ai.pixelstore.space/donate)
-- 📦 **Скачать готовый билд**: [GitHub Releases (v3.0.6)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
+- 📦 **Скачать готовый билд**: [GitHub Releases (v3.1.0)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
 
 <p align="center">
-  <img src="docs/ui.png" alt="PixelTunnel v3.0.6 UI — Obsidian Precision + PRISM ASCII" width="760" />
+  <img src="docs/ui.png" alt="PixelTunnel v3.1.0 UI — Obsidian Precision + PRISM ASCII" width="760" />
   <br />
   <sub>Интерфейс PixelTunnel (Obsidian Precision · PRISM ASCII · Windows WPF + встроенное Go uTLS ядро)</sub>
 </p>
@@ -33,6 +33,13 @@
 </table>
 
 ![Схема маршрутизации PixelTunnel](docs/architecture.png)
+
+## Что нового в v3.1.0
+- **Умная самовосстанавливающаяся диагностика 3.0**: граф причинности (`PixelDiagnostics3.cs`), 9-шаговый авторемонт (`--autodiag-fix`), интерактивный блок «Проверить сайт» (`/__pixelcore/v4/test-site`) с автопоиском CDN-зависимостей (`/__pixelcore/v4/discover-deps`) и добавлением в 1 клик, быстрый X-Ray (`?fast=1`) и неразрушающая проверка MCP/IDE.
+- **Умный главный экран, трей и Watchdog (FREE + PRO)**: живой мини-график скорости (`Sparkline ↓ / ↑`), тихий Anti-Sabotage баннер и фоновый Watchdog конфликтов со сторонними VPN/DPI, динамическая иконка трея с пингом и скоростью, глобальная горячая клавиша `Ctrl+Alt+P`.
+- **Радар заблокированных сайтов, Быстрые паки и `pxpack://`**: автоматическая пометка подозрительно заблокированных доменов в Live Radar с кнопкой `+ В туннель (+CDN)`, 4 готовых пака доменов и обмен правилами в компактном формате `pxpack://v1/...`.
+- **Спидтест туннеля и Раздача по Wi-Fi (LAN QR)**: замер скорости строго через туннель (`/__pixelcore/v4/speedtest`) и встроенный QR-код (`/lan-setup`) для Smart TV / консоли / телефона с изоляцией только вашей домашней подсети и защитой от SSRF.
+- **Исправления стабильности PWP-5, Smart PAC и PixelTUN**: устранены потенциальные дедлоки/потери окна в `PWP5Session`, исправлена ошибка ложного IPv6-совпадения доменов на `fc*`/`fd*`/`fe80*` в Smart PAC, добавлен route-aware детектор сторонних TUN-адаптеров (`GetIpForwardTable` включая split-0 маршруты) и компактная вёрстка строк «Умного обхода».
 
 ## Что нового в v3.0.6
 - **Устранён шторм ложных ретрансмитов в `Hydra-16`**: клиентская FIFO-очередь `Hydra-16` сжата с `32` до `6 КБ` (серверная до `12 КБ`), чтобы `PWP5PriorityScheduler` реально пропускал `SYN` / `ACK` / AI-кадры без очереди, минимальный RTO для HTTP-транспорта поднят до `1200 мс` (стартовый `1500 мс`, `fastRetrans` с `800 мс`), а лимит ретрансмитов применяется до обновления счётчиков.

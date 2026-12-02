@@ -20,9 +20,11 @@ using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
+using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
 using System.Windows.Threading;
 using Microsoft.Win32;
@@ -36,8 +38,8 @@ using ShapePath = System.Windows.Shapes.Path;
 [assembly: AssemblyTrademark("")]
 [assembly: AssemblyCulture("")]
 [assembly: ComVisible(false)]
-[assembly: AssemblyVersion("3.0.6.0")]
-[assembly: AssemblyFileVersion("3.0.6.0")]
+[assembly: AssemblyVersion("3.1.0.0")]
+[assembly: AssemblyFileVersion("3.1.0.0")]
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8", FrameworkDisplayName = ".NET Framework 4.8")]
 
 namespace PixelTunnel
@@ -195,6 +197,12 @@ namespace PixelTunnel
         public string Detail;
         public string Recommendation;
         public bool CanAutoFix;
+        public string FixActionId = "";
+        public string FixButtonText = "";
+        public bool RequiresAdmin;
+        public bool IsSuppressedByRootCause;
+        public string SuppressedByCauseId = "";
+        public string PlainSummary = "";
     }
 
     internal sealed class RadarEntry
@@ -207,6 +215,8 @@ namespace PixelTunnel
         public bool IsTunnel;
         public int LatencyMs;
         public string AgeText;
+        public string Error = "";
+        public bool SuspectedBlocked;
     }
 
     public class VlessNode
@@ -250,6 +260,7 @@ namespace PixelTunnel
             bool isSanitizeProxy = false;
             bool autoConnect = false;
             bool autoDiag = false;
+            bool autoDiagFix = false;
             bool startMinimized = false;
             bool elevatedTun = false;
             string deepLinkUri = null;
@@ -270,6 +281,8 @@ namespace PixelTunnel
                         startMinimized = true;
                     else if (string.Equals(a, "--elevated-tun", StringComparison.OrdinalIgnoreCase))
                         elevatedTun = true;
+                    else if (string.Equals(a, "--autodiag-fix", StringComparison.OrdinalIgnoreCase))
+                        autoDiagFix = true;
                     else if (string.Equals(a, "--autodiag", StringComparison.OrdinalIgnoreCase))
                         autoDiag = true;
                     else if (!string.IsNullOrWhiteSpace(a) && a.Trim().StartsWith("pixeltunnel://", StringComparison.OrdinalIgnoreCase))
@@ -369,7 +382,7 @@ namespace PixelTunnel
             try
             {
                 var app = new App();
-                var win = new MainWindow(autoConnect, autoDiag, deepLinkUri, startMinimized, elevatedTun);
+                var win = new MainWindow(autoConnect, autoDiag, deepLinkUri, startMinimized, elevatedTun, autoDiagFix);
                 app.Run(win);
             }
             catch (Exception ex)
@@ -388,6 +401,18 @@ namespace PixelTunnel
 
         [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
         private static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool DestroyIcon(IntPtr hIcon);
+
+        private const int HOTKEY_TOGGLE_ID = 0x5054;
+        private const int WM_HOTKEY = 0x0312;
 
         private static void BroadcastEnvironmentChange()
         {
@@ -623,6 +648,8 @@ namespace PixelTunnel
         {
             string tier = PixelCoreService.ServerLicenseTier;
             if (string.Equals(tier, "pro", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(tier, "paid", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(tier, "trial", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(tier, "admin", StringComparison.OrdinalIgnoreCase))
                 return true;
             string keyText = "";
@@ -759,6 +786,15 @@ namespace PixelTunnel
         private TextBlock _statusTitle;
         private TextBlock _statusSub;
         private Border _specDivider;
+        private TextBlock _liveSpeedText;
+        private Canvas _sparklineCanvas;
+        private Polyline _sparklineLine;
+        private Polygon _sparklineFill;
+        private Border _watchdogBanner;
+        private TextBlock _watchdogBannerTitle;
+        private TextBlock _watchdogBannerBody;
+        private Border _watchdogBannerBtn;
+        private TextBlock _watchdogBannerBtnText;
         private Border _agChamberBorder;
         private Border _agChamberBadge;
         private TextBlock _agChamberBadgeText;
@@ -766,8 +802,6 @@ namespace PixelTunnel
         private bool _agPointerActive = false;
         private double _agPointerNormX = 0.5;
         private double _agPointerNormY = 0.5;
-        private AsciiDiagScannerEngine _diagAsciiEngine;
-        private Border _diagChamberBorder;
         private DispatcherTimer _asciiTimer;
         private double _asciiTime = 0.0;
         private TextBlock _specLatencyVal;
@@ -851,12 +885,45 @@ namespace PixelTunnel
         private string _rulesAdviceTitle = "";
         private string _rulesAdviceBody = "";
         private bool _rulesAdviceIsWarn = false;
+        private readonly List<string> _rulesSuggestedDeps = new List<string>();
+        private string _rulesSuggestedForDomain = "";
+        private int _rulesDiscoverSeq = 0;
 
         private readonly List<DiagCheckItem> _diagItems = new List<DiagCheckItem>();
         private bool _diagFixing = false;
         private string _diagFixActionNotice = "";
+        private string _diagFixSummaryPill = "";
         private PixelCoreService.DiagMatrixResult _lastDiagMatrix = null;
         private PixelCoreService.Pwp5DiagSnapshot _lastDiagPwp5 = null;
+        private DiagSignalSnapshot _lastDiagSnapshot = null;
+        private DiagRootCauseReport _lastDiagRootReport = null;
+        private DiagXrayFastResult _lastDiagXrayFast = null;
+        private DiagMcpInspectResult _lastDiagMcp = null;
+        private DiagTiersInspectResult _lastDiagTiers = null;
+
+        private string _diagSiteInputText = "";
+        private bool _diagSiteTesting = false;
+        private bool _diagSiteHasResult = false;
+        private DiagSiteTestResult _diagSiteLastResult = null;
+        private string _diagSiteLastNotice = "";
+        private bool _diagSiteShowQuicAdvice = false;
+        private bool _diagXrayExpanded = false;
+
+        private Grid _diagModalRoot;
+        private TextBlock _diagHeaderCounterTb;
+        private Border _diagVerdictHost;
+        private TextBox _diagSiteInputBox;
+        private TextBlock _diagSitePlaceholderTb;
+        private Border _diagSiteCheckBtn;
+        private TextBlock _diagSiteCheckBtnTb;
+        private Border _diagSiteResultHost;
+        private StackPanel _diagChecksHost;
+        private StackPanel _diagAdviceHost;
+        private Border _diagXrayExpanderHost;
+        private Border _diagCopyBtn;
+        private Border _diagSaveBtn;
+        private Border _diagRetryBtn;
+        private Border _diagDoneBtn;
 
         private string _licenseRightActionUrl = "";
         private const string ADMIN_HQ_URL = "https://ws.pixelstore.space/hq/";
@@ -876,14 +943,36 @@ namespace PixelTunnel
         private string _lastDiagReport = "";
 
         private DispatcherTimer _monitorTimer;
+        private DispatcherTimer _speedTimer;
         private bool _isMonitorTickRunning = false;
         private DateTime _lastAutoReconnectUtc = DateTime.MinValue;
         private int _idleMonitorTickCounter = 0;
+        private int _watchdogCheckRunning = 0;
+        private bool _wasManualStop = false;
         private bool _isConnected = false;
         private bool _isBusy = false;
         private bool _isDiagRunning = false;
         private VlessNode _activeNode = null;
         private System.Windows.Forms.NotifyIcon _trayIcon;
+        private System.Windows.Forms.ToolStripMenuItem _trayToggleItem;
+        private System.Windows.Forms.ToolStripMenuItem _trayMediaItem;
+        private System.Drawing.Icon _trayBaseIcon;
+        private System.Drawing.Icon _trayOnlineIcon;
+        private System.Drawing.Icon _trayConnIcon;
+        private System.Drawing.Icon _trayWarnIcon;
+        private readonly List<IntPtr> _trayOwnedHicons = new List<IntPtr>();
+        private HwndSource _hwndSource;
+        private bool _hotkeyRegistered = false;
+
+        private static bool _optLanSharing = false;
+        private static bool _optLanProxyAll = false;
+        private static bool _optGlobalHotkey = true;
+        private readonly LiveSpeedHistory _speedHistory = new LiveSpeedHistory();
+        private readonly AntiSabotageWatchdogState _watchdogState = new AntiSabotageWatchdogState();
+        private DiagSpeedtestResult _lastSpeedtestResult = null;
+        private bool _speedtestRunning = false;
+        private string _lanFirewallMsg = "";
+        private bool _lanFirewallNeedsAdmin = false;
 
         // Semantic helper colors for backend telemetry routines
         private static readonly Color ColGreen = Color.FromRgb(16, 185, 129);
@@ -891,7 +980,7 @@ namespace PixelTunnel
         private static readonly Color ColRed = Color.FromRgb(239, 68, 68);
         private static readonly Color ColBlue = Color.FromRgb(59, 130, 246);
 
-        public MainWindow(bool autoConnect, bool autoDiag, string initialDeepLinkUri = null, bool startMinimized = false, bool elevatedTun = false)
+        public MainWindow(bool autoConnect, bool autoDiag, string initialDeepLinkUri = null, bool startMinimized = false, bool elevatedTun = false, bool autoDiagFix = false)
         {
             _initialDeepLinkUri = initialDeepLinkUri;
             _startMinimized = startMinimized;
@@ -1052,12 +1141,23 @@ namespace PixelTunnel
                 {
                     _agAsciiEngine.Render(_asciiTime, _connState, _isDark, _agPointerActive, _agPointerNormX, _agPointerNormY);
                 }
-                if (_activeModalKind == "diag" && _diagAsciiEngine != null)
-                {
-                    _diagAsciiEngine.Render(_asciiTime, BuildDiagNodeStates(), _diagFixing, _isDark);
-                }
             };
             _asciiTimer.Start();
+
+            _speedTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1500) };
+            _speedTimer.Tick += delegate
+            {
+                if (_isConnected)
+                {
+                    _speedHistory.PushCounters(PixelCoreService.BytesDown, PixelCoreService.BytesUp, DateTime.UtcNow);
+                    if (IsVisible && WindowState != WindowState.Minimized)
+                    {
+                        UpdateLiveSparklineUi();
+                    }
+                    UpdateSmartTrayVisuals();
+                }
+            };
+            _speedTimer.Start();
 
             Loaded += delegate
             {
@@ -1096,7 +1196,18 @@ namespace PixelTunnel
                 }
             };
 
-            if (autoDiag)
+            if (autoDiagFix)
+            {
+                Loaded += delegate
+                {
+                    _diagFixActionNotice = "";
+                    _diagFixSummaryPill = "";
+                    InitPendingDiagItems();
+                    BuildDiagModalContent(true);
+                    RunSmartDiagnosticsAsync(true, false);
+                };
+            }
+            else if (autoDiag)
             {
                 Loaded += delegate { RunSmartDiagnosticsAsync(false, true); };
             }
@@ -1509,6 +1620,9 @@ namespace PixelTunnel
             if (string.IsNullOrEmpty(flags)) return;
             _useSmartPacMode = !flags.Contains("PAC=0");
             _optWslBridge = flags.Contains("WSL=1");
+            _optLanSharing = flags.Contains("LAN=1");
+            _optLanProxyAll = flags.Contains("LANALL=1");
+            _optGlobalHotkey = !flags.Contains("HK=0");
             _optTunMode = (flags.Contains("MEDIA=1") || flags.Contains("WEB=1")) && flags.Contains("TUN=1");
             _optInstantWake = !flags.Contains("WAKE=0");
             var mReg = Regex.Match(flags, @"REG=(auto|nl|us)", RegexOptions.IgnoreCase);
@@ -1818,6 +1932,12 @@ namespace PixelTunnel
                 {
                     try { _asciiTimer.Stop(); } catch { }
                 }
+                if (_speedTimer != null)
+                {
+                    try { _speedTimer.Stop(); } catch { }
+                }
+                UnregisterGlobalHotkeySafe();
+                DisposeTrayIcons();
                 if (_deepLinkPipeCts != null)
                 {
                     try { _deepLinkPipeCts.Cancel(); } catch { }
@@ -1971,11 +2091,97 @@ namespace PixelTunnel
             catch { }
         }
 
+        private static bool IsLoopbackProxyUrl(string val)
+        {
+            if (string.IsNullOrWhiteSpace(val)) return false;
+            return val.IndexOf("127.0.0.1", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   val.IndexOf("localhost", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static bool IsDeadLoopbackProxyUrl(string val)
+        {
+            if (!IsLoopbackProxyUrl(val)) return false;
+            int p = TryExtractLoopbackProxyPort(val);
+            if (p <= 0) return true;
+            return !IsLocalPortOpen(p, 120);
+        }
+
+        private static void InspectDeadProxyEnvironmentVariables(out List<string> deadUserVars, out List<string> deadMachineVars)
+        {
+            deadUserVars = new List<string>();
+            deadMachineVars = new List<string>();
+            string[] proxyVars = new[] { "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY" };
+            try
+            {
+                for (int i = 0; i < proxyVars.Length; i++)
+                {
+                    string vName = proxyVars[i];
+                    string uVal = Environment.GetEnvironmentVariable(vName, EnvironmentVariableTarget.User);
+                    if (!string.IsNullOrEmpty(uVal) && IsDeadLoopbackProxyUrl(uVal))
+                    {
+                        deadUserVars.Add(vName + "=" + uVal);
+                    }
+                    string mVal = Environment.GetEnvironmentVariable(vName, EnvironmentVariableTarget.Machine);
+                    if (!string.IsNullOrEmpty(mVal) && IsDeadLoopbackProxyUrl(mVal))
+                    {
+                        deadMachineVars.Add(vName + "=" + mVal);
+                    }
+                }
+            }
+            catch { }
+        }
+
         private static bool CleanDeadProxyEnvironmentVariables()
         {
+            bool dummyNeedsAdmin;
+            return CleanDeadProxyEnvironmentVariables(out dummyNeedsAdmin);
+        }
+
+        private static bool CleanDeadProxyEnvironmentVariables(out bool machineNeedsAdmin)
+        {
+            machineNeedsAdmin = false;
             bool cleanedAny = PurgeGlobalCliProxyEnvVars();
             try
             {
+                string[] globalVars = new[] { "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy" };
+                for (int i = 0; i < globalVars.Length; i++)
+                {
+                    string vName = globalVars[i];
+                    try
+                    {
+                        string uVal = Environment.GetEnvironmentVariable(vName, EnvironmentVariableTarget.User);
+                        if (!string.IsNullOrEmpty(uVal) && IsDeadLoopbackProxyUrl(uVal))
+                        {
+                            Environment.SetEnvironmentVariable(vName, null, EnvironmentVariableTarget.User);
+                            Environment.SetEnvironmentVariable(vName, null, EnvironmentVariableTarget.Process);
+                            cleanedAny = true;
+                        }
+                    }
+                    catch { }
+
+                    try
+                    {
+                        string mVal = Environment.GetEnvironmentVariable(vName, EnvironmentVariableTarget.Machine);
+                        if (!string.IsNullOrEmpty(mVal) && IsDeadLoopbackProxyUrl(mVal))
+                        {
+                            if (IsAdministratorStatic())
+                            {
+                                Environment.SetEnvironmentVariable(vName, null, EnvironmentVariableTarget.Machine);
+                                Environment.SetEnvironmentVariable(vName, null, EnvironmentVariableTarget.Process);
+                                cleanedAny = true;
+                            }
+                            else
+                            {
+                                machineNeedsAdmin = true;
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        machineNeedsAdmin = true;
+                    }
+                }
+
                 string val = Environment.GetEnvironmentVariable("AG_LS_PROXY", EnvironmentVariableTarget.User);
                 if (!string.IsNullOrEmpty(val) && val.IndexOf("127.0.0.1:", StringComparison.OrdinalIgnoreCase) >= 0)
                 {
@@ -2162,11 +2368,17 @@ namespace PixelTunnel
             {
                 try { _asciiTimer.Stop(); } catch { }
             }
+            if (_speedTimer != null)
+            {
+                try { _speedTimer.Stop(); } catch { }
+            }
+            UnregisterGlobalHotkeySafe();
             Hide();
             if (_trayIcon != null)
             {
                 try { _trayIcon.Visible = false; _trayIcon.Dispose(); } catch { }
             }
+            DisposeTrayIcons();
             Task.Run(() =>
             {
                 try { StopTunnelProcess(false); } catch { }
@@ -2324,9 +2536,13 @@ namespace PixelTunnel
             try
             {
                 _trayIcon = new System.Windows.Forms.NotifyIcon();
-                _trayIcon.Icon = LoadTrayIconSafe(icoPath);
+                _trayBaseIcon = LoadTrayIconSafe(icoPath);
+                _trayOnlineIcon = CreateStatusTrayIcon(_trayBaseIcon, ColGreen);
+                _trayConnIcon = CreateStatusTrayIcon(_trayBaseIcon, ColAmber);
+                _trayWarnIcon = CreateStatusTrayIcon(_trayBaseIcon, ColRed);
+                _trayIcon.Icon = _trayBaseIcon;
 
-                string tip = "PixelTunnel v" + APP_VERSION + " — PWP-5 / Hydra-16";
+                string tip = "PixelTunnel v" + APP_VERSION + " — Остановлен";
                 _trayIcon.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;
                 _trayIcon.MouseClick += (s, e) =>
                 {
@@ -2339,21 +2555,41 @@ namespace PixelTunnel
                 {
                     RestoreFromTray();
                 };
+                _trayIcon.BalloonTipClicked += delegate
+                {
+                    RestoreFromTray();
+                    if (_watchdogState != null && _watchdogState.HasActiveConflict)
+                    {
+                        ShowDiagnosticsModal();
+                    }
+                };
 
                 var menu = new System.Windows.Forms.ContextMenuStrip();
                 menu.Items.Add("Открыть PixelTunnel", null, delegate { RestoreFromTray(); });
-                menu.Items.Add("Запустить / Перезапустить туннель (PWP-4)", null, delegate
+                _trayToggleItem = new System.Windows.Forms.ToolStripMenuItem("Запустить туннель (Ctrl+Alt+P)", null, delegate
                 {
-                    RestoreFromTray();
-                    StartTunnelAsync();
+                    ToggleConnection();
                 });
-                menu.Items.Add("⚡ Перезапустить Antigravity в защищённом туннеле", null, delegate
+                menu.Items.Add(_trayToggleItem);
+                _trayMediaItem = new System.Windows.Forms.ToolStripMenuItem("YouTube / Discord (Медиа)", null, delegate
+                {
+                    ToggleMediaFromTray();
+                });
+                _trayMediaItem.Checked = _optDiscordYt;
+                menu.Items.Add(_trayMediaItem);
+                menu.Items.Add(new System.Windows.Forms.ToolStripSeparator());
+                menu.Items.Add("⚡ Перезапустить Antigravity в защищённом туннеле (PWP-5)", null, delegate
                 {
                     RelaunchAntigravityInTunnelAsync();
                 });
                 menu.Items.Add("🎙️ Запустить Discord с голосом (SOCKS5 UDP)", null, delegate
                 {
                     RelaunchDiscordWithSocksUdpAsync();
+                });
+                menu.Items.Add("📶 Раздача по Wi-Fi (LAN QR) и Спидтест", null, delegate
+                {
+                    RestoreFromTray();
+                    ShowToolsModal();
                 });
                 menu.Items.Add("🛠️ Починить другие программы (Сбросить прокси из Cursor/Git)", null, delegate
                 {
@@ -2363,7 +2599,7 @@ namespace PixelTunnel
                         try { _trayIcon.ShowBalloonTip(2500, "Программы очищены от прокси", "Cursor, VS Code, Git, npm и браузеры работают напрямую • Antigravity под защитой", System.Windows.Forms.ToolTipIcon.Info); } catch { }
                     }
                 });
-                menu.Items.Add("\u0414\u0438\u0430\u0433\u043d\u043e\u0441\u0442\u0438\u043a\u0430 \u0438 \u0430\u0432\u0442\u043e-\u0444\u0438\u043a\u0441", null, delegate
+                menu.Items.Add("\u0414\u0438\u0430\u0433\u043d\u043e\u0441\u0442\u0438\u043a\u0430 \u0438 \u043f\u0440\u043e\u0432\u0435\u0440\u043a\u0430 \u0441\u0430\u0439\u0442\u0430", null, delegate
                 {
                     RestoreFromTray();
                     ShowDiagnosticsModal();
@@ -2382,6 +2618,185 @@ namespace PixelTunnel
                 _trayIcon.Visible = true;
             }
             catch { }
+        }
+
+        private System.Drawing.Icon CreateStatusTrayIcon(System.Drawing.Icon baseIcon, Color dotColor)
+        {
+            if (baseIcon == null) return null;
+            try
+            {
+                using (var bmp = new System.Drawing.Bitmap(16, 16))
+                using (var g = System.Drawing.Graphics.FromImage(bmp))
+                {
+                    g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                    g.Clear(System.Drawing.Color.Transparent);
+                    g.DrawIcon(baseIcon, new System.Drawing.Rectangle(0, 0, 16, 16));
+                    using (var haloBrush = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(245, 255, 255, 255)))
+                    {
+                        g.FillEllipse(haloBrush, 8, 8, 8, 8);
+                    }
+                    using (var dotBrush = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(255, dotColor.R, dotColor.G, dotColor.B)))
+                    {
+                        g.FillEllipse(dotBrush, 9, 9, 6, 6);
+                    }
+                    IntPtr hIcon = bmp.GetHicon();
+                    if (hIcon != IntPtr.Zero)
+                    {
+                        _trayOwnedHicons.Add(hIcon);
+                        return System.Drawing.Icon.FromHandle(hIcon);
+                    }
+                }
+            }
+            catch { }
+            return baseIcon;
+        }
+
+        private void DisposeTrayIcons()
+        {
+            try
+            {
+                if (_trayOnlineIcon != null && _trayOnlineIcon != _trayBaseIcon) { try { _trayOnlineIcon.Dispose(); } catch { } }
+                if (_trayConnIcon != null && _trayConnIcon != _trayBaseIcon) { try { _trayConnIcon.Dispose(); } catch { } }
+                if (_trayWarnIcon != null && _trayWarnIcon != _trayBaseIcon) { try { _trayWarnIcon.Dispose(); } catch { } }
+                if (_trayBaseIcon != null) { try { _trayBaseIcon.Dispose(); } catch { } }
+                _trayOnlineIcon = null;
+                _trayConnIcon = null;
+                _trayWarnIcon = null;
+                _trayBaseIcon = null;
+                for (int i = 0; i < _trayOwnedHicons.Count; i++)
+                {
+                    if (_trayOwnedHicons[i] != IntPtr.Zero)
+                    {
+                        try { DestroyIcon(_trayOwnedHicons[i]); } catch { }
+                    }
+                }
+                _trayOwnedHicons.Clear();
+            }
+            catch { }
+        }
+
+        private void UpdateSmartTrayVisuals()
+        {
+            try
+            {
+                if (_trayToggleItem != null)
+                {
+                    _trayToggleItem.Text = _isConnected
+                        ? "Остановить туннель (Ctrl+Alt+P)"
+                        : "Запустить туннель (Ctrl+Alt+P)";
+                }
+                if (_trayMediaItem != null)
+                {
+                    _trayMediaItem.Checked = _optDiscordYt;
+                }
+                if (_trayIcon == null) return;
+
+                System.Drawing.Icon targetIcon = _trayBaseIcon;
+                string tip;
+                if (_watchdogState != null && _watchdogState.HasActiveConflict)
+                {
+                    if (_trayWarnIcon != null) targetIcon = _trayWarnIcon;
+                    tip = "PixelTunnel ! " + _watchdogState.ActiveConflictTitleRu;
+                }
+                else if (_connState == TunnelState.Online)
+                {
+                    if (_trayOnlineIcon != null) targetIcon = _trayOnlineIcon;
+                    string pingPart = _currentPing > 0 ? (_currentPing + " мс") : "ON";
+                    string spdPart = LiveSpeedHistory.FormatSpeedRu(_speedHistory.LastDownKbps);
+                    tip = string.Format("PixelTunnel ON · {0} · ↓ {1}", pingPart, spdPart);
+                }
+                else if (_connState == TunnelState.Connecting)
+                {
+                    if (_trayConnIcon != null) targetIcon = _trayConnIcon;
+                    tip = "PixelTunnel v" + APP_VERSION + " — Подключение…";
+                }
+                else
+                {
+                    tip = "PixelTunnel v" + APP_VERSION + " — Остановлен";
+                }
+
+                if (targetIcon != null && _trayIcon.Icon != targetIcon)
+                {
+                    _trayIcon.Icon = targetIcon;
+                }
+                if (tip.Length > 63) tip = tip.Substring(0, 63);
+                if (!string.Equals(_trayIcon.Text, tip, StringComparison.Ordinal))
+                {
+                    _trayIcon.Text = tip;
+                }
+            }
+            catch { }
+        }
+
+        private void ToggleMediaFromTray()
+        {
+            RouteItemView rv = _routes.Find(delegate(RouteItemView r) { return r != null && r.Id == "media"; });
+            if (rv != null) OnRouteClicked(rv);
+            UpdateSmartTrayVisuals();
+        }
+
+        protected override void OnSourceInitialized(EventArgs e)
+        {
+            base.OnSourceInitialized(e);
+            try
+            {
+                var helper = new WindowInteropHelper(this);
+                _hwndSource = HwndSource.FromHwnd(helper.Handle);
+                if (_hwndSource != null)
+                {
+                    _hwndSource.AddHook(WndProcHook);
+                }
+                ApplyGlobalHotkeySetting(_optGlobalHotkey, false);
+            }
+            catch { }
+        }
+
+        private IntPtr WndProcHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+        {
+            if (msg == WM_HOTKEY && wParam.ToInt32() == HOTKEY_TOGGLE_ID)
+            {
+                handled = true;
+                ToggleConnection();
+            }
+            return IntPtr.Zero;
+        }
+
+        private void ApplyGlobalHotkeySetting(bool enable, bool saveState)
+        {
+            _optGlobalHotkey = enable;
+            try
+            {
+                IntPtr handle = new WindowInteropHelper(this).Handle;
+                if (handle != IntPtr.Zero)
+                {
+                    if (_hotkeyRegistered)
+                    {
+                        try { UnregisterHotKey(handle, HOTKEY_TOGGLE_ID); } catch { }
+                        _hotkeyRegistered = false;
+                    }
+                    if (enable)
+                    {
+                        // Ctrl (0x0002) + Alt (0x0001) + P (0x50)
+                        _hotkeyRegistered = RegisterHotKey(handle, HOTKEY_TOGGLE_ID, 0x0003, 0x50);
+                    }
+                }
+            }
+            catch { }
+            if (saveState) SaveCurrentState();
+        }
+
+        private void UnregisterGlobalHotkeySafe()
+        {
+            try
+            {
+                IntPtr handle = new WindowInteropHelper(this).Handle;
+                if (handle != IntPtr.Zero && _hotkeyRegistered)
+                {
+                    UnregisterHotKey(handle, HOTKEY_TOGGLE_ID);
+                }
+            }
+            catch { }
+            _hotkeyRegistered = false;
         }
 
         private void BuildInterface()
@@ -2580,7 +2995,7 @@ namespace PixelTunnel
             {
                 CornerRadius = new CornerRadius(11),
                 BorderThickness = new Thickness(1),
-                Padding = new Thickness(16, 14, 16, 13),
+                Padding = new Thickness(16, 13, 16, 12),
                 Margin = new Thickness(0, 0, 0, 10),
                 Effect = _statusCardShadow
             };
@@ -2649,10 +3064,10 @@ namespace PixelTunnel
             _agAsciiEngine = new AsciiAntigravityPrismEngine();
             _agChamberBorder = new Border
             {
-                Height = 128,
+                Height = 114,
                 CornerRadius = new CornerRadius(8),
                 BorderThickness = new Thickness(1),
-                Margin = new Thickness(0, 9, 0, 8),
+                Margin = new Thickness(0, 8, 0, 7),
                 ClipToBounds = true
             };
             var agChamberGrid = new Grid();
@@ -2707,15 +3122,54 @@ namespace PixelTunnel
                 FontFamily = UiFont,
                 FontSize = 11.6,
                 TextTrimming = TextTrimming.CharacterEllipsis,
-                Margin = new Thickness(0, 2, 0, 11)
+                Margin = new Thickness(0, 2, 0, 6)
             };
             statusStack.Children.Add(_statusSub);
+
+            // Live Speed & Sparkline Strip
+            var speedRow = new Grid { Margin = new Thickness(0, 0, 0, 7), Height = 22 };
+            speedRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            speedRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            _liveSpeedText = new TextBlock
+            {
+                Text = "\u2193 0 \u041a\u0431\u0438\u0442/\u0441 \u00b7 \u2191 0 \u041a\u0431\u0438\u0442/\u0441",
+                FontFamily = MonoFont,
+                FontSize = 10.1,
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            ApplyTabularNums(_liveSpeedText);
+            Grid.SetColumn(_liveSpeedText, 0);
+            speedRow.Children.Add(_liveSpeedText);
+
+            _sparklineCanvas = new Canvas
+            {
+                Width = 110,
+                Height = 20,
+                ClipToBounds = true,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(8, 0, 0, 0)
+            };
+            _sparklineFill = new Polygon { StrokeThickness = 0 };
+            _sparklineLine = new Polyline
+            {
+                StrokeThickness = 1.6,
+                StrokeLineJoin = PenLineJoin.Round,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round
+            };
+            _sparklineCanvas.Children.Add(_sparklineFill);
+            _sparklineCanvas.Children.Add(_sparklineLine);
+            Grid.SetColumn(_sparklineCanvas, 1);
+            speedRow.Children.Add(_sparklineCanvas);
+            statusStack.Children.Add(speedRow);
 
             // Hairline + 2-column Spec Strip
             _specDivider = new Border
             {
                 Height = 1,
-                Margin = new Thickness(0, 0, 0, 11)
+                Margin = new Thickness(0, 0, 0, 9)
             };
             statusStack.Children.Add(_specDivider);
 
@@ -2742,6 +3196,63 @@ namespace PixelTunnel
             statusStack.Children.Add(specGrid);
             _statusCard.Child = statusStack;
             leftStack.Children.Add(_statusCard);
+
+            // Hidden-until-needed Anti-Sabotage Conflict Banner
+            _watchdogBanner = new Border
+            {
+                CornerRadius = new CornerRadius(9),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(11, 8, 10, 8),
+                Margin = new Thickness(0, 0, 0, 10),
+                Visibility = Visibility.Collapsed
+            };
+            var wbGrid = new Grid();
+            wbGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            wbGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var wbText = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            _watchdogBannerTitle = new TextBlock
+            {
+                FontFamily = UiFont,
+                FontSize = 11.0,
+                FontWeight = FontWeights.SemiBold,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            _watchdogBannerBody = new TextBlock
+            {
+                FontFamily = UiFont,
+                FontSize = 10.0,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 1.5, 0, 0)
+            };
+            wbText.Children.Add(_watchdogBannerTitle);
+            wbText.Children.Add(_watchdogBannerBody);
+            Grid.SetColumn(wbText, 0);
+            wbGrid.Children.Add(wbText);
+
+            _watchdogBannerBtn = new Border
+            {
+                CornerRadius = new CornerRadius(6),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(9, 4, 9, 4),
+                Margin = new Thickness(8, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Cursor = Cursors.Hand
+            };
+            _watchdogBannerBtnText = new TextBlock
+            {
+                Text = "Диагностика",
+                FontFamily = UiFont,
+                FontSize = 10.2,
+                FontWeight = FontWeights.SemiBold
+            };
+            _watchdogBannerBtn.Child = _watchdogBannerBtnText;
+            _watchdogBannerBtn.MouseLeftButtonUp += delegate { ShowDiagnosticsModal(); };
+            Grid.SetColumn(_watchdogBannerBtn, 1);
+            wbGrid.Children.Add(_watchdogBannerBtn);
+
+            _watchdogBanner.Child = wbGrid;
+            leftStack.Children.Add(_watchdogBanner);
 
             // Primary CTA Button
             _connectBtn = new Border
@@ -3389,15 +3900,18 @@ namespace PixelTunnel
                 IsOn = initialOn
             };
 
-            var rowHost = new StackPanel();
+            var rowHost = new Grid();
+            rowHost.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            rowHost.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             rv.RowBorder = new Border
             {
                 Background = Brushes.Transparent,
-                Padding = new Thickness(12, 9, 12, 9),
+                Padding = new Thickness(12, 8, 12, 8),
+                VerticalAlignment = VerticalAlignment.Stretch,
                 Cursor = Cursors.Hand
             };
 
-            var grid = new Grid();
+            var grid = new Grid { VerticalAlignment = VerticalAlignment.Center };
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -3484,11 +3998,13 @@ namespace PixelTunnel
             rv.RowBorder.MouseLeave += delegate { SetOrAnimateBrush(rv.RowBorder, Border.BackgroundProperty, Color.FromArgb(0, _theme.SurfaceHover.R, _theme.SurfaceHover.G, _theme.SurfaceHover.B), 140); };
             rv.RowBorder.MouseLeftButtonUp += delegate { OnRouteClicked(rv); };
 
+            Grid.SetRow(rv.RowBorder, 0);
             rowHost.Children.Add(rv.RowBorder);
 
             if (hasDivider)
             {
                 rv.BottomDivider = new Border { Height = 1 };
+                Grid.SetRow(rv.BottomDivider, 1);
                 rowHost.Children.Add(rv.BottomDivider);
             }
 
@@ -3581,7 +4097,7 @@ namespace PixelTunnel
                     if (IsAdministratorStatic())
                     {
                         string thirdTun;
-                        _optTunMode = !CheckOtherThirdPartyTunAdapters(out thirdTun);
+                        _optTunMode = ComputeEffectiveTunMode(true, CheckOtherThirdPartyTunAdapters(out thirdTun), _optDiscordYt, _optSocialWeb, true);
                     }
                     else
                     {
@@ -3954,6 +4470,8 @@ namespace PixelTunnel
             SetOrAnimateBrush(_statusTitle, TextBlock.ForegroundProperty, _theme.Ink, dur);
             SetOrAnimateBrush(_statusSub, TextBlock.ForegroundProperty, _theme.Muted, dur);
             SetOrAnimateBrush(_specDivider, Border.BackgroundProperty, _theme.Border, dur);
+            UpdateLiveSparklineUi();
+            UpdateWatchdogBannerUi();
             SetOrAnimateBrush(_specModeLbl, TextBlock.ForegroundProperty, _theme.Faint, dur);
             SetOrAnimateBrush(_specAccessLbl, TextBlock.ForegroundProperty, _theme.Faint, dur);
             Color latencyColor = _connState == TunnelState.Online ? _theme.Ink : (_connState == TunnelState.Connecting ? _theme.Warn : _theme.Muted);
@@ -4125,9 +4643,81 @@ namespace PixelTunnel
                 _connectIconHolder.Content = CreateIcon("M13 2L4 14h7l-1 8 10-12h-7z", _theme.CtaIdleInk, 14.5);
                 SetOrAnimateBrush(_connectBtnText, TextBlock.ForegroundProperty, _theme.CtaIdleInk, dur);
                 _connectBtnText.Text = "Запустить туннель";
+                _speedHistory.Reset();
             }
 
             UpdateSignalBars(animate);
+            UpdateLiveSparklineUi();
+            UpdateWatchdogBannerUi();
+            UpdateSmartTrayVisuals();
+        }
+
+        private void UpdateLiveSparklineUi()
+        {
+            if (_liveSpeedText == null || _sparklineCanvas == null || _sparklineLine == null || _sparklineFill == null)
+                return;
+
+            string downStr = LiveSpeedHistory.FormatSpeedRu(_speedHistory.LastDownKbps);
+            string upStr = LiveSpeedHistory.FormatSpeedRu(_speedHistory.LastUpKbps);
+            _liveSpeedText.Text = _connState == TunnelState.Online
+                ? string.Format("\u2193 {0} \u00b7 \u2191 {1}", downStr, upStr)
+                : "\u2193 0 \u041a\u0431\u0438\u0442/\u0441 \u00b7 \u2191 0 \u041a\u0431\u0438\u0442/\u0441";
+
+            bool activeFlow = _connState == TunnelState.Online && (_speedHistory.LastDownKbps > 1.0 || _speedHistory.LastUpKbps > 1.0);
+            _liveSpeedText.Foreground = new SolidColorBrush(activeFlow ? _theme.Ink : _theme.Faint);
+
+            Color lineCol = _connState == TunnelState.Online ? _theme.Ok : _theme.BorderStrong;
+            _sparklineLine.Stroke = new SolidColorBrush(lineCol);
+            _sparklineFill.Fill = new SolidColorBrush(Color.FromArgb((byte)(_connState == TunnelState.Online ? 34 : 12), lineCol.R, lineCol.G, lineCol.B));
+
+            double w = _sparklineCanvas.Width > 1 ? _sparklineCanvas.Width : 110.0;
+            double h = _sparklineCanvas.Height > 1 ? _sparklineCanvas.Height : 22.0;
+            double[] vals = _speedHistory.SnapshotDownKbps();
+            double scaleMax = _speedHistory.ScaleMaxKbps();
+            if (vals.Length < 2) return;
+
+            var pts = new PointCollection(vals.Length);
+            var fillPts = new PointCollection(vals.Length + 2);
+            double dx = w / (vals.Length - 1);
+            fillPts.Add(new Point(0.0, h));
+            for (int i = 0; i < vals.Length; i++)
+            {
+                double norm = vals[i] / scaleMax;
+                if (norm < 0.0) norm = 0.0;
+                if (norm > 1.0) norm = 1.0;
+                double y = (h - 2.0) - norm * (h - 4.0);
+                double x = i * dx;
+                var pt = new Point(x, y);
+                pts.Add(pt);
+                fillPts.Add(pt);
+            }
+            fillPts.Add(new Point(w, h));
+            _sparklineLine.Points = pts;
+            _sparklineFill.Points = fillPts;
+        }
+
+        private void UpdateWatchdogBannerUi()
+        {
+            if (_watchdogBanner == null || _watchdogBannerTitle == null || _watchdogBannerBody == null ||
+                _watchdogBannerBtn == null || _watchdogBannerBtnText == null)
+            {
+                return;
+            }
+            if (!_watchdogState.HasActiveConflict)
+            {
+                _watchdogBanner.Visibility = Visibility.Collapsed;
+                return;
+            }
+            _watchdogBanner.Visibility = Visibility.Visible;
+            _watchdogBanner.Background = new SolidColorBrush(_theme.WarnSoft);
+            _watchdogBanner.BorderBrush = new SolidColorBrush(_theme.WarnBorder);
+            _watchdogBannerTitle.Text = _watchdogState.ActiveConflictTitleRu;
+            _watchdogBannerTitle.Foreground = new SolidColorBrush(_theme.Warn);
+            _watchdogBannerBody.Text = _watchdogState.ActiveConflictBodyRu;
+            _watchdogBannerBody.Foreground = new SolidColorBrush(_theme.Ink);
+            _watchdogBannerBtn.Background = new SolidColorBrush(_theme.Surface);
+            _watchdogBannerBtn.BorderBrush = new SolidColorBrush(_theme.WarnBorder);
+            _watchdogBannerBtnText.Foreground = new SolidColorBrush(_theme.Ink);
         }
 
         private string BuildActiveRoutesSummary()
@@ -4299,7 +4889,9 @@ namespace PixelTunnel
             _modalAnimToken += 1;
             _activeModalKind = kind;
             StopSpinnerAnimations(_modalCard.Child as DependencyObject);
+            _modalBackdrop.Padding = new Thickness(kind == "diag" ? 14 : 20);
             _modalCard.Width = width;
+            _modalCard.MaxHeight = Math.Max(460, SystemParameters.WorkArea.Height - 72);
             _modalCard.Child = content;
             _modalBackdrop.Visibility = Visibility.Visible;
 
@@ -4352,7 +4944,21 @@ namespace PixelTunnel
             _activeModalKind = "";
             _radarListHost = null;
             _radarStatusLabel = null;
-            _diagChamberBorder = null;
+            _diagModalRoot = null;
+            _diagHeaderCounterTb = null;
+            _diagVerdictHost = null;
+            _diagSiteInputBox = null;
+            _diagSitePlaceholderTb = null;
+            _diagSiteCheckBtn = null;
+            _diagSiteCheckBtnTb = null;
+            _diagSiteResultHost = null;
+            _diagChecksHost = null;
+            _diagAdviceHost = null;
+            _diagXrayExpanderHost = null;
+            _diagCopyBtn = null;
+            _diagSaveBtn = null;
+            _diagRetryBtn = null;
+            _diagDoneBtn = null;
 
             var bgFade = new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(145))
             {
@@ -4382,7 +4988,11 @@ namespace PixelTunnel
             string kind = _activeModalKind;
             if (kind == "pro") ShowProModal();
             else if (kind == "tun") ShowTunModal(_optDiscordYt);
-            else if (kind == "diag") BuildDiagModalContent(false);
+            else if (kind == "diag")
+            {
+                _diagModalRoot = null;
+                BuildDiagModalContent(false);
+            }
             else if (kind == "radar") BuildRadarModalContent(false, false);
             else if (kind == "tools") BuildToolsModalContent(false);
             else if (kind == "update") ShowUpdateModal();
@@ -4589,6 +5199,8 @@ namespace PixelTunnel
                         int pingMs = MiniJson.GetInt(row, "ping_ms", 0);
                         long ts = MiniJson.GetLong(row, "ts", 0);
                         string timeStr = MiniJson.GetStr(row, "time") ?? "";
+                        string rowErr = MiniJson.GetStr(row, "error") ?? "";
+                        bool suspectedBlocked = MiniJson.GetBool(row, "suspected_blocked", false);
                         string ageText = timeStr;
                         if (ts > 0)
                         {
@@ -4607,7 +5219,9 @@ namespace PixelTunnel
                             Node = node,
                             IsTunnel = isTun,
                             LatencyMs = pingMs,
-                            AgeText = string.IsNullOrEmpty(ageText) ? "live" : ageText
+                            AgeText = string.IsNullOrEmpty(ageText) ? "live" : ageText,
+                            Error = rowErr,
+                            SuspectedBlocked = suspectedBlocked
                         });
                     }
                 }
@@ -4744,6 +5358,9 @@ namespace PixelTunnel
             }
             _customProxyDomains.RemoveAll(delegate(string d) { return string.Equals(d, normalized, StringComparison.OrdinalIgnoreCase); });
             _customDirectDomains.RemoveAll(delegate(string d) { return string.Equals(d, normalized, StringComparison.OrdinalIgnoreCase); });
+            _rulesSuggestedDeps.Clear();
+            _rulesSuggestedForDomain = "";
+            int discoverSeq = ++_rulesDiscoverSeq;
             if (_addRuleTunnel) _customProxyDomains.Add(normalized);
             else _customDirectDomains.Add(normalized);
             _draftRuleText = "";
@@ -4752,6 +5369,50 @@ namespace PixelTunnel
             UpdateRulesCountPill();
             BuildRadarModalContent(false, false);
             ApplyCustomRulesHotReloadAsync();
+
+            if (_addRuleTunnel && PixelCoreService.UsingGoEngine && PixelCoreService.IsRunning)
+            {
+                string targetDom = normalized;
+                Task.Run(async delegate
+                {
+                    try
+                    {
+                        string json = await PixelCoreService.DiscoverSiteDependenciesV4Async(targetDom).ConfigureAwait(false);
+                        var obj = MiniJson.Deserialize(json) as Dictionary<string, object>;
+                        var depsRaw = obj != null ? MiniJson.GetList(obj, "deps") : null;
+                        if (depsRaw == null || depsRaw.Count == 0) return;
+                        var found = new List<string>();
+                        for (int di = 0; di < depsRaw.Count; di++)
+                        {
+                            string dh = NormalizeDomainInput(Convert.ToString(depsRaw[di]));
+                            if (string.IsNullOrEmpty(dh)) continue;
+                            if (!found.Contains(dh)) found.Add(dh);
+                        }
+                        if (found.Count == 0) return;
+                        RunOnUiThread(delegate
+                        {
+                            if (_rulesDiscoverSeq != discoverSeq) return;
+                            var newDeps = new List<string>();
+                            for (int fi = 0; fi < found.Count; fi++)
+                            {
+                                string cand = found[fi];
+                                bool already = _customProxyDomains.Exists(delegate(string x) { return string.Equals(x, cand, StringComparison.OrdinalIgnoreCase); }) ||
+                                               _customDirectDomains.Exists(delegate(string x) { return string.Equals(x, cand, StringComparison.OrdinalIgnoreCase); });
+                                if (!already) newDeps.Add(cand);
+                            }
+                            if (newDeps.Count == 0) return;
+                            _rulesSuggestedDeps.Clear();
+                            _rulesSuggestedDeps.AddRange(newDeps);
+                            _rulesSuggestedForDomain = targetDom;
+                            if (_activeModalKind == "radar" && _radarTab == 1)
+                            {
+                                BuildRadarModalContent(false, false);
+                            }
+                        });
+                    }
+                    catch { }
+                });
+            }
         }
 
         private void PopulateRadarListInPlace()
@@ -4780,7 +5441,10 @@ namespace PixelTunnel
                 if (!_isConnected)
                     _radarStatusLabel.Text = "Туннель остановлен · запустите для live-потоков";
                 else
-                    _radarStatusLabel.Text = string.Format("PWP-4 MUX · {0} записей (показано {1})", _radarEntries.Count, visible.Count);
+                {
+                    string actProto = string.IsNullOrEmpty(PixelCoreService.ActiveProtocol) ? "PWP-5" : PixelCoreService.ActiveProtocol;
+                    _radarStatusLabel.Text = string.Format("{0} · {1} записей (показано {2})", actProto, _radarEntries.Count, visible.Count);
+                }
             }
 
             if (visible.Count == 0)
@@ -4815,6 +5479,7 @@ namespace PixelTunnel
                 rg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                 rg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                 rg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                rg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
                 var leftInfo = new StackPanel();
                 leftInfo.Children.Add(new TextBlock
@@ -4840,6 +5505,42 @@ namespace PixelTunnel
                 Grid.SetColumn(leftInfo, 0);
                 rg.Children.Add(leftInfo);
 
+                string normDom = NormalizeDomainInput(entry.Domain);
+                bool showBlockedHint = !entry.IsTunnel && entry.SuspectedBlocked &&
+                    !string.IsNullOrEmpty(normDom) &&
+                    !_customProxyDomains.Exists(delegate(string x) { return string.Equals(x, normDom, StringComparison.OrdinalIgnoreCase); });
+                if (showBlockedHint)
+                {
+                    var fixPill = new Border
+                    {
+                        CornerRadius = new CornerRadius(5),
+                        BorderThickness = new Thickness(1),
+                        Background = new SolidColorBrush(_theme.WarnSoft),
+                        BorderBrush = new SolidColorBrush(_theme.WarnBorder),
+                        Padding = new Thickness(6, 2, 6, 2),
+                        Margin = new Thickness(6, 0, 2, 0),
+                        VerticalAlignment = VerticalAlignment.Center,
+                        Cursor = Cursors.Hand,
+                        ToolTip = "Похоже, сайт блокируется напрямую — добавить домен и его CDN в туннель"
+                    };
+                    fixPill.Child = new TextBlock
+                    {
+                        Text = "+ В туннель (+CDN)",
+                        Foreground = new SolidColorBrush(_theme.Warn),
+                        FontFamily = UiFont,
+                        FontSize = 9.5,
+                        FontWeight = FontWeights.SemiBold
+                    };
+                    string capDom = normDom;
+                    fixPill.MouseLeftButtonUp += delegate(object fs, MouseButtonEventArgs fe)
+                    {
+                        fe.Handled = true;
+                        QuickAddBlockedDomainAndCdnFromRadar(capDom);
+                    };
+                    Grid.SetColumn(fixPill, 1);
+                    rg.Children.Add(fixPill);
+                }
+
                 var msTb = new TextBlock
                 {
                     Text = entry.LatencyMs > 0 ? (entry.LatencyMs + " ms") : "\u2014",
@@ -4850,7 +5551,7 @@ namespace PixelTunnel
                     Margin = new Thickness(8, 0, 8, 0)
                 };
                 ApplyTabularNums(msTb);
-                Grid.SetColumn(msTb, 1);
+                Grid.SetColumn(msTb, 2);
                 rg.Children.Add(msTb);
 
                 var badge = new Border
@@ -4870,7 +5571,7 @@ namespace PixelTunnel
                     FontSize = 9.5,
                     FontWeight = FontWeights.Bold
                 };
-                Grid.SetColumn(badge, 2);
+                Grid.SetColumn(badge, 3);
                 rg.Children.Add(badge);
 
                 rowBorder.Child = rg;
@@ -5151,8 +5852,133 @@ namespace PixelTunnel
                     LineHeight = 14.5,
                     Margin = new Thickness(0, 2, 0, 0)
                 });
+                if (_rulesSuggestedDeps.Count > 0)
+                {
+                    advStack.Children.Add(new TextBlock
+                    {
+                        Text = string.Format("Обнаружены внешние CDN/ресурсы для {0}: {1}",
+                            string.IsNullOrEmpty(_rulesSuggestedForDomain) ? "сайта" : _rulesSuggestedForDomain,
+                            string.Join(", ", _rulesSuggestedDeps.ToArray())),
+                        Foreground = new SolidColorBrush(_theme.Ink),
+                        FontFamily = UiFont,
+                        FontSize = 10.0,
+                        TextWrapping = TextWrapping.Wrap,
+                        Margin = new Thickness(0, 6, 0, 6)
+                    });
+                    var addDepsBtn = new Border
+                    {
+                        CornerRadius = new CornerRadius(7),
+                        Background = new SolidColorBrush(_theme.AccentSoft),
+                        BorderBrush = new SolidColorBrush(_theme.AccentBorder),
+                        BorderThickness = new Thickness(1),
+                        Padding = new Thickness(10, 5, 10, 5),
+                        HorizontalAlignment = HorizontalAlignment.Left,
+                        Cursor = Cursors.Hand
+                    };
+                    addDepsBtn.Child = new TextBlock
+                    {
+                        Text = string.Format("Добавить CDN-домены (+{0})", _rulesSuggestedDeps.Count),
+                        Foreground = new SolidColorBrush(_theme.Accent),
+                        FontFamily = UiFont,
+                        FontSize = 10.2,
+                        FontWeight = FontWeights.SemiBold
+                    };
+                    addDepsBtn.MouseLeftButtonUp += delegate
+                    {
+                        int added = 0;
+                        for (int si = 0; si < _rulesSuggestedDeps.Count; si++)
+                        {
+                            string dep = _rulesSuggestedDeps[si];
+                            bool exists = _customProxyDomains.Exists(delegate(string x) { return string.Equals(x, dep, StringComparison.OrdinalIgnoreCase); });
+                            if (!exists)
+                            {
+                                _customDirectDomains.RemoveAll(delegate(string x) { return string.Equals(x, dep, StringComparison.OrdinalIgnoreCase); });
+                                _customProxyDomains.Add(dep);
+                                added++;
+                            }
+                        }
+                        string forDom = _rulesSuggestedForDomain;
+                        _rulesSuggestedDeps.Clear();
+                        _rulesSuggestedForDomain = "";
+                        if (added > 0)
+                        {
+                            SaveCustomRulesConfig(_customProxyDomains, _customDirectDomains);
+                            _rulesAdviceIsWarn = false;
+                            _rulesAdviceTitle = string.Format("Добавлено CDN-доменов: +{0} ({1})", added, string.IsNullOrEmpty(forDom) ? "туннель" : forDom);
+                            _rulesAdviceBody = "Зависимости добавлены в туннель и применены на лету. Обновите страницу (Ctrl+F5).";
+                            UpdateRulesCountPill();
+                            ApplyCustomRulesHotReloadAsync();
+                        }
+                        BuildRadarModalContent(false, false);
+                    };
+                    advStack.Children.Add(addDepsBtn);
+                }
                 advCard.Child = advStack;
                 tabBody.Children.Add(advCard);
+
+                // Quick Service Presets (4 one-click packs, free for all users)
+                tabBody.Children.Add(new TextBlock
+                {
+                    Text = "Быстрые паки в 1 клик",
+                    Foreground = new SolidColorBrush(_theme.Muted),
+                    FontFamily = UiFont,
+                    FontSize = 10.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Margin = new Thickness(2, 0, 0, 5)
+                });
+                var presetWrap = new WrapPanel { Margin = new Thickness(0, 0, 0, 6) };
+                for (int pi = 0; pi < PixelRulePresets.All.Length; pi++)
+                {
+                    PixelRulePack pack = PixelRulePresets.All[pi];
+                    bool packActive = PixelRulePresets.IsPackActive(_customProxyDomains, pack);
+                    var packPill = new Border
+                    {
+                        CornerRadius = new CornerRadius(7),
+                        BorderThickness = new Thickness(1),
+                        Background = new SolidColorBrush(packActive ? _theme.AccentSoft : _theme.StatusCardBg),
+                        BorderBrush = new SolidColorBrush(packActive ? _theme.AccentBorder : _theme.BorderStrong),
+                        Padding = new Thickness(9, 5, 9, 5),
+                        Margin = new Thickness(0, 0, 6, 6),
+                        Cursor = Cursors.Hand,
+                        ToolTip = pack.SubtitleRu
+                    };
+                    var pStack = new StackPanel();
+                    pStack.Children.Add(new TextBlock
+                    {
+                        Text = (packActive ? "\u2713 " : "+ ") + pack.TitleRu,
+                        Foreground = new SolidColorBrush(packActive ? _theme.Accent : _theme.Ink),
+                        FontFamily = UiFont,
+                        FontSize = 10.4,
+                        FontWeight = FontWeights.SemiBold
+                    });
+                    pStack.Children.Add(new TextBlock
+                    {
+                        Text = pack.SubtitleRu,
+                        Foreground = new SolidColorBrush(_theme.Faint),
+                        FontFamily = UiFont,
+                        FontSize = 9.4
+                    });
+                    packPill.Child = pStack;
+                    PixelRulePack capPack = pack;
+                    packPill.MouseLeftButtonUp += delegate { ToggleRulePresetPack(capPack); };
+                    presetWrap.Children.Add(packPill);
+                }
+                tabBody.Children.Add(presetWrap);
+
+                // Export / Import pxpack://
+                var shareRow = new Grid { Margin = new Thickness(0, 0, 0, 10) };
+                shareRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                shareRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
+                shareRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+                var exportBtn = CreateSmallInlineActionBtn("Скопировать pxpack://", false, delegate { ExportRulesPackToClipboard(); });
+                Grid.SetColumn(exportBtn, 0);
+                shareRow.Children.Add(exportBtn);
+
+                var importBtn = CreateSmallInlineActionBtn("Импорт из буфера", false, delegate { ImportRulesPackFromClipboard(); });
+                Grid.SetColumn(importBtn, 2);
+                shareRow.Children.Add(importBtn);
+                tabBody.Children.Add(shareRow);
             }
 
             if (animateTab)
@@ -5169,9 +5995,226 @@ namespace PixelTunnel
                 tabTrans.BeginAnimation(TranslateTransform.YProperty, tSlide);
             }
 
-            root.Children.Add(tabBody);
+            if (_radarTab == 0)
+            {
+                root.Children.Add(tabBody);
+            }
+            else
+            {
+                var tabScroll = new ScrollViewer
+                {
+                    MaxHeight = Math.Max(290, SystemParameters.WorkArea.Height - 230),
+                    VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                    HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                    Content = tabBody
+                };
+                root.Children.Add(tabScroll);
+            }
             root.Children.Add(CreateModalButton("Готово", true, delegate { CloseModal(); }));
             OpenModal("radar", 464, root, animate);
+        }
+
+        private Border CreateSmallInlineActionBtn(string text, bool accent, Action onClick)
+        {
+            var b = new Border
+            {
+                CornerRadius = new CornerRadius(7),
+                BorderThickness = new Thickness(1),
+                Background = new SolidColorBrush(accent ? _theme.AccentSoft : _theme.StatusCardBg),
+                BorderBrush = new SolidColorBrush(accent ? _theme.AccentBorder : _theme.BorderStrong),
+                Padding = new Thickness(8, 6, 8, 6),
+                Cursor = Cursors.Hand
+            };
+            b.Child = new TextBlock
+            {
+                Text = text,
+                Foreground = new SolidColorBrush(accent ? _theme.Accent : _theme.Ink),
+                FontFamily = UiFont,
+                FontSize = 10.3,
+                FontWeight = FontWeights.SemiBold,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            AttachPressAnim(b);
+            b.MouseLeftButtonUp += delegate { if (onClick != null) onClick(); };
+            return b;
+        }
+
+        private void QuickAddBlockedDomainAndCdnFromRadar(string domain)
+        {
+            string norm = NormalizeDomainInput(domain);
+            if (string.IsNullOrEmpty(norm)) return;
+
+            _customDirectDomains.RemoveAll(delegate(string d) { return string.Equals(d, norm, StringComparison.OrdinalIgnoreCase); });
+            if (!_customProxyDomains.Exists(delegate(string d) { return string.Equals(d, norm, StringComparison.OrdinalIgnoreCase); }))
+            {
+                _customProxyDomains.Add(norm);
+            }
+            for (int i = 0; i < _radarEntries.Count; i++)
+            {
+                if (string.Equals(_radarEntries[i].Domain, norm, StringComparison.OrdinalIgnoreCase))
+                {
+                    _radarEntries[i].IsTunnel = true;
+                    _radarEntries[i].SuspectedBlocked = false;
+                }
+            }
+            SaveCustomRulesConfig(_customProxyDomains, _customDirectDomains);
+            SetRuleRecommendation(norm, true);
+            UpdateRulesCountPill();
+            PopulateRadarListInPlace();
+            ApplyCustomRulesHotReloadAsync();
+
+            if (PixelCoreService.UsingGoEngine && PixelCoreService.IsRunning)
+            {
+                Task.Run(async delegate
+                {
+                    try
+                    {
+                        string json = await PixelCoreService.DiscoverSiteDependenciesV4Async(norm).ConfigureAwait(false);
+                        var obj = MiniJson.Deserialize(json) as Dictionary<string, object>;
+                        var depsRaw = obj != null ? MiniJson.GetList(obj, "deps") : null;
+                        if (depsRaw == null || depsRaw.Count == 0) return;
+                        var extra = new List<string>();
+                        for (int di = 0; di < depsRaw.Count; di++)
+                        {
+                            string dh = NormalizeDomainInput(Convert.ToString(depsRaw[di]));
+                            if (!string.IsNullOrEmpty(dh) && !extra.Contains(dh)) extra.Add(dh);
+                        }
+                        if (extra.Count == 0) return;
+                        RunOnUiThread(delegate
+                        {
+                            int added = 0;
+                            for (int ei = 0; ei < extra.Count; ei++)
+                            {
+                                string dep = extra[ei];
+                                _customDirectDomains.RemoveAll(delegate(string x) { return string.Equals(x, dep, StringComparison.OrdinalIgnoreCase); });
+                                if (!_customProxyDomains.Exists(delegate(string x) { return string.Equals(x, dep, StringComparison.OrdinalIgnoreCase); }))
+                                {
+                                    _customProxyDomains.Add(dep);
+                                    added++;
+                                }
+                            }
+                            if (added > 0)
+                            {
+                                SaveCustomRulesConfig(_customProxyDomains, _customDirectDomains);
+                                UpdateRulesCountPill();
+                                ApplyCustomRulesHotReloadAsync();
+                            }
+                        });
+                    }
+                    catch { }
+                });
+            }
+        }
+
+        private void ToggleRulePresetPack(PixelRulePack pack)
+        {
+            if (pack == null || pack.Domains == null || pack.Domains.Length == 0) return;
+            bool wasActive = PixelRulePresets.IsPackActive(_customProxyDomains, pack);
+            int changed = 0;
+            if (wasActive)
+            {
+                for (int i = 0; i < pack.Domains.Length; i++)
+                {
+                    string d = pack.Domains[i];
+                    changed += _customProxyDomains.RemoveAll(delegate(string x) { return string.Equals(x, d, StringComparison.OrdinalIgnoreCase); });
+                }
+                _rulesAdviceIsWarn = false;
+                _rulesAdviceTitle = "Пак отключён: " + pack.TitleRu;
+                _rulesAdviceBody = string.Format("Удалено доменов из пользовательского списка: {0}.", changed);
+            }
+            else
+            {
+                for (int i = 0; i < pack.Domains.Length; i++)
+                {
+                    string d = pack.Domains[i];
+                    _customDirectDomains.RemoveAll(delegate(string x) { return string.Equals(x, d, StringComparison.OrdinalIgnoreCase); });
+                    if (!_customProxyDomains.Exists(delegate(string x) { return string.Equals(x, d, StringComparison.OrdinalIgnoreCase); }))
+                    {
+                        _customProxyDomains.Add(d);
+                        changed++;
+                    }
+                }
+                _rulesAdviceIsWarn = false;
+                _rulesAdviceTitle = string.Format("Пак подключён: {0} (+{1})", pack.TitleRu, changed);
+                _rulesAdviceBody = "Домены пака добавлены в туннель и применены на лету.";
+            }
+            SaveCustomRulesConfig(_customProxyDomains, _customDirectDomains);
+            UpdateRulesCountPill();
+            ApplyCustomRulesHotReloadAsync();
+            BuildRadarModalContent(false, false);
+        }
+
+        private void ExportRulesPackToClipboard()
+        {
+            try
+            {
+                string encoded = PixelRulePresets.EncodePxPack(_customProxyDomains, _customDirectDomains);
+                Clipboard.SetText(encoded);
+                _rulesAdviceIsWarn = false;
+                _rulesAdviceTitle = "Скопировано в буфер (pxpack://)";
+                _rulesAdviceBody = string.Format("Упаковано правил — Туннель: {0}, Напрямую: {1}. Отправьте строку другу или вставьте на другом ПК.",
+                    _customProxyDomains.Count, _customDirectDomains.Count);
+            }
+            catch
+            {
+                _rulesAdviceIsWarn = true;
+                _rulesAdviceTitle = "Не удалось скопировать в буфер";
+                _rulesAdviceBody = "Повторите попытку.";
+            }
+            BuildRadarModalContent(false, false);
+        }
+
+        private void ImportRulesPackFromClipboard()
+        {
+            try
+            {
+                string text = Clipboard.ContainsText() ? Clipboard.GetText() : "";
+                List<string> impProxy, impDirect;
+                string errRu;
+                if (!PixelRulePresets.TryDecodePxPack(text, out impProxy, out impDirect, out errRu))
+                {
+                    _rulesAdviceIsWarn = true;
+                    _rulesAdviceTitle = "Ошибка импорта pxpack://";
+                    _rulesAdviceBody = errRu;
+                    BuildRadarModalContent(false, false);
+                    return;
+                }
+                int added = 0;
+                for (int i = 0; i < impProxy.Count; i++)
+                {
+                    string d = impProxy[i];
+                    _customDirectDomains.RemoveAll(delegate(string x) { return string.Equals(x, d, StringComparison.OrdinalIgnoreCase); });
+                    if (!_customProxyDomains.Exists(delegate(string x) { return string.Equals(x, d, StringComparison.OrdinalIgnoreCase); }))
+                    {
+                        _customProxyDomains.Add(d);
+                        added++;
+                    }
+                }
+                for (int i = 0; i < impDirect.Count; i++)
+                {
+                    string d = impDirect[i];
+                    if (!_customProxyDomains.Exists(delegate(string x) { return string.Equals(x, d, StringComparison.OrdinalIgnoreCase); }) &&
+                        !_customDirectDomains.Exists(delegate(string x) { return string.Equals(x, d, StringComparison.OrdinalIgnoreCase); }))
+                    {
+                        _customDirectDomains.Add(d);
+                        added++;
+                    }
+                }
+                SaveCustomRulesConfig(_customProxyDomains, _customDirectDomains);
+                UpdateRulesCountPill();
+                ApplyCustomRulesHotReloadAsync();
+                _rulesAdviceIsWarn = false;
+                _rulesAdviceTitle = string.Format("Импортировано новых правил: +{0}", added);
+                _rulesAdviceBody = "Список доменов объединён с вашими правилами и применён на лету.";
+            }
+            catch
+            {
+                _rulesAdviceIsWarn = true;
+                _rulesAdviceTitle = "Не удалось прочитать буфер обмена";
+                _rulesAdviceBody = "Скопируйте строку pxpack://v1/... и нажмите «Импорт из буфера».";
+            }
+            BuildRadarModalContent(false, false);
         }
 
         private StackPanel BuildDomainChipSection(string title, List<string> domains, bool isTunnel)
@@ -5263,91 +6306,42 @@ namespace PixelTunnel
         }
 
         // ---------------------------------------------------------------------
-        // 2. SMART DIAGNOSTICS + RECOMMENDATIONS & AUTO-FIX MODAL (NO MessageBox)
+        // 2. SMART DIAGNOSTICS 3.0 MODAL (4-ROW IN-PLACE LAYOUT, ZERO JARGON)
         // ---------------------------------------------------------------------
         private void ShowDiagnosticsModal()
         {
             _diagFixActionNotice = "";
-            if (_diagItems.Count == 0 && !_isDiagRunning)
+            _diagFixSummaryPill = "";
+            _diagModalRoot = null;
+            if (!_isDiagRunning)
             {
                 _lastDiagMatrix = null;
                 _lastDiagPwp5 = null;
+                _lastDiagRootReport = null;
+                _lastDiagSnapshot = null;
+                _lastDiagXrayFast = null;
+                _lastDiagMcp = null;
+                _lastDiagTiers = null;
                 InitPendingDiagItems();
-                BuildDiagModalContent(true);
+            }
+            BuildDiagModalContent(true);
+            if (!_isDiagRunning)
+            {
                 RunSmartDiagnosticsAsync(false, false);
             }
-            else
-            {
-                if (!_isDiagRunning)
-                {
-                    _lastDiagMatrix = null;
-                    _lastDiagPwp5 = null;
-                }
-                BuildDiagModalContent(true);
-                if (!_isDiagRunning)
-                {
-                    RunSmartDiagnosticsAsync(false, false);
-                }
-            }
-        }
-
-        private static int MergeDiagNodePair(DiagItemState a, DiagItemState b)
-        {
-            if (a == DiagItemState.Error || b == DiagItemState.Error) return 4;
-            if (a == DiagItemState.Warn || b == DiagItemState.Warn) return 3;
-            if (a == DiagItemState.Running || b == DiagItemState.Running) return 1;
-            if (a == DiagItemState.Ok && b == DiagItemState.Ok) return 2;
-            if (a == DiagItemState.Ok || b == DiagItemState.Ok) return 1;
-            return 0;
-        }
-
-        private static int MapDiagItemState(DiagItemState s)
-        {
-            if (s == DiagItemState.Error) return 4;
-            if (s == DiagItemState.Warn) return 3;
-            if (s == DiagItemState.Ok) return 2;
-            if (s == DiagItemState.Running) return 1;
-            return 0;
-        }
-
-        private int[] BuildDiagNodeStates()
-        {
-            var states = new int[5];
-            DiagItemState isp = DiagItemState.Pending, hosts = DiagItemState.Pending;
-            DiagItemState conf = DiagItemState.Pending, tun = DiagItemState.Pending;
-            DiagItemState eng = DiagItemState.Pending, lic = DiagItemState.Pending;
-            DiagItemState ch = DiagItemState.Pending, ide = DiagItemState.Pending;
-            for (int i = 0; i < _diagItems.Count; i++)
-            {
-                var it = _diagItems[i];
-                if (it.Id == "isp_dns") isp = it.State;
-                else if (it.Id == "hosts") hosts = it.State;
-                else if (it.Id == "conflicts_ports") conf = it.State;
-                else if (it.Id == "tun_dpi") tun = it.State;
-                else if (it.Id == "engine_manifest") eng = it.State;
-                else if (it.Id == "license") lic = it.State;
-                else if (it.Id == "channels") ch = it.State;
-                else if (it.Id == "ide_check") ide = it.State;
-            }
-            states[0] = MergeDiagNodePair(isp, hosts);
-            states[1] = MergeDiagNodePair(conf, tun);
-            states[2] = MergeDiagNodePair(eng, lic);
-            states[3] = MapDiagItemState(ch);
-            states[4] = MapDiagItemState(ide);
-            return states;
         }
 
         private void InitPendingDiagItems()
         {
             _diagItems.Clear();
-            _diagItems.Add(new DiagCheckItem { Id = "isp_dns", Title = "Прямой интернет РФ и WinInet прокси", State = DiagItemState.Pending, Detail = "ожидание" });
-            _diagItems.Add(new DiagCheckItem { Id = "hosts", Title = "Файл Windows hosts (AI-перехваты)", State = DiagItemState.Pending, Detail = "ожидание" });
-            _diagItems.Add(new DiagCheckItem { Id = "conflicts_ports", Title = "Службы ProksiFi и локальные порты", State = DiagItemState.Pending, Detail = "ожидание" });
-            _diagItems.Add(new DiagCheckItem { Id = "tun_dpi", Title = "Сторонние TUN и Zapret / winws", State = DiagItemState.Pending, Detail = "ожидание" });
-            _diagItems.Add(new DiagCheckItem { Id = "engine_manifest", Title = "Ядро Go uTLS / Fallback и манифест", State = DiagItemState.Pending, Detail = "ожидание" });
-            _diagItems.Add(new DiagCheckItem { Id = "license", Title = "Лицензия и статус ключа", State = DiagItemState.Pending, Detail = "ожидание" });
-            _diagItems.Add(new DiagCheckItem { Id = "channels", Title = "Каналы CloudCode / Gemini / OAuth / РФ", State = DiagItemState.Pending, Detail = "ожидание" });
-            _diagItems.Add(new DiagCheckItem { Id = "ide_check", Title = "Antigravity IDE и language_server", State = DiagItemState.Pending, Detail = "ожидание" });
+            _diagItems.Add(new DiagCheckItem { Id = "isp_dns", Title = "Интернет и сетевые настройки Windows", State = DiagItemState.Pending, Detail = "ожидание" });
+            _diagItems.Add(new DiagCheckItem { Id = "hosts", Title = "Переадресация адресов сайтов (hosts)", State = DiagItemState.Pending, Detail = "ожидание" });
+            _diagItems.Add(new DiagCheckItem { Id = "conflicts_ports", Title = "Конфликты программ и портов", State = DiagItemState.Pending, Detail = "ожидание" });
+            _diagItems.Add(new DiagCheckItem { Id = "tun_dpi", Title = "Другие VPN и обходы блокировок", State = DiagItemState.Pending, Detail = "ожидание" });
+            _diagItems.Add(new DiagCheckItem { Id = "engine_manifest", Title = "Защищённый канал и антивирус", State = DiagItemState.Pending, Detail = "ожидание" });
+            _diagItems.Add(new DiagCheckItem { Id = "license", Title = "Доступ и статус ключа", State = DiagItemState.Pending, Detail = "ожидание" });
+            _diagItems.Add(new DiagCheckItem { Id = "channels", Title = "Доступ к AI-сервисам и сайтам", State = DiagItemState.Pending, Detail = "ожидание" });
+            _diagItems.Add(new DiagCheckItem { Id = "ide_check", Title = "Antigravity IDE и помощник кода", State = DiagItemState.Pending, Detail = "ожидание" });
         }
 
         private void RefreshDiagModalIfOpen()
@@ -5356,15 +6350,61 @@ namespace PixelTunnel
             {
                 if (_activeModalKind == "diag")
                 {
-                    BuildDiagModalContent(false);
+                    if (_diagModalRoot != null)
+                        UpdateDiagModalInPlace();
+                    else
+                        BuildDiagModalContent(false);
                 }
             });
         }
 
+        private Border CreateDiagAccentCtaButton(string text, bool isPrimary, Action onClick)
+        {
+            Color bg = isPrimary ? _theme.Accent : _theme.AccentSoft;
+            Color brd = isPrimary ? _theme.Accent : _theme.AccentBorder;
+            Color fg = isPrimary ? _theme.AccentInk : (_isDark ? _theme.Ink : _theme.Accent);
+            var b = new Border
+            {
+                Height = isPrimary ? 30 : 25,
+                CornerRadius = new CornerRadius(7),
+                Background = new SolidColorBrush(bg),
+                BorderBrush = new SolidColorBrush(brd),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(isPrimary ? 12 : 9, 0, isPrimary ? 12 : 9, 0),
+                Cursor = Cursors.Hand,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            b.Child = new TextBlock
+            {
+                Text = text,
+                Foreground = new SolidColorBrush(fg),
+                FontFamily = UiFont,
+                FontSize = isPrimary ? 11.0 : 10.0,
+                FontWeight = FontWeights.SemiBold,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            AttachPressAnim(b);
+            b.MouseLeftButtonUp += delegate { onClick(); };
+            return b;
+        }
+
         private void BuildDiagModalContent(bool animate)
         {
-            var root = new StackPanel();
-            var top = new Grid { Margin = new Thickness(0, 0, 0, 10) };
+            if (_activeModalKind == "diag" && _diagModalRoot != null && !animate)
+            {
+                UpdateDiagModalInPlace();
+                return;
+            }
+
+            var root = new Grid();
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Zone 1: Header
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Zone 2: Top Verdict Card
+            root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // Zone 3: Scrollable Body
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Zone 4: Footer
+
+            // Zone 1 — Compact Header (~30px)
+            var top = new Grid { Margin = new Thickness(0, 0, 0, 8) };
             top.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -5388,34 +6428,18 @@ namespace PixelTunnel
             Grid.SetColumn(titleStack, 0);
             top.Children.Add(titleStack);
 
-            int completedCount = 0;
-            int issueCount = 0;
-            bool anyAutoFixable = false;
-            var recs = new List<DiagCheckItem>();
-            for (int i = 0; i < _diagItems.Count; i++)
+            _diagHeaderCounterTb = new TextBlock
             {
-                var it = _diagItems[i];
-                if (it.State != DiagItemState.Pending && it.State != DiagItemState.Running) completedCount++;
-                if (it.State == DiagItemState.Warn || it.State == DiagItemState.Error)
-                {
-                    issueCount++;
-                    if (it.CanAutoFix) anyAutoFixable = true;
-                    if (!string.IsNullOrEmpty(it.Recommendation)) recs.Add(it);
-                }
-            }
-
-            var counterTb = new TextBlock
-            {
-                Text = completedCount + "/" + Math.Max(8, _diagItems.Count),
+                Text = "Проверяем 0 из 8...",
                 Foreground = new SolidColorBrush(_theme.Muted),
-                FontFamily = MonoFont,
+                FontFamily = UiFont,
                 FontSize = 10.5,
                 VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(0, 0, 8, 0)
+                Margin = new Thickness(0, 0, 10, 0)
             };
-            ApplyTabularNums(counterTb);
-            Grid.SetColumn(counterTb, 1);
-            top.Children.Add(counterTb);
+            ApplyTabularNums(_diagHeaderCounterTb);
+            Grid.SetColumn(_diagHeaderCounterTb, 1);
+            top.Children.Add(_diagHeaderCounterTb);
 
             var xBtn = new Border
             {
@@ -5429,43 +6453,131 @@ namespace PixelTunnel
             xBtn.MouseLeftButtonUp += delegate { CloseModal(); };
             Grid.SetColumn(xBtn, 2);
             top.Children.Add(xBtn);
+            Grid.SetRow(top, 0);
             root.Children.Add(top);
 
-            // Live 5-Node ASCII Diagnostics Scanner
-            if (_diagAsciiEngine == null) _diagAsciiEngine = new AsciiDiagScannerEngine();
-            _diagAsciiEngine.Render(_asciiTime, BuildDiagNodeStates(), _diagFixing, _isDark);
-            _diagChamberBorder = new Border
+            // Zone 2 — Fixed Top Verdict Card
+            _diagVerdictHost = new Border
             {
-                Height = 82,
                 CornerRadius = new CornerRadius(9),
-                Background = new SolidColorBrush(_isDark ? Color.FromRgb(8, 9, 13) : Color.FromRgb(250, 251, 253)),
-                BorderBrush = new SolidColorBrush(_theme.Border),
                 BorderThickness = new Thickness(1),
-                Margin = new Thickness(0, 0, 0, 10),
-                ClipToBounds = true
+                Padding = new Thickness(11, 9, 11, 9),
+                Margin = new Thickness(0, 0, 0, 8)
             };
-            var diagImg = new Image
-            {
-                Source = _diagAsciiEngine.Bitmap,
-                Stretch = Stretch.Fill,
-                SnapsToDevicePixels = true
-            };
-            RenderOptions.SetBitmapScalingMode(diagImg, BitmapScalingMode.HighQuality);
-            _diagChamberBorder.Child = diagImg;
-            root.Children.Add(_diagChamberBorder);
+            Grid.SetRow(_diagVerdictHost, 1);
+            root.Children.Add(_diagVerdictHost);
 
-            // Scrollable diagnostics body: per-check status cards + X-Ray & PWP-5 telemetry card
+            // Zone 3 — Central ScrollViewer (Interactive Site Check + Check Cards + Advice Cards + Collapsed X-Ray Expander)
+            double scrollMaxH = Math.Min(380.0, Math.Max(180.0, SystemParameters.WorkArea.Height - 335.0));
             var bodyScroll = new ScrollViewer
             {
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-                MaxHeight = 350,
-                Margin = new Thickness(0, 0, 0, 10)
+                MaxHeight = scrollMaxH,
+                Margin = new Thickness(0, 0, 0, 9)
             };
             var bodyStack = new StackPanel();
 
-            // Per-check status cards list
-            var box = new Border
+            // 3.1 Interactive "Проверить сайт" Bar (never rebuilt on background ticks)
+            var siteCard = new Border
+            {
+                CornerRadius = new CornerRadius(9),
+                Background = new SolidColorBrush(_theme.Surface),
+                BorderBrush = new SolidColorBrush(_theme.Border),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(9, 7, 9, 7),
+                Margin = new Thickness(0, 0, 0, 8)
+            };
+            var siteStack = new StackPanel();
+            var siteInputRow = new Grid();
+            siteInputRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            siteInputRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var inputCell = new Grid { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
+            _diagSitePlaceholderTb = new TextBlock
+            {
+                Text = "Проверить сайт или сервис (например, claude.ai)",
+                Foreground = new SolidColorBrush(_theme.Faint),
+                FontFamily = UiFont,
+                FontSize = 11.0,
+                VerticalAlignment = VerticalAlignment.Center,
+                IsHitTestVisible = false,
+                Margin = new Thickness(3, 0, 0, 0),
+                Visibility = string.IsNullOrEmpty(_diagSiteInputText) ? Visibility.Visible : Visibility.Collapsed
+            };
+            _diagSiteInputBox = new TextBox
+            {
+                Text = _diagSiteInputText ?? "",
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                Foreground = new SolidColorBrush(_theme.Ink),
+                CaretBrush = new SolidColorBrush(_theme.Ink),
+                FontFamily = UiFont,
+                FontSize = 11.0,
+                VerticalContentAlignment = VerticalAlignment.Center,
+                Padding = new Thickness(2, 2, 2, 2)
+            };
+            _diagSiteInputBox.TextChanged += delegate
+            {
+                _diagSiteInputText = _diagSiteInputBox.Text ?? "";
+                if (_diagSitePlaceholderTb != null)
+                {
+                    _diagSitePlaceholderTb.Visibility = string.IsNullOrEmpty(_diagSiteInputText) ? Visibility.Visible : Visibility.Collapsed;
+                }
+            };
+            _diagSiteInputBox.KeyDown += delegate(object ks, KeyEventArgs ke)
+            {
+                if (ke.Key == Key.Enter)
+                {
+                    ke.Handled = true;
+                    TriggerDiagSiteCheckFromInput();
+                }
+            };
+            inputCell.Children.Add(_diagSitePlaceholderTb);
+            inputCell.Children.Add(_diagSiteInputBox);
+            Grid.SetColumn(inputCell, 0);
+            siteInputRow.Children.Add(inputCell);
+
+            _diagSiteCheckBtnTb = new TextBlock
+            {
+                Text = _diagSiteTesting ? "Проверка..." : "Проверить",
+                Foreground = new SolidColorBrush(_theme.AccentInk),
+                FontFamily = UiFont,
+                FontSize = 10.6,
+                FontWeight = FontWeights.SemiBold,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            _diagSiteCheckBtn = new Border
+            {
+                Height = 27,
+                CornerRadius = new CornerRadius(6.5),
+                Background = new SolidColorBrush(_theme.Accent),
+                Padding = new Thickness(11, 0, 11, 0),
+                Cursor = Cursors.Hand,
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = _diagSiteCheckBtnTb
+            };
+            AttachPressAnim(_diagSiteCheckBtn);
+            _diagSiteCheckBtn.MouseLeftButtonUp += delegate { TriggerDiagSiteCheckFromInput(); };
+            Grid.SetColumn(_diagSiteCheckBtn, 1);
+            siteInputRow.Children.Add(_diagSiteCheckBtn);
+            siteStack.Children.Add(siteInputRow);
+
+            _diagSiteResultHost = new Border
+            {
+                Visibility = Visibility.Collapsed,
+                CornerRadius = new CornerRadius(7),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(8, 6, 8, 6),
+                Margin = new Thickness(0, 7, 0, 0)
+            };
+            siteStack.Children.Add(_diagSiteResultHost);
+            siteCard.Child = siteStack;
+            bodyStack.Children.Add(siteCard);
+
+            // 3.2 Plain-Language Check List container
+            var checksCard = new Border
             {
                 CornerRadius = new CornerRadius(9),
                 Background = new SolidColorBrush(_theme.StatusCardBg),
@@ -5474,202 +6586,32 @@ namespace PixelTunnel
                 Padding = new Thickness(10, 8, 10, 8),
                 Margin = new Thickness(0, 0, 0, 8)
             };
-            var list = new StackPanel();
-            for (int i = 0; i < _diagItems.Count; i++)
+            _diagChecksHost = new StackPanel();
+            checksCard.Child = _diagChecksHost;
+            bodyStack.Children.Add(checksCard);
+
+            // 3.3 Actionable Advice Cards container (Max 2 cards)
+            _diagAdviceHost = new StackPanel();
+            bodyStack.Children.Add(_diagAdviceHost);
+
+            // 3.4 Collapsed Support Expander container
+            _diagXrayExpanderHost = new Border
             {
-                DiagCheckItem item = _diagItems[i];
-                var row = new Grid { Margin = new Thickness(0, i == 0 ? 0 : 6, 0, 0) };
-                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                CornerRadius = new CornerRadius(9),
+                Background = new SolidColorBrush(_theme.StatusCardBg),
+                BorderBrush = new SolidColorBrush(_theme.Border),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(8, 6, 8, 6)
+            };
+            bodyStack.Children.Add(_diagXrayExpanderHost);
 
-                var icoHolder = new ContentControl
-                {
-                    Width = 14,
-                    Height = 14,
-                    Margin = new Thickness(0, 0, 8, 0),
-                    VerticalAlignment = VerticalAlignment.Center
-                };
-                Color nameCol = _theme.Ink;
-                Color detCol = _theme.Ok;
-                if (item.State == DiagItemState.Ok)
-                {
-                    icoHolder.Content = CreateIcon("M20 6L9 17l-5-5", _theme.Ok, 12);
-                    detCol = _theme.Ok;
-                }
-                else if (item.State == DiagItemState.Warn)
-                {
-                    icoHolder.Content = CreateIcon("M12 9v4 M12 17h.01 M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z", _theme.Warn, 12);
-                    detCol = _theme.Warn;
-                }
-                else if (item.State == DiagItemState.Error)
-                {
-                    icoHolder.Content = CreateIcon("M18 6L6 18 M6 6l12 12", _theme.Err, 11.5);
-                    detCol = _theme.Err;
-                }
-                else if (item.State == DiagItemState.Running)
-                {
-                    icoHolder.Content = CreateSpinningIcon(_theme.Warn, 12);
-                    nameCol = _theme.Muted;
-                    detCol = _theme.Warn;
-                }
-                else
-                {
-                    icoHolder.Content = new Ellipse
-                    {
-                        Width = 10,
-                        Height = 10,
-                        Stroke = new SolidColorBrush(_theme.BorderStrong),
-                        StrokeThickness = 1.4
-                    };
-                    nameCol = _theme.Faint;
-                    detCol = _theme.Faint;
-                }
-
-                var nameTb = new TextBlock
-                {
-                    Text = item.Title,
-                    Foreground = new SolidColorBrush(nameCol),
-                    FontFamily = UiFont,
-                    FontSize = 11.0,
-                    TextTrimming = TextTrimming.CharacterEllipsis,
-                    VerticalAlignment = VerticalAlignment.Center
-                };
-                var detTb = new TextBlock
-                {
-                    Text = string.IsNullOrEmpty(item.Detail) ? "ожидание" : item.Detail,
-                    Foreground = new SolidColorBrush(detCol),
-                    FontFamily = MonoFont,
-                    FontSize = 9.8,
-                    VerticalAlignment = VerticalAlignment.Center,
-                    Margin = new Thickness(8, 0, 0, 0)
-                };
-
-                Grid.SetColumn(icoHolder, 0);
-                Grid.SetColumn(nameTb, 1);
-                Grid.SetColumn(detTb, 2);
-                row.Children.Add(icoHolder);
-                row.Children.Add(nameTb);
-                row.Children.Add(detTb);
-                list.Children.Add(row);
-            }
-            box.Child = list;
-            bodyStack.Children.Add(box);
-            bodyStack.Children.Add(BuildXRayAndPwp5UiCard());
             bodyScroll.Content = bodyStack;
+            Grid.SetRow(bodyScroll, 2);
             root.Children.Add(bodyScroll);
 
-            // Recommendations + 1-click Auto-Fix card once checks complete
-            if (!_isDiagRunning && completedCount >= _diagItems.Count && _diagItems.Count > 0)
-            {
-                if (issueCount > 0)
-                {
-                    var recCard = new Border
-                    {
-                        CornerRadius = new CornerRadius(9),
-                        Background = new SolidColorBrush(_theme.WarnSoft),
-                        BorderBrush = new SolidColorBrush(_theme.WarnBorder),
-                        BorderThickness = new Thickness(1),
-                        Padding = new Thickness(11, 9, 11, 10),
-                        Margin = new Thickness(0, 0, 0, 10)
-                    };
-                    var recStack = new StackPanel();
-                    recStack.Children.Add(new TextBlock
-                    {
-                        Text = string.Format("Обнаружено проблем: {0}", issueCount),
-                        Foreground = new SolidColorBrush(_theme.Warn),
-                        FontFamily = UiFont,
-                        FontSize = 11.2,
-                        FontWeight = FontWeights.SemiBold
-                    });
-
-                    int shownRecs = Math.Min(3, recs.Count);
-                    for (int r = 0; r < shownRecs; r++)
-                    {
-                        recStack.Children.Add(new TextBlock
-                        {
-                            Text = "\u2022 " + recs[r].Recommendation,
-                            Foreground = new SolidColorBrush(_theme.Muted),
-                            FontFamily = UiFont,
-                            FontSize = 10.3,
-                            TextWrapping = TextWrapping.Wrap,
-                            LineHeight = 14.2,
-                            Margin = new Thickness(0, 3, 0, 0)
-                        });
-                    }
-
-                    if (anyAutoFixable || !_isConnected)
-                    {
-                        var fixBtn = new Border
-                        {
-                            Height = 32,
-                            CornerRadius = new CornerRadius(7),
-                            Background = new SolidColorBrush(_theme.Warn),
-                            Margin = new Thickness(0, 8, 0, 0),
-                            Cursor = Cursors.Hand,
-                            Child = new TextBlock
-                            {
-                                Text = _diagFixing ? "Выполняем ремонт..." : "Починить автоматически",
-                                Foreground = new SolidColorBrush(Color.FromRgb(17, 17, 19)),
-                                FontFamily = UiFont,
-                                FontSize = 11.2,
-                                FontWeight = FontWeights.Bold,
-                                HorizontalAlignment = HorizontalAlignment.Center,
-                                VerticalAlignment = VerticalAlignment.Center
-                            }
-                        };
-                        fixBtn.MouseLeftButtonUp += delegate
-                        {
-                            if (!_diagFixing && !_isDiagRunning)
-                            {
-                                RunSmartDiagnosticsAsync(true, false);
-                            }
-                        };
-                        recStack.Children.Add(fixBtn);
-                    }
-
-                    recCard.Child = recStack;
-                    root.Children.Add(recCard);
-                }
-                else
-                {
-                    var okCard = new Border
-                    {
-                        CornerRadius = new CornerRadius(9),
-                        Background = new SolidColorBrush(_theme.OkSoft),
-                        BorderBrush = new SolidColorBrush(_theme.OkBorder),
-                        BorderThickness = new Thickness(1),
-                        Padding = new Thickness(11, 8, 11, 8),
-                        Margin = new Thickness(0, 0, 0, 10)
-                    };
-                    var okStack = new StackPanel();
-                    okStack.Children.Add(new TextBlock
-                    {
-                        Text = string.IsNullOrEmpty(_diagFixActionNotice)
-                            ? "Ошибок не обнаружено — все каналы и IDE в норме"
-                            : _diagFixActionNotice,
-                        Foreground = new SolidColorBrush(_theme.Ok),
-                        FontFamily = UiFont,
-                        FontSize = 11.2,
-                        FontWeight = FontWeights.SemiBold,
-                        TextWrapping = TextWrapping.Wrap
-                    });
-                    okStack.Children.Add(new TextBlock
-                    {
-                        Text = string.Format("Шлюз :{0} · {1} · Сайты .RU напрямую", _activeHttpPort, PixelCoreService.ActiveEngineLabel),
-                        Foreground = new SolidColorBrush(_theme.Muted),
-                        FontFamily = UiFont,
-                        FontSize = 10.3,
-                        Margin = new Thickness(0, 2, 0, 0)
-                    });
-                    okCard.Child = okStack;
-                    root.Children.Add(okCard);
-                }
-            }
-
-            // Footer buttons: Скопировать логи | Сохранить | Повторить | Готово
+            // Zone 4 — Clean Footer Row (Russian-only)
             var btnRow = new Grid();
-            btnRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.2, GridUnitType.Star) });
+            btnRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.25, GridUnitType.Star) });
             btnRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(5) });
             btnRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
             btnRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(5) });
@@ -5677,8 +6619,7 @@ namespace PixelTunnel
             btnRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(5) });
             btnRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.8, GridUnitType.Star) });
 
-            Border copyBtn = null;
-            copyBtn = CreateModalButton("Скопировать логи", false, delegate
+            _diagCopyBtn = CreateModalButton("Скопировать отчёт", false, delegate
             {
                 try
                 {
@@ -5690,7 +6631,7 @@ namespace PixelTunnel
                     Clipboard.SetText(fullPayload);
                 }
                 catch { }
-                TextBlock copyTb = copyBtn != null ? (copyBtn.Child as TextBlock) : null;
+                TextBlock copyTb = _diagCopyBtn != null ? (_diagCopyBtn.Child as TextBlock) : null;
                 if (copyTb != null)
                 {
                     copyTb.Text = "Скопировано \u2713";
@@ -5698,19 +6639,18 @@ namespace PixelTunnel
                     t.Tick += delegate
                     {
                         t.Stop();
-                        if (copyTb != null) copyTb.Text = "Скопировать логи";
+                        if (copyTb != null) copyTb.Text = "Скопировать отчёт";
                     };
                     t.Start();
                 }
             });
-            Grid.SetColumn(copyBtn, 0);
-            btnRow.Children.Add(copyBtn);
+            Grid.SetColumn(_diagCopyBtn, 0);
+            btnRow.Children.Add(_diagCopyBtn);
 
-            Border saveBtn = null;
-            saveBtn = CreateModalButton("На Desktop", false, delegate
+            _diagSaveBtn = CreateModalButton("Сохранить .txt", false, delegate
             {
                 string savedPath = SaveDiagnosticReportToDesktop();
-                TextBlock saveTb = saveBtn != null ? (saveBtn.Child as TextBlock) : null;
+                TextBlock saveTb = _diagSaveBtn != null ? (_diagSaveBtn.Child as TextBlock) : null;
                 if (saveTb != null)
                 {
                     saveTb.Text = !string.IsNullOrEmpty(savedPath) ? "Сохранено \u2713" : "Ошибка";
@@ -5718,35 +6658,883 @@ namespace PixelTunnel
                     t.Tick += delegate
                     {
                         t.Stop();
-                        if (saveTb != null) saveTb.Text = "На Desktop";
+                        if (saveTb != null) saveTb.Text = "Сохранить .txt";
                     };
                     t.Start();
                 }
             });
-            Grid.SetColumn(saveBtn, 2);
-            btnRow.Children.Add(saveBtn);
+            Grid.SetColumn(_diagSaveBtn, 2);
+            btnRow.Children.Add(_diagSaveBtn);
 
-            var retryBtn = CreateModalButton("Повторить", false, delegate
+            _diagRetryBtn = CreateModalButton("Повторить", false, delegate
             {
                 if (!_isDiagRunning)
                 {
                     _diagFixActionNotice = "";
+                    _diagFixSummaryPill = "";
                     _lastDiagMatrix = null;
                     _lastDiagPwp5 = null;
+                    _lastDiagRootReport = null;
+                    _lastDiagSnapshot = null;
                     InitPendingDiagItems();
-                    BuildDiagModalContent(false);
+                    UpdateDiagModalInPlace();
                     RunSmartDiagnosticsAsync(false, false);
                 }
             });
-            Grid.SetColumn(retryBtn, 4);
-            btnRow.Children.Add(retryBtn);
+            Grid.SetColumn(_diagRetryBtn, 4);
+            btnRow.Children.Add(_diagRetryBtn);
 
-            var doneBtn = CreateModalButton(_isDiagRunning ? "Скрыть" : "Готово", true, delegate { CloseModal(); });
-            Grid.SetColumn(doneBtn, 6);
-            btnRow.Children.Add(doneBtn);
+            _diagDoneBtn = CreateModalButton(_isDiagRunning ? "Скрыть" : "Готово", true, delegate { CloseModal(); });
+            Grid.SetColumn(_diagDoneBtn, 6);
+            btnRow.Children.Add(_diagDoneBtn);
 
+            Grid.SetRow(btnRow, 3);
             root.Children.Add(btnRow);
-            OpenModal("diag", 624, root, animate);
+
+            _diagModalRoot = root;
+            UpdateDiagModalInPlace();
+            OpenModal("diag", 608, _diagModalRoot, animate);
+        }
+
+        private void UpdateDiagModalInPlace()
+        {
+            if (_diagModalRoot == null) return;
+
+            int totalChecks = Math.Max(8, _diagItems.Count);
+            int completedCount = 0;
+            for (int i = 0; i < _diagItems.Count; i++)
+            {
+                var st = _diagItems[i].State;
+                if (st != DiagItemState.Pending && st != DiagItemState.Running) completedCount++;
+            }
+
+            if (_diagHeaderCounterTb != null)
+            {
+                _diagHeaderCounterTb.Text = (_isDiagRunning || completedCount < totalChecks)
+                    ? string.Format("Проверяем {0} из {1}...", completedCount, totalChecks)
+                    : string.Format("Проверено {0} из {1}", completedCount, totalChecks);
+            }
+            if (_diagDoneBtn != null)
+            {
+                TextBlock doneTb = _diagDoneBtn.Child as TextBlock;
+                if (doneTb != null) doneTb.Text = _isDiagRunning ? "Скрыть" : "Готово";
+            }
+            if (_diagSiteCheckBtnTb != null)
+            {
+                _diagSiteCheckBtnTb.Text = _diagSiteTesting ? "Проверка..." : "Проверить";
+            }
+
+            UpdateDiagVerdictCardInPlace(completedCount, totalChecks);
+            UpdateDiagSiteResultInPlace();
+            UpdateDiagChecksListInPlace();
+            UpdateDiagAdviceCardsInPlace();
+            UpdateDiagXrayExpanderInPlace();
+        }
+
+        private void UpdateDiagVerdictCardInPlace(int completedCount, int totalChecks)
+        {
+            if (_diagVerdictHost == null) return;
+
+            if (_isDiagRunning || _diagFixing || completedCount < totalChecks || _lastDiagRootReport == null)
+            {
+                _diagVerdictHost.Background = new SolidColorBrush(_theme.AccentSoft);
+                _diagVerdictHost.BorderBrush = new SolidColorBrush(_theme.AccentBorder);
+                var st = new StackPanel();
+                st.Children.Add(new TextBlock
+                {
+                    Text = _diagFixing ? "Выполняем автоматическое восстановление..." : "Проверяем подключение и настройки...",
+                    Foreground = new SolidColorBrush(_isDark ? _theme.Ink : _theme.Accent),
+                    FontFamily = UiFont,
+                    FontSize = 11.8,
+                    FontWeight = FontWeights.SemiBold
+                });
+                st.Children.Add(new TextBlock
+                {
+                    Text = "Активные AI-чаты не прерываются.",
+                    Foreground = new SolidColorBrush(_theme.Muted),
+                    FontFamily = UiFont,
+                    FontSize = 10.2,
+                    Margin = new Thickness(0, 2, 0, 0)
+                });
+                _diagVerdictHost.Child = st;
+                return;
+            }
+
+            DiagRootCauseReport rep = _lastDiagRootReport;
+            Color bg = _theme.OkSoft;
+            Color brd = _theme.OkBorder;
+            Color fg = _theme.Ok;
+            if (rep.Severity == DiagSeverity.Error)
+            {
+                bg = _theme.ErrSoft; brd = _theme.ErrBorder; fg = _theme.Err;
+            }
+            else if (rep.Severity == DiagSeverity.Warn || rep.Severity == DiagSeverity.Info)
+            {
+                bg = _theme.WarnSoft; brd = _theme.WarnBorder; fg = _theme.Warn;
+            }
+
+            _diagVerdictHost.Background = new SolidColorBrush(bg);
+            _diagVerdictHost.BorderBrush = new SolidColorBrush(brd);
+
+            var vGrid = new Grid();
+            vGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            vGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var left = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            left.Children.Add(new TextBlock
+            {
+                Text = string.IsNullOrEmpty(rep.TitleRu) ? "Проверка завершена" : rep.TitleRu,
+                Foreground = new SolidColorBrush(fg),
+                FontFamily = UiFont,
+                FontSize = 12.0,
+                FontWeight = FontWeights.SemiBold,
+                TextWrapping = TextWrapping.Wrap
+            });
+            if (!string.IsNullOrEmpty(rep.ExplanationRu))
+            {
+                left.Children.Add(new TextBlock
+                {
+                    Text = rep.ExplanationRu,
+                    Foreground = new SolidColorBrush(_theme.Ink),
+                    FontFamily = UiFont,
+                    FontSize = 10.3,
+                    TextWrapping = TextWrapping.Wrap,
+                    LineHeight = 14.0,
+                    Margin = new Thickness(0, 2, 0, 0)
+                });
+            }
+            if (!string.IsNullOrEmpty(_diagFixSummaryPill))
+            {
+                var pill = new Border
+                {
+                    CornerRadius = new CornerRadius(5),
+                    Background = new SolidColorBrush(_theme.Surface),
+                    BorderBrush = new SolidColorBrush(_theme.BorderStrong),
+                    BorderThickness = new Thickness(1),
+                    Padding = new Thickness(7, 2, 7, 2),
+                    HorizontalAlignment = HorizontalAlignment.Left,
+                    Margin = new Thickness(0, 5, 0, 0),
+                    Child = new TextBlock
+                    {
+                        Text = _diagFixSummaryPill,
+                        Foreground = new SolidColorBrush(_theme.Ink),
+                        FontFamily = UiFont,
+                        FontSize = 9.8,
+                        FontWeight = FontWeights.SemiBold
+                    }
+                };
+                left.Children.Add(pill);
+            }
+            else if (rep.Severity != DiagSeverity.Ok && !rep.CanAutoFix && string.IsNullOrEmpty(rep.FixActionId))
+            {
+                left.Children.Add(new TextBlock
+                {
+                    Text = "Автоматический ремонт здесь не поможет — выполните подсказку ниже.",
+                    Foreground = new SolidColorBrush(_theme.Muted),
+                    FontFamily = UiFont,
+                    FontSize = 9.9,
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(0, 3, 0, 0)
+                });
+            }
+            Grid.SetColumn(left, 0);
+            vGrid.Children.Add(left);
+
+            var ctaStack = new StackPanel
+            {
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(10, 0, 0, 0)
+            };
+            bool hasCta = false;
+            if (rep.CanAutoFix)
+            {
+                string btnLbl = string.IsNullOrEmpty(rep.FixButtonText) ? "Починить всё" : rep.FixButtonText;
+                if (string.Equals(rep.FixActionId, "repair_all", StringComparison.Ordinal)) btnLbl = "Починить всё";
+                ctaStack.Children.Add(CreateDiagAccentCtaButton(btnLbl, true, delegate
+                {
+                    ExecuteDiagAction(string.IsNullOrEmpty(rep.FixActionId) ? "repair_all" : rep.FixActionId);
+                }));
+                hasCta = true;
+                if (rep.RequiresAdmin && !IsAdministratorStatic())
+                {
+                    var admBtn = CreateDiagAccentCtaButton("От админа", false, delegate { ExecuteDiagAction("elevate_admin"); });
+                    admBtn.Margin = new Thickness(0, 4, 0, 0);
+                    ctaStack.Children.Add(admBtn);
+                }
+            }
+            else if (rep.RequiresAdmin && !IsAdministratorStatic())
+            {
+                ctaStack.Children.Add(CreateDiagAccentCtaButton("Запустить от Администратора", true, delegate
+                {
+                    ExecuteDiagAction("elevate_admin");
+                }));
+                hasCta = true;
+            }
+            else if (!string.IsNullOrEmpty(rep.FixActionId) && !string.IsNullOrEmpty(rep.FixButtonText))
+            {
+                ctaStack.Children.Add(CreateDiagAccentCtaButton(rep.FixButtonText, true, delegate
+                {
+                    ExecuteDiagAction(rep.FixActionId);
+                }));
+                hasCta = true;
+            }
+
+            if (hasCta)
+            {
+                Grid.SetColumn(ctaStack, 1);
+                vGrid.Children.Add(ctaStack);
+            }
+            _diagVerdictHost.Child = vGrid;
+        }
+
+        private void UpdateDiagSiteResultInPlace()
+        {
+            if (_diagSiteResultHost == null) return;
+            if (!_diagSiteTesting && !_diagSiteHasResult && string.IsNullOrEmpty(_diagSiteLastNotice))
+            {
+                _diagSiteResultHost.Visibility = Visibility.Collapsed;
+                return;
+            }
+            _diagSiteResultHost.Visibility = Visibility.Visible;
+
+            if (_diagSiteTesting)
+            {
+                _diagSiteResultHost.Background = new SolidColorBrush(_theme.AccentSoft);
+                _diagSiteResultHost.BorderBrush = new SolidColorBrush(_theme.AccentBorder);
+                _diagSiteResultHost.Child = new TextBlock
+                {
+                    Text = "Проверяем доступность сайта и сопутствующие домены...",
+                    Foreground = new SolidColorBrush(_theme.Muted),
+                    FontFamily = UiFont,
+                    FontSize = 10.3
+                };
+                return;
+            }
+
+            DiagSiteTestResult r = _diagSiteLastResult;
+            if (r == null)
+            {
+                _diagSiteResultHost.Background = new SolidColorBrush(_theme.WarnSoft);
+                _diagSiteResultHost.BorderBrush = new SolidColorBrush(_theme.WarnBorder);
+                _diagSiteResultHost.Child = new TextBlock
+                {
+                    Text = string.IsNullOrEmpty(_diagSiteLastNotice) ? "Не удалось проверить сайт." : _diagSiteLastNotice,
+                    Foreground = new SolidColorBrush(_theme.Warn),
+                    FontFamily = UiFont,
+                    FontSize = 10.3,
+                    TextWrapping = TextWrapping.Wrap
+                };
+                return;
+            }
+
+            string vc = r.VerdictCode ?? "";
+            bool isOk = vc == "TUNNEL_OK" || vc == "DIRECT_OK_RU" || vc == "DIRECT_OK";
+            bool isErr = vc == "TUNNEL_STALLED" || vc == "SITE_UNREACHABLE_BOTH";
+            Color bg = isOk ? _theme.OkSoft : (isErr ? _theme.ErrSoft : _theme.WarnSoft);
+            Color brd = isOk ? _theme.OkBorder : (isErr ? _theme.ErrBorder : _theme.WarnBorder);
+            Color fg = isOk ? _theme.Ok : (isErr ? _theme.Err : _theme.Warn);
+
+            _diagSiteResultHost.Background = new SolidColorBrush(bg);
+            _diagSiteResultHost.BorderBrush = new SolidColorBrush(brd);
+
+            var stack = new StackPanel();
+            long bestMs = r.TunnelMs > 0 ? r.TunnelMs : (r.ProxyMs > 0 ? r.ProxyMs : r.DirectMs);
+            string routeRu = string.Equals(r.PacRoute, "PROXY", StringComparison.OrdinalIgnoreCase)
+                ? "Через туннель"
+                : (string.Equals(r.PacRoute, "DIRECT", StringComparison.OrdinalIgnoreCase) ? "Напрямую" : "—");
+            string hostHeader = r.Domain;
+            if (!string.IsNullOrEmpty(r.FinalHost) && !string.Equals(r.FinalHost, r.Domain, StringComparison.OrdinalIgnoreCase))
+            {
+                hostHeader = hostHeader + " \u2192 " + r.FinalHost;
+            }
+            string metaLine = string.IsNullOrEmpty(hostHeader)
+                ? routeRu
+                : (bestMs > 0
+                    ? string.Format(System.Globalization.CultureInfo.InvariantCulture, "{0} · {1} · {2} мс", hostHeader, routeRu, bestMs)
+                    : string.Format("{0} · {1}", hostHeader, routeRu));
+
+            stack.Children.Add(new TextBlock
+            {
+                Text = metaLine,
+                Foreground = new SolidColorBrush(_theme.Muted),
+                FontFamily = UiFont,
+                FontSize = 9.8
+            });
+            stack.Children.Add(new TextBlock
+            {
+                Text = string.IsNullOrEmpty(r.VerdictRu) ? "Проверка завершена." : r.VerdictRu,
+                Foreground = new SolidColorBrush(fg),
+                FontFamily = UiFont,
+                FontSize = 10.6,
+                FontWeight = FontWeights.SemiBold,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 2, 0, 0)
+            });
+
+            if (!string.IsNullOrEmpty(_diagSiteLastNotice))
+            {
+                stack.Children.Add(new TextBlock
+                {
+                    Text = _diagSiteLastNotice,
+                    Foreground = new SolidColorBrush(_theme.Ok),
+                    FontFamily = UiFont,
+                    FontSize = 10.0,
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(0, 3, 0, 0)
+                });
+            }
+
+            var actionsWrap = new WrapPanel { Margin = new Thickness(0, 5, 0, 0) };
+            List<string> toAdd = CollectMissingTunnelDomainsForSite(r);
+            if (r.CanAddToTunnel || (string.Equals(r.PacRoute, "PROXY", StringComparison.OrdinalIgnoreCase) && r.Deps != null && r.Deps.Count > 0 && toAdd.Count > 0))
+            {
+                int depCount = 0;
+                if (r.Deps != null)
+                {
+                    for (int i = 0; i < r.Deps.Count; i++)
+                    {
+                        string dh = NormalizeDomainInput(r.Deps[i]);
+                        if (!string.IsNullOrEmpty(dh) && !_customProxyDomains.Exists(delegate(string x) { return string.Equals(x, dh, StringComparison.OrdinalIgnoreCase); }))
+                            depCount++;
+                    }
+                }
+                string addBtnText = depCount > 0
+                    ? string.Format("Добавить сайт + CDN в туннель (+{0})", depCount)
+                    : "Добавить сайт в туннель";
+                var addBtn = CreateDiagAccentCtaButton(addBtnText, true, delegate
+                {
+                    AddSiteAndCdnToTunnelAsync(r);
+                });
+                addBtn.Margin = new Thickness(0, 0, 6, 0);
+                actionsWrap.Children.Add(addBtn);
+            }
+            if (vc == "ENGINE_STOPPED")
+            {
+                var startBtn = CreateDiagAccentCtaButton("Запустить туннель", true, delegate
+                {
+                    ExecuteDiagAction("fix_engine_wake");
+                });
+                startBtn.Margin = new Thickness(0, 0, 6, 0);
+                actionsWrap.Children.Add(startBtn);
+            }
+            if (r.ProxyOk && string.Equals(r.PacRoute, "PROXY", StringComparison.OrdinalIgnoreCase) && _isConnected)
+            {
+                var syncWinInetBtn = CreateDiagAccentCtaButton("Обновить прокси Windows", false, delegate
+                {
+                    Task.Run(() =>
+                    {
+                        try
+                        {
+                            ApplyConnectedProxyPolicy();
+                            FlushWindowsDnsCache();
+                        }
+                        catch { }
+                        RunOnUiThread(delegate
+                        {
+                            _diagSiteLastNotice = "Настройки прокси Windows обновлены. Обновите страницу в браузере (Ctrl+F5).";
+                            UpdateDiagSiteResultInPlace();
+                        });
+                    });
+                });
+                actionsWrap.Children.Add(syncWinInetBtn);
+            }
+            if (actionsWrap.Children.Count > 0)
+            {
+                stack.Children.Add(actionsWrap);
+            }
+            _diagSiteResultHost.Child = stack;
+        }
+
+        private List<string> CollectMissingTunnelDomainsForSite(DiagSiteTestResult r)
+        {
+            var result = new List<string>();
+            if (r == null) return result;
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            Action<string> tryAdd = delegate(string raw)
+            {
+                string d = NormalizeDomainInput(raw);
+                if (string.IsNullOrEmpty(d)) return;
+                bool exists = _customProxyDomains.Exists(delegate(string x) { return string.Equals(x, d, StringComparison.OrdinalIgnoreCase); });
+                if (!exists && seen.Add(d)) result.Add(d);
+            };
+            tryAdd(r.Domain);
+            string fh = NormalizeDomainInput(r.FinalHost);
+            if (!string.IsNullOrEmpty(fh) &&
+                !fh.EndsWith(".ru", StringComparison.OrdinalIgnoreCase) &&
+                !fh.EndsWith(".su", StringComparison.OrdinalIgnoreCase) &&
+                !fh.EndsWith(".by", StringComparison.OrdinalIgnoreCase) &&
+                !fh.EndsWith(".xn--p1ai", StringComparison.OrdinalIgnoreCase))
+            {
+                tryAdd(fh);
+            }
+            if (r.Deps != null)
+            {
+                for (int i = 0; i < r.Deps.Count; i++) tryAdd(r.Deps[i]);
+            }
+            return result;
+        }
+
+        private void TriggerDiagSiteCheckFromInput()
+        {
+            if (_diagSiteTesting) return;
+            string raw = _diagSiteInputBox != null ? _diagSiteInputBox.Text : _diagSiteInputText;
+            string dom = NormalizeDomainInput(raw);
+            if (string.IsNullOrEmpty(dom))
+            {
+                _diagSiteHasResult = true;
+                _diagSiteLastResult = null;
+                _diagSiteLastNotice = "Введите корректный адрес сайта, например claude.ai или cursor.com.";
+                UpdateDiagSiteResultInPlace();
+                return;
+            }
+            RunDiagSiteTestAsync(dom, "");
+        }
+
+        private async void RunDiagSiteTestAsync(string domain, string noticeAfter)
+        {
+            if (_diagSiteTesting || string.IsNullOrEmpty(domain)) return;
+            _diagSiteTesting = true;
+            _diagSiteHasResult = true;
+            _diagSiteShowQuicAdvice = false;
+            if (string.IsNullOrEmpty(noticeAfter)) _diagSiteLastNotice = "";
+            RunOnUiThread(delegate { UpdateDiagSiteResultInPlace(); if (_diagSiteCheckBtnTb != null) _diagSiteCheckBtnTb.Text = "Проверка..."; });
+
+            DiagSiteTestResult parsed = null;
+            try
+            {
+                string json = await PixelCoreService.TestSiteV4Async(domain).ConfigureAwait(false);
+                parsed = DiagSiteTestParser.ParseDiagSiteTestJson(json);
+                if (parsed == null || string.IsNullOrEmpty(parsed.VerdictCode))
+                {
+                    parsed = new DiagSiteTestResult
+                    {
+                        Ok = false,
+                        Domain = domain,
+                        VerdictCode = PixelCoreService.IsRunning ? "SITE_UNREACHABLE_BOTH" : "ENGINE_STOPPED",
+                        VerdictRu = PixelCoreService.IsRunning
+                            ? "Не удалось получить ответ проверки от локального модуля."
+                            : "Туннель выключен — запустите подключение, чтобы проверить сайт через обход."
+                    };
+                }
+            }
+            catch
+            {
+                parsed = new DiagSiteTestResult
+                {
+                    Ok = false,
+                    Domain = domain,
+                    VerdictCode = "SITE_UNREACHABLE_BOTH",
+                    VerdictRu = "Ошибка при проверке сайта."
+                };
+            }
+
+            _diagSiteTesting = false;
+            _diagSiteLastResult = parsed;
+            if (!string.IsNullOrEmpty(noticeAfter)) _diagSiteLastNotice = noticeAfter;
+            if (parsed != null && parsed.ProxyOk && string.Equals(parsed.PacRoute, "PROXY", StringComparison.OrdinalIgnoreCase))
+            {
+                _diagSiteShowQuicAdvice = true;
+            }
+            RunOnUiThread(delegate
+            {
+                if (_activeModalKind == "diag")
+                {
+                    UpdateDiagSiteResultInPlace();
+                    UpdateDiagAdviceCardsInPlace();
+                    if (_diagSiteCheckBtnTb != null) _diagSiteCheckBtnTb.Text = "Проверить";
+                }
+            });
+        }
+
+        private async void AddSiteAndCdnToTunnelAsync(DiagSiteTestResult r)
+        {
+            if (r == null) return;
+            string primaryDom = NormalizeDomainInput(r.Domain);
+            if (string.IsNullOrEmpty(primaryDom)) return;
+
+            List<string> added = CollectMissingTunnelDomainsForSite(r);
+            for (int i = 0; i < added.Count; i++)
+            {
+                string dom = added[i];
+                _customDirectDomains.RemoveAll(delegate(string x) { return string.Equals(x, dom, StringComparison.OrdinalIgnoreCase); });
+                if (!_customProxyDomains.Exists(delegate(string x) { return string.Equals(x, dom, StringComparison.OrdinalIgnoreCase); }))
+                {
+                    _customProxyDomains.Add(dom);
+                }
+            }
+
+            SaveCustomRulesConfig(_customProxyDomains, _customDirectDomains);
+            UpdateRulesCountPill();
+
+            string prxCsv, dirCsv, edsCsv;
+            ReadCustomRulesConfig(out prxCsv, out dirCsv, out edsCsv);
+            if (_customProxyDomains.Count > 0 || _customDirectDomains.Count > 0)
+            {
+                prxCsv = _customProxyDomains.Count > 0 ? string.Join(", ", _customProxyDomains.ToArray()) : "";
+                dirCsv = _customDirectDomains.Count > 0 ? string.Join(", ", _customDirectDomains.ToArray()) : "";
+            }
+
+            if (_isConnected)
+            {
+                try
+                {
+                    await PixelCoreService.ReloadRulesV4Async(BuildReloadRulesJsonPayload(prxCsv, dirCsv)).ConfigureAwait(false);
+                }
+                catch { }
+                await Task.Run(() =>
+                {
+                    try
+                    {
+                        if (_activeNode != null)
+                        {
+                            string newCfg = BuildSingBoxConfig(_activeNode, _optAntigravity, _optCursorAi, _optDiscordYt, _optSocialWeb, false);
+                            File.WriteAllText(_activeConfigPath, newCfg, new UTF8Encoding(false));
+                        }
+                        FlushWindowsDnsCache();
+                        ApplyConnectedProxyPolicy();
+                    }
+                    catch { }
+                }).ConfigureAwait(false);
+            }
+
+            string notice = string.Format("Добавлено в туннель: {0} (всего правил: +{1}). Перепроверяем...", primaryDom, added.Count);
+            RunDiagSiteTestAsync(primaryDom, notice);
+        }
+
+        private void UpdateDiagChecksListInPlace()
+        {
+            if (_diagChecksHost == null) return;
+            _diagChecksHost.Children.Clear();
+
+            for (int i = 0; i < _diagItems.Count; i++)
+            {
+                DiagCheckItem item = _diagItems[i];
+                bool isFailing = (item.State == DiagItemState.Warn || item.State == DiagItemState.Error) && !item.IsSuppressedByRootCause;
+
+                if (isFailing)
+                {
+                    var mini = new Border
+                    {
+                        CornerRadius = new CornerRadius(7),
+                        Background = new SolidColorBrush(item.State == DiagItemState.Error ? _theme.ErrSoft : _theme.WarnSoft),
+                        BorderBrush = new SolidColorBrush(item.State == DiagItemState.Error ? _theme.ErrBorder : _theme.WarnBorder),
+                        BorderThickness = new Thickness(1),
+                        Padding = new Thickness(8, 6, 8, 6),
+                        Margin = new Thickness(0, i == 0 ? 0 : 6, 0, 0)
+                    };
+                    var mStack = new StackPanel();
+                    var topRow = new Grid();
+                    topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                    topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                    topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                    topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                    Color stCol = item.State == DiagItemState.Error ? _theme.Err : _theme.Warn;
+                    string icoData = item.State == DiagItemState.Error
+                        ? "M18 6L6 18 M6 6l12 12"
+                        : "M12 9v4 M12 17h.01 M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z";
+                    var ico = new ContentControl
+                    {
+                        Width = 14,
+                        Height = 14,
+                        Margin = new Thickness(0, 0, 7, 0),
+                        VerticalAlignment = VerticalAlignment.Center,
+                        Content = CreateIcon(icoData, stCol, 12)
+                    };
+                    var titleTb = new TextBlock
+                    {
+                        Text = item.Title,
+                        Foreground = new SolidColorBrush(_theme.Ink),
+                        FontFamily = UiFont,
+                        FontSize = 11.0,
+                        FontWeight = FontWeights.SemiBold,
+                        TextTrimming = TextTrimming.CharacterEllipsis,
+                        VerticalAlignment = VerticalAlignment.Center
+                    };
+                    var detTb = new TextBlock
+                    {
+                        Text = string.IsNullOrEmpty(item.Detail) ? "проблема" : item.Detail,
+                        Foreground = new SolidColorBrush(stCol),
+                        FontFamily = UiFont,
+                        FontSize = 10.0,
+                        FontWeight = FontWeights.SemiBold,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        Margin = new Thickness(8, 0, 0, 0)
+                    };
+                    Grid.SetColumn(ico, 0);
+                    Grid.SetColumn(titleTb, 1);
+                    Grid.SetColumn(detTb, 2);
+                    topRow.Children.Add(ico);
+                    topRow.Children.Add(titleTb);
+                    topRow.Children.Add(detTb);
+
+                    if (!string.IsNullOrEmpty(item.FixActionId) && !string.IsNullOrEmpty(item.FixButtonText))
+                    {
+                        string actId = item.FixActionId;
+                        var qfBtn = CreateDiagAccentCtaButton(item.FixButtonText, false, delegate
+                        {
+                            ExecuteDiagAction(actId);
+                        });
+                        qfBtn.Margin = new Thickness(8, 0, 0, 0);
+                        Grid.SetColumn(qfBtn, 3);
+                        topRow.Children.Add(qfBtn);
+                    }
+                    mStack.Children.Add(topRow);
+
+                    string desc = !string.IsNullOrEmpty(item.PlainSummary) ? item.PlainSummary : item.Recommendation;
+                    if (!string.IsNullOrEmpty(desc))
+                    {
+                        mStack.Children.Add(new TextBlock
+                        {
+                            Text = desc,
+                            Foreground = new SolidColorBrush(_theme.Muted),
+                            FontFamily = UiFont,
+                            FontSize = 10.0,
+                            TextWrapping = TextWrapping.Wrap,
+                            LineHeight = 13.8,
+                            Margin = new Thickness(21, 3, 0, 0)
+                        });
+                    }
+                    mini.Child = mStack;
+                    _diagChecksHost.Children.Add(mini);
+                }
+                else
+                {
+                    var row = new Grid { Margin = new Thickness(0, i == 0 ? 0 : 6, 0, 0) };
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                    var icoHolder = new ContentControl
+                    {
+                        Width = 14,
+                        Height = 14,
+                        Margin = new Thickness(0, 0, 8, 0),
+                        VerticalAlignment = VerticalAlignment.Center
+                    };
+                    Color nameCol = _theme.Ink;
+                    Color detCol = _theme.Ok;
+                    string detailText = string.IsNullOrEmpty(item.Detail) ? "ожидание" : item.Detail;
+
+                    if (item.IsSuppressedByRootCause)
+                    {
+                        icoHolder.Content = new Ellipse
+                        {
+                            Width = 8,
+                            Height = 8,
+                            Fill = new SolidColorBrush(_theme.BorderStrong)
+                        };
+                        nameCol = _theme.Muted;
+                        detCol = _theme.Faint;
+                        detailText = "следствие основной причины";
+                    }
+                    else if (item.State == DiagItemState.Ok)
+                    {
+                        icoHolder.Content = CreateIcon("M20 6L9 17l-5-5", _theme.Ok, 12);
+                        detCol = _theme.Ok;
+                    }
+                    else if (item.State == DiagItemState.Running)
+                    {
+                        icoHolder.Content = CreateSpinningIcon(_theme.Accent, 12);
+                        nameCol = _theme.Muted;
+                        detCol = _isDark ? _theme.Ink : _theme.Accent;
+                    }
+                    else
+                    {
+                        icoHolder.Content = new Ellipse
+                        {
+                            Width = 10,
+                            Height = 10,
+                            Stroke = new SolidColorBrush(_theme.BorderStrong),
+                            StrokeThickness = 1.4
+                        };
+                        nameCol = _theme.Faint;
+                        detCol = _theme.Faint;
+                    }
+
+                    var nameTb = new TextBlock
+                    {
+                        Text = item.Title,
+                        Foreground = new SolidColorBrush(nameCol),
+                        FontFamily = UiFont,
+                        FontSize = 11.0,
+                        TextTrimming = TextTrimming.CharacterEllipsis,
+                        VerticalAlignment = VerticalAlignment.Center
+                    };
+                    var detTb = new TextBlock
+                    {
+                        Text = detailText,
+                        Foreground = new SolidColorBrush(detCol),
+                        FontFamily = UiFont,
+                        FontSize = 10.0,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        Margin = new Thickness(8, 0, 0, 0)
+                    };
+
+                    Grid.SetColumn(icoHolder, 0);
+                    Grid.SetColumn(nameTb, 1);
+                    Grid.SetColumn(detTb, 2);
+                    row.Children.Add(icoHolder);
+                    row.Children.Add(nameTb);
+                    row.Children.Add(detTb);
+                    _diagChecksHost.Children.Add(row);
+                }
+            }
+        }
+
+        private void UpdateDiagAdviceCardsInPlace()
+        {
+            if (_diagAdviceHost == null) return;
+            _diagAdviceHost.Children.Clear();
+
+            var cards = new List<DiagAdviceCard>();
+            if (_lastDiagRootReport != null && _lastDiagRootReport.AdviceCards != null)
+            {
+                for (int i = 0; i < _lastDiagRootReport.AdviceCards.Count && cards.Count < 2; i++)
+                {
+                    cards.Add(_lastDiagRootReport.AdviceCards[i]);
+                }
+            }
+            if (_diagSiteShowQuicAdvice && cards.Count < 2)
+            {
+                cards.Add(DiagAdvicePlaybook.BuildBrowserQuicDohAdvice());
+            }
+
+            for (int c = 0; c < cards.Count; c++)
+            {
+                DiagAdviceCard card = cards[c];
+                var b = new Border
+                {
+                    CornerRadius = new CornerRadius(9),
+                    Background = new SolidColorBrush(card.IsWarning ? _theme.WarnSoft : _theme.AccentSoft),
+                    BorderBrush = new SolidColorBrush(card.IsWarning ? _theme.WarnBorder : _theme.AccentBorder),
+                    BorderThickness = new Thickness(1),
+                    Padding = new Thickness(10, 8, 10, 8),
+                    Margin = new Thickness(0, 0, 0, 8)
+                };
+                var st = new StackPanel();
+                st.Children.Add(new TextBlock
+                {
+                    Text = card.TitleRu,
+                    Foreground = new SolidColorBrush(card.IsWarning ? _theme.Warn : (_isDark ? _theme.Ink : _theme.Accent)),
+                    FontFamily = UiFont,
+                    FontSize = 10.9,
+                    FontWeight = FontWeights.SemiBold,
+                    TextWrapping = TextWrapping.Wrap
+                });
+                for (int si = 0; si < card.StepsRu.Count; si++)
+                {
+                    st.Children.Add(new TextBlock
+                    {
+                        Text = card.StepsRu[si],
+                        Foreground = new SolidColorBrush(_theme.Ink),
+                        FontFamily = UiFont,
+                        FontSize = 10.0,
+                        TextWrapping = TextWrapping.Wrap,
+                        LineHeight = 14.0,
+                        Margin = new Thickness(0, 3, 0, 0)
+                    });
+                }
+                if (!string.IsNullOrEmpty(card.ActionId) && !string.IsNullOrEmpty(card.ActionTextRu))
+                {
+                    string actId = card.ActionId;
+                    var actBtn = CreateDiagAccentCtaButton(card.ActionTextRu, false, delegate
+                    {
+                        ExecuteDiagAction(actId);
+                    });
+                    actBtn.HorizontalAlignment = HorizontalAlignment.Left;
+                    actBtn.Margin = new Thickness(0, 6, 0, 0);
+                    st.Children.Add(actBtn);
+                }
+                b.Child = st;
+                _diagAdviceHost.Children.Add(b);
+            }
+        }
+
+        private void UpdateDiagXrayExpanderInPlace()
+        {
+            if (_diagXrayExpanderHost == null) return;
+            string cls = (_lastDiagMatrix != null && !string.IsNullOrEmpty(_lastDiagMatrix.Classification))
+                ? _lastDiagMatrix.Classification
+                : "UNKNOWN";
+            string plainBadge = DiagCausalityEngine.TranslateXRayClassificationRu(cls);
+            Color clsFg, clsBg, clsBrd;
+            ResolveClassificationColors(cls, out clsFg, out clsBg, out clsBrd);
+
+            var hdr = new Grid { HorizontalAlignment = HorizontalAlignment.Stretch };
+            hdr.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            hdr.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            hdr.Children.Add(new TextBlock
+            {
+                Text = "Технические данные для поддержки (X-Ray и каналы)",
+                Foreground = new SolidColorBrush(_theme.Muted),
+                FontFamily = UiFont,
+                FontSize = 10.4,
+                FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            var badge = new Border
+            {
+                CornerRadius = new CornerRadius(5),
+                Background = new SolidColorBrush(clsBg),
+                BorderBrush = new SolidColorBrush(clsBrd),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(6, 1.5, 6, 1.5),
+                Margin = new Thickness(8, 0, 0, 0),
+                Child = new TextBlock
+                {
+                    Text = plainBadge,
+                    Foreground = new SolidColorBrush(clsFg),
+                    FontFamily = UiFont,
+                    FontSize = 9.4,
+                    FontWeight = FontWeights.SemiBold
+                }
+            };
+            Grid.SetColumn(badge, 1);
+            hdr.Children.Add(badge);
+
+            var xrayCard = BuildXRayAndPwp5UiCard();
+            xrayCard.Margin = new Thickness(0, 6, 0, 0);
+
+            var exp = new Expander
+            {
+                Header = hdr,
+                Foreground = new SolidColorBrush(_theme.Muted),
+                IsExpanded = _diagXrayExpanded,
+                Content = xrayCard
+            };
+            exp.Expanded += delegate { _diagXrayExpanded = true; };
+            exp.Collapsed += delegate { _diagXrayExpanded = false; };
+            _diagXrayExpanderHost.Child = exp;
+        }
+
+        private void ExecuteDiagAction(string actionId)
+        {
+            string act = (actionId ?? "").Trim();
+            if (string.IsNullOrEmpty(act)) return;
+            if (act == "elevate_admin")
+            {
+                RelaunchAsAdmin("--autodiag-fix");
+                return;
+            }
+            if (act == "open_key")
+            {
+                CloseModal();
+                if (!_keyDrawerOpen) ToggleKeyDrawer(true);
+                return;
+            }
+            if (act == "restart_ide")
+            {
+                RelaunchAntigravityInTunnelAsync();
+                return;
+            }
+            if (_diagFixing || _isDiagRunning) return;
+            if (act == "repair_all")
+            {
+                RunSmartDiagnosticsAsync(true, false);
+                return;
+            }
+            RunSingleDiagQuickFixAsync(new[] { act });
         }
 
         private static bool IsProbe36kbOk(string raw)
@@ -5944,7 +7732,7 @@ namespace PixelTunnel
             else if (matrix != null && !string.IsNullOrEmpty(matrix.ErrorNote))
                 summaryText = matrix.ErrorNote;
             else if (_isDiagRunning)
-                summaryText = "Выполняется параллельное X-Ray зондирование (Direct-AT / Standby-SE / Cloudflare)...";
+                summaryText = "Выполняется параллельное X-Ray зондирование (Direct-NL / Standby-SE / Cloudflare)...";
             else
                 summaryText = "X-Ray профиль будет обновлён при запущенном Go-ядре.";
 
@@ -6103,7 +7891,7 @@ namespace PixelTunnel
                     sb.AppendLine("  • Диагноз (summary_ru): " + matrix.SummaryRu);
                 if (matrix.Probes != null && matrix.Probes.Count > 0)
                 {
-                    sb.AppendLine("  • Матрица зондов (Direct-AT / Standby-SE / Cloudflare):");
+                    sb.AppendLine("  • Матрица зондов (Direct-NL / Standby-SE / Cloudflare):");
                     for (int i = 0; i < matrix.Probes.Count; i++)
                     {
                         PixelCoreService.DiagMatrixProbe p = matrix.Probes[i];
@@ -6227,13 +8015,14 @@ namespace PixelTunnel
         {
             var root = BuildModalHeader(
                 "Система и инструменты",
-                "Тема оформления \u00b7 Автозапуск \u00b7 WSL2",
+                "Тема \u00b7 Хоткей \u00b7 Спидтест \u00b7 Раздача Wi-Fi",
                 "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z",
                 _theme.Accent,
                 _theme.AccentSoft
             );
 
-            root.Children.Add(new TextBlock
+            var bodyStack = new StackPanel();
+            bodyStack.Children.Add(new TextBlock
             {
                 Text = "Тема оформления",
                 Foreground = new SolidColorBrush(_theme.Muted),
@@ -6291,7 +8080,7 @@ namespace PixelTunnel
                 tg.Children.Add(tb);
             }
             themeWell.Child = tg;
-            root.Children.Add(themeWell);
+            bodyStack.Children.Add(themeWell);
 
             var sysCard = new Border
             {
@@ -6299,7 +8088,7 @@ namespace PixelTunnel
                 Background = new SolidColorBrush(_theme.StatusCardBg),
                 BorderBrush = new SolidColorBrush(_theme.Border),
                 BorderThickness = new Thickness(1),
-                Margin = new Thickness(0, 0, 0, 12)
+                Margin = new Thickness(0, 0, 0, 10)
             };
             var sysStack = new StackPanel();
             sysStack.Children.Add(CreateToolSwitchRow("Автозапуск с Windows", "Тихий старт в трей + автоподключение", _optAutostart, true, delegate(bool nextVal)
@@ -6313,6 +8102,10 @@ namespace PixelTunnel
                 SaveCurrentState();
                 ApplyRulesHotReloadAsync(false, false);
             }));
+            sysStack.Children.Add(CreateToolSwitchRow("Горячая клавиша Ctrl+Alt+P", "Быстрое включение и отключение туннеля из любого окна", _optGlobalHotkey, true, delegate(bool nextVal)
+            {
+                ApplyGlobalHotkeySetting(nextVal, true);
+            }));
             sysStack.Children.Add(CreateToolSwitchRow("Поддержка Linux (WSL2)", "Туннель для терминала и AI-агентов внутри WSL", _optWslBridge, false, delegate(bool nextVal)
             {
                 _optWslBridge = nextVal;
@@ -6320,10 +8113,361 @@ namespace PixelTunnel
                 ApplyRulesHotReloadAsync(false, false);
             }));
             sysCard.Child = sysStack;
-            root.Children.Add(sysCard);
+            bodyStack.Children.Add(sysCard);
 
+            // Speedtest Card
+            var speedCard = new Border
+            {
+                CornerRadius = new CornerRadius(9),
+                Background = new SolidColorBrush(_theme.StatusCardBg),
+                BorderBrush = new SolidColorBrush(_theme.Border),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(12, 10, 12, 10),
+                Margin = new Thickness(0, 0, 0, 10)
+            };
+            var spStack = new StackPanel();
+            var spHeader = new Grid();
+            spHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            spHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var spTitleCol = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            spTitleCol.Children.Add(new TextBlock
+            {
+                Text = "Скорость через туннель",
+                Foreground = new SolidColorBrush(_theme.Ink),
+                FontFamily = UiFont,
+                FontSize = 11.8,
+                FontWeight = FontWeights.SemiBold
+            });
+            spTitleCol.Children.Add(new TextBlock
+            {
+                Text = "Быстрый замер ~5 МБ напрямую до узла",
+                Foreground = new SolidColorBrush(_theme.Faint),
+                FontFamily = UiFont,
+                FontSize = 10.0
+            });
+            Grid.SetColumn(spTitleCol, 0);
+            spHeader.Children.Add(spTitleCol);
+
+            var spBtn = CreateSmallInlineActionBtn(_speedtestRunning ? "Замеряем..." : "Замерить скорость", !_speedtestRunning, delegate
+            {
+                if (!_speedtestRunning) RunSpeedtestFromToolsAsync();
+            });
+            Grid.SetColumn(spBtn, 1);
+            spHeader.Children.Add(spBtn);
+            spStack.Children.Add(spHeader);
+
+            if (_lastSpeedtestResult != null && _lastSpeedtestResult.Available)
+            {
+                bool stOk = _lastSpeedtestResult.Ok;
+                Color stBg = stOk ? _theme.OkSoft : _theme.WarnSoft;
+                Color stBrd = stOk ? _theme.OkBorder : _theme.WarnBorder;
+                Color stInk = stOk ? _theme.Ok : _theme.Warn;
+                var stResBox = new Border
+                {
+                    CornerRadius = new CornerRadius(7),
+                    Background = new SolidColorBrush(stBg),
+                    BorderBrush = new SolidColorBrush(stBrd),
+                    BorderThickness = new Thickness(1),
+                    Padding = new Thickness(9, 6, 9, 6),
+                    Margin = new Thickness(0, 8, 0, 0)
+                };
+                var stResStack = new StackPanel();
+                if (stOk)
+                {
+                    var mTb = new TextBlock
+                    {
+                        Text = string.Format(System.Globalization.CultureInfo.InvariantCulture, "Download: {0:0.0} Мбит/с · Отклик (TTFB): {1} мс",
+                            _lastSpeedtestResult.DownloadMbps, _lastSpeedtestResult.TtfbMs),
+                        Foreground = new SolidColorBrush(_theme.Ink),
+                        FontFamily = MonoFont,
+                        FontSize = 10.8,
+                        FontWeight = FontWeights.SemiBold
+                    };
+                    ApplyTabularNums(mTb);
+                    stResStack.Children.Add(mTb);
+                }
+                if (!string.IsNullOrEmpty(_lastSpeedtestResult.VerdictRu))
+                {
+                    stResStack.Children.Add(new TextBlock
+                    {
+                        Text = _lastSpeedtestResult.VerdictRu,
+                        Foreground = new SolidColorBrush(stInk),
+                        FontFamily = UiFont,
+                        FontSize = 10.2,
+                        FontWeight = FontWeights.SemiBold,
+                        TextWrapping = TextWrapping.Wrap,
+                        Margin = new Thickness(0, stOk ? 2 : 0, 0, 0)
+                    });
+                }
+                stResBox.Child = stResStack;
+                spStack.Children.Add(stResBox);
+            }
+            speedCard.Child = spStack;
+            bodyStack.Children.Add(speedCard);
+
+            // LAN Wi-Fi Sharing Card (Smart TV / PS5 / Phone)
+            var lanCard = new Border
+            {
+                CornerRadius = new CornerRadius(9),
+                Background = new SolidColorBrush(_theme.StatusCardBg),
+                BorderBrush = new SolidColorBrush(_theme.Border),
+                BorderThickness = new Thickness(1),
+                Margin = new Thickness(0, 0, 0, 12)
+            };
+            var lanStack = new StackPanel();
+            lanStack.Children.Add(CreateToolSwitchRow("Раздавать туннель по Wi-Fi (LAN)", "Для телефона, Smart TV и PS5 в вашей домашней сети", _optLanSharing, _optLanSharing, delegate(bool nextVal)
+            {
+                _optLanSharing = nextVal;
+                SaveCurrentState();
+                ApplyRulesHotReloadAsync(false, false);
+                RefreshLanStatusAfterToggleAsync();
+            }));
+            if (_optLanSharing)
+            {
+                string lanIp = PixelCoreService.GoLanIp ?? "";
+                bool hasLanQr = PixelCoreService.IsRunning && !string.IsNullOrEmpty(lanIp) && PixelCoreService.GoLanQrSize > 0 && !string.IsNullOrEmpty(PixelCoreService.GoLanQrBits);
+                lanStack.Children.Add(CreateToolSwitchRow("Весь трафик для LAN-устройств", "Выкл — умный обход · Вкл — проксировать всё кроме РФ", _optLanProxyAll, hasLanQr, delegate(bool nextVal)
+                {
+                    _optLanProxyAll = nextVal;
+                    SaveCurrentState();
+                    ApplyRulesHotReloadAsync(false, false);
+                    RefreshLanStatusAfterToggleAsync();
+                }));
+
+                if (hasLanQr)
+                {
+                    var qrGrid = new Grid { Margin = new Thickness(12, 8, 12, 10) };
+                    qrGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                    qrGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+                    BitmapSource qrBmp = CreateQrWriteableBitmap(PixelCoreService.GoLanQrSize, PixelCoreService.GoLanQrBits);
+                    if (qrBmp != null)
+                    {
+                        var qrFrame = new Border
+                        {
+                            CornerRadius = new CornerRadius(8),
+                            Background = Brushes.White,
+                            BorderBrush = new SolidColorBrush(_theme.Border),
+                            BorderThickness = new Thickness(1),
+                            Padding = new Thickness(7),
+                            Margin = new Thickness(0, 0, 12, 0),
+                            VerticalAlignment = VerticalAlignment.Top
+                        };
+                        var qrImg = new Image
+                        {
+                            Source = qrBmp,
+                            Width = qrBmp.PixelWidth,
+                            Height = qrBmp.PixelHeight,
+                            Stretch = Stretch.Uniform
+                        };
+                        RenderOptions.SetBitmapScalingMode(qrImg, BitmapScalingMode.NearestNeighbor);
+                        qrFrame.Child = qrImg;
+                        Grid.SetColumn(qrFrame, 0);
+                        qrGrid.Children.Add(qrFrame);
+                    }
+
+                    var infoCol = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+                    infoCol.Children.Add(new TextBlock
+                    {
+                        Text = "Отсканируйте камерой телефона — откроется готовая страница с инструкцией и кнопками.",
+                        Foreground = new SolidColorBrush(_theme.Muted),
+                        FontFamily = UiFont,
+                        FontSize = 10.0,
+                        TextWrapping = TextWrapping.Wrap,
+                        Margin = new Thickness(0, 0, 0, 6)
+                    });
+                    string pacUrl = !string.IsNullOrEmpty(PixelCoreService.GoLanPacUrl)
+                        ? PixelCoreService.GoLanPacUrl
+                        : string.Format("http://{0}:{1}/proxy.pac", lanIp, _activeHttpPort);
+                    string ipPort = string.Format("{0}:{1}", lanIp, _activeHttpPort);
+
+                    infoCol.Children.Add(new TextBlock
+                    {
+                        Text = ipPort + " (HTTP) / :" + _activeSocksPort + " (SOCKS5)",
+                        Foreground = new SolidColorBrush(_theme.Ink),
+                        FontFamily = MonoFont,
+                        FontSize = 10.2,
+                        FontWeight = FontWeights.SemiBold,
+                        TextTrimming = TextTrimming.CharacterEllipsis
+                    });
+                    infoCol.Children.Add(new TextBlock
+                    {
+                        Text = pacUrl,
+                        Foreground = new SolidColorBrush(_theme.Faint),
+                        FontFamily = MonoFont,
+                        FontSize = 9.5,
+                        TextTrimming = TextTrimming.CharacterEllipsis,
+                        Margin = new Thickness(0, 2, 0, 7)
+                    });
+
+                    var btnRow = new WrapPanel();
+                    var bPac = CreateSmallInlineActionBtn("Копировать PAC", true, delegate
+                    {
+                        try { Clipboard.SetText(pacUrl); _lanFirewallMsg = "PAC URL скопирован в буфер обмена."; } catch { }
+                        BuildToolsModalContent(false);
+                    });
+                    bPac.Margin = new Thickness(0, 0, 5, 5);
+                    btnRow.Children.Add(bPac);
+
+                    var bIp = CreateSmallInlineActionBtn("IP:порт", false, delegate
+                    {
+                        try { Clipboard.SetText(ipPort); _lanFirewallMsg = "Адрес " + ipPort + " скопирован."; } catch { }
+                        BuildToolsModalContent(false);
+                    });
+                    bIp.Margin = new Thickness(0, 0, 5, 5);
+                    btnRow.Children.Add(bIp);
+
+                    var bFw = CreateSmallInlineActionBtn(_lanFirewallNeedsAdmin ? "Открыть (Админ)" : "Брандмауэр", false, delegate
+                    {
+                        EnsureLanFirewallFromTools();
+                    });
+                    bFw.Margin = new Thickness(0, 0, 0, 5);
+                    btnRow.Children.Add(bFw);
+
+                    infoCol.Children.Add(btnRow);
+                    if (!string.IsNullOrEmpty(_lanFirewallMsg))
+                    {
+                        infoCol.Children.Add(new TextBlock
+                        {
+                            Text = _lanFirewallMsg,
+                            Foreground = new SolidColorBrush(_lanFirewallNeedsAdmin ? _theme.Warn : _theme.Ok),
+                            FontFamily = UiFont,
+                            FontSize = 9.6,
+                            TextWrapping = TextWrapping.Wrap,
+                            Margin = new Thickness(0, 2, 0, 0)
+                        });
+                    }
+                    Grid.SetColumn(infoCol, 1);
+                    qrGrid.Children.Add(infoCol);
+                    lanStack.Children.Add(qrGrid);
+                }
+                else
+                {
+                    lanStack.Children.Add(new TextBlock
+                    {
+                        Text = _isConnected
+                            ? "Определяем локальный Wi-Fi адрес для QR-кода..."
+                            : "Запустите туннель — здесь появится QR-код и адрес для Wi-Fi устройств.",
+                        Foreground = new SolidColorBrush(_theme.Muted),
+                        FontFamily = UiFont,
+                        FontSize = 10.2,
+                        TextWrapping = TextWrapping.Wrap,
+                        Margin = new Thickness(12, 4, 12, 10)
+                    });
+                }
+            }
+            lanCard.Child = lanStack;
+            bodyStack.Children.Add(lanCard);
+
+            var toolsScroll = new ScrollViewer
+            {
+                MaxHeight = Math.Max(310, SystemParameters.WorkArea.Height - 210),
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                Content = bodyStack,
+                Margin = new Thickness(0, 0, 0, 10)
+            };
+            root.Children.Add(toolsScroll);
             root.Children.Add(CreateModalButton("Готово", true, delegate { CloseModal(); }));
-            OpenModal("tools", 436, root, animate);
+            OpenModal("tools", 468, root, animate);
+        }
+
+        private static BitmapSource CreateQrWriteableBitmap(int size, string bits)
+        {
+            if (size <= 0 || string.IsNullOrEmpty(bits) || bits.Length != size * size)
+                return null;
+            try
+            {
+                int scale = Math.Max(2, 108 / size);
+                int pxSize = size * scale;
+                byte[] pixels = new byte[pxSize * pxSize * 4];
+                for (int r = 0; r < size; r++)
+                {
+                    for (int c = 0; c < size; c++)
+                    {
+                        bool dark = bits[r * size + c] == '1';
+                        byte b = dark ? (byte)0x13 : (byte)0xFF;
+                        byte g = dark ? (byte)0x11 : (byte)0xFF;
+                        byte red = dark ? (byte)0x11 : (byte)0xFF;
+                        for (int dy = 0; dy < scale; dy++)
+                        {
+                            int y = r * scale + dy;
+                            for (int dx = 0; dx < scale; dx++)
+                            {
+                                int x = c * scale + dx;
+                                int off = (y * pxSize + x) * 4;
+                                pixels[off] = b;
+                                pixels[off + 1] = g;
+                                pixels[off + 2] = red;
+                                pixels[off + 3] = 0xFF;
+                            }
+                        }
+                    }
+                }
+                var bmp = new WriteableBitmap(pxSize, pxSize, 96, 96, PixelFormats.Bgra32, null);
+                bmp.WritePixels(new Int32Rect(0, 0, pxSize, pxSize), pixels, pxSize * 4, 0);
+                bmp.Freeze();
+                return bmp;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private async void RunSpeedtestFromToolsAsync()
+        {
+            if (_speedtestRunning) return;
+            _speedtestRunning = true;
+            if (_activeModalKind == "tools") BuildToolsModalContent(false);
+            try
+            {
+                string raw = await Task.Run(() => PixelCoreService.RunSpeedtestV4Async(5000000).GetAwaiter().GetResult());
+                _lastSpeedtestResult = DiagSpeedtestResult.ParseJson(raw);
+            }
+            catch
+            {
+                _lastSpeedtestResult = new DiagSpeedtestResult
+                {
+                    Available = true,
+                    Ok = false,
+                    VerdictRu = "Не удалось выполнить замер скорости."
+                };
+            }
+            finally
+            {
+                _speedtestRunning = false;
+                if (_activeModalKind == "tools") BuildToolsModalContent(false);
+            }
+        }
+
+        private async void RefreshLanStatusAfterToggleAsync()
+        {
+            await Task.Delay(420);
+            if (PixelCoreService.UsingGoEngine && PixelCoreService.IsRunning)
+            {
+                try { await PixelCoreService.SyncGoTelemetryAsync(); } catch { }
+            }
+            RunOnUiThread(delegate
+            {
+                if (_activeModalKind == "tools") BuildToolsModalContent(false);
+            });
+        }
+
+        private void EnsureLanFirewallFromTools()
+        {
+            if (_lanFirewallNeedsAdmin && !IsAdministratorStatic())
+            {
+                RelaunchAsAdmin("");
+                return;
+            }
+            string detail;
+            bool needAdmin;
+            PixelCoreService.EnsureLanFirewallAllowRule(_activeHttpPort, _activeSocksPort, out detail, out needAdmin);
+            _lanFirewallMsg = detail;
+            _lanFirewallNeedsAdmin = needAdmin;
+            if (_activeModalKind == "tools") BuildToolsModalContent(false);
         }
 
         private void CreatePillSwitch(bool initialOn, out Border track, out Border thumb, out TranslateTransform thumbTrans)
@@ -6884,7 +9028,7 @@ namespace PixelTunnel
             if (_pasteProBtnText != null) _pasteProBtnText.Text = "Вставить";
             _licenseRightActionUrl = GetProjectDonateUrl();
 
-            if (!IsCustomPaidKey(curKey) && _optDiscordYt)
+            if (!HasActiveProAccess() && _optDiscordYt)
             {
                 _optDiscordYt = false;
                 _optTunMode = false;
@@ -6988,6 +9132,9 @@ namespace PixelTunnel
                             _optSocialWeb = flags.Contains("WEB=1");
                             _useSmartPacMode = !flags.Contains("PAC=0");
                             _optWslBridge = flags.Contains("WSL=1");
+                            _optLanSharing = flags.Contains("LAN=1");
+                            _optLanProxyAll = flags.Contains("LANALL=1");
+                            _optGlobalHotkey = !flags.Contains("HK=0");
                             _optTunMode = flags.Contains("TUN=1");
                             _optInstantWake = !flags.Contains("WAKE=0");
 
@@ -7018,6 +9165,9 @@ namespace PixelTunnel
                             _optSocialWeb = false;
                             _useSmartPacMode = true;
                             _optWslBridge = false;
+                            _optLanSharing = false;
+                            _optLanProxyAll = false;
+                            _optGlobalHotkey = true;
                             _optTunMode = false;
                             _optInstantWake = true;
                             migratedToV2 = true;
@@ -7027,9 +9177,8 @@ namespace PixelTunnel
                         bool hasConflictTun = CheckOtherThirdPartyTunAdapters(out thirdTunLoad);
                         bool proActive = HasActiveProAccess();
                         if (_optDiscordYt && !proActive) _optDiscordYt = false;
-                        bool wantsTunCategory = proActive && !hasConflictTun && (_optDiscordYt || (_optSocialWeb && flags.Contains("TUN=1")));
-                        _optTunMode = wantsTunCategory && (flags.Contains("TUN=1") || IsAdministratorStatic());
-                        if (!proActive || hasConflictTun || (!_optDiscordYt && !_optSocialWeb)) _optTunMode = false;
+                        bool tunRequested = (_optDiscordYt && (flags.Contains("TUN=1") || IsAdministratorStatic())) || (_optSocialWeb && flags.Contains("TUN=1"));
+                        _optTunMode = ComputeEffectiveTunMode(proActive, hasConflictTun, _optDiscordYt, _optSocialWeb, tunRequested);
                         PixelCoreService.SetPreferredRegion(_selectedRegion);
                     }
                 }
@@ -7725,7 +9874,7 @@ namespace PixelTunnel
             string[] data = new[]
             {
                 savedKey,
-                string.Format("V2=1;AG={0};MCP={1};AI={2};MEDIA={3};WEB={4};REG={5};PAC={6};WSL={7};TUN={8};THEME={9};WAKE={10}",
+                string.Format("V2=1;AG={0};MCP={1};AI={2};MEDIA={3};WEB={4};REG={5};PAC={6};WSL={7};TUN={8};THEME={9};WAKE={10};LAN={11};LANALL={12};HK={13}",
                     _optAntigravity ? 1 : 0,
                     _optMcpTerminal ? 1 : 0,
                     _optCursorAi ? 1 : 0,
@@ -7736,7 +9885,10 @@ namespace PixelTunnel
                     _optWslBridge ? 1 : 0,
                     _optTunMode ? 1 : 0,
                     themeStr,
-                    _optInstantWake ? 1 : 0)
+                    _optInstantWake ? 1 : 0,
+                    _optLanSharing ? 1 : 0,
+                    _optLanProxyAll ? 1 : 0,
+                    _optGlobalHotkey ? 1 : 0)
             };
             try { File.WriteAllLines(_savedKeyPath, data, Encoding.UTF8); } catch { }
             try { File.WriteAllLines(GetFallbackSavedKeyPath(), data, Encoding.UTF8); } catch { }
@@ -9392,6 +11544,24 @@ namespace PixelTunnel
             return string.Join(";", merged.ToArray());
         }
 
+        private static bool IsWinHttpAutoProxyServiceDisabled()
+        {
+            try
+            {
+                using (var k = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\WinHttpAutoProxySvc", false))
+                {
+                    if (k != null)
+                    {
+                        object startVal = k.GetValue("Start", null);
+                        if (startVal != null && Convert.ToInt32(startVal) == 4)
+                            return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
         private static void EnableSystemProxy()
         {
             try
@@ -9399,6 +11569,7 @@ namespace PixelTunnel
                 string proxySrv = string.Format("127.0.0.1:{0}", _activeHttpPort);
                 string proxyOvr = BuildEffectiveProxyOverride();
                 string pacUrl = BuildSmartPacUrl();
+                bool useSmartPac = _useSmartPacMode && !IsWinHttpAutoProxyServiceDisabled();
 
                 using (var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Internet Settings", true))
                 {
@@ -9406,7 +11577,7 @@ namespace PixelTunnel
                     {
                         string existingOvr = Convert.ToString(key.GetValue("ProxyOverride", ""));
                         proxyOvr = MergeProxyOverride(existingOvr, proxyOvr);
-                        if (_useSmartPacMode)
+                        if (useSmartPac)
                         {
                             key.SetValue("ProxyEnable", 0, RegistryValueKind.DWord);
                             key.SetValue("AutoConfigURL", pacUrl, RegistryValueKind.String);
@@ -9425,7 +11596,7 @@ namespace PixelTunnel
                     }
                 }
                 SetProxyResetRunOnceGuard(true);
-                if (_useSmartPacMode)
+                if (useSmartPac)
                     ApplyWinInetPerConnectionProxy(true, "", "", pacUrl);
                 else
                     ApplyWinInetPerConnectionProxy(true, proxySrv, proxyOvr, "");
@@ -9464,7 +11635,9 @@ namespace PixelTunnel
                     if (part.Length == 0) continue;
                     int eq = part.IndexOf('=');
                     if (eq >= 0) part = part.Substring(eq + 1).Trim();
-                    part = Regex.Replace(part, "^https?://", "", RegexOptions.IgnoreCase);
+                    part = Regex.Replace(part, "^[a-z0-9+.-]+://", "", RegexOptions.IgnoreCase);
+                    int at = part.LastIndexOf('@');
+                    if (at >= 0) part = part.Substring(at + 1);
                     int slash = part.IndexOf('/');
                     if (slash >= 0) part = part.Substring(0, slash);
                     if (part.StartsWith("127.0.0.1:", StringComparison.OrdinalIgnoreCase) ||
@@ -9649,19 +11822,7 @@ namespace PixelTunnel
 
         private static void FlushWindowsDnsCache()
         {
-            try
-            {
-                var psi = new ProcessStartInfo("ipconfig.exe", "/flushdns")
-                {
-                    CreateNoWindow = true,
-                    UseShellExecute = false
-                };
-                using (var p = Process.Start(psi))
-                {
-                    p.WaitForExit(1500);
-                }
-            }
-            catch { }
+            PixelCoreService.DnsFlushResolverCache();
         }
 
         private static bool IsLocalPortOpen(int port, int timeoutMs)
@@ -9740,11 +11901,70 @@ namespace PixelTunnel
             return code.StartsWith("2") || code.StartsWith("3") || code == "400" || code == "401" || code == "403" || code == "404" || code == "405";
         }
 
-        private static bool CheckOtherThirdPartyTunAdapters(out string detectedAdapterName)
+        [DllImport("iphlpapi.dll", SetLastError = true)]
+        private static extern int GetIpForwardTable(byte[] pIpForwardTable, ref int pdwSize, bool bOrder);
+
+        private static bool TryGetDefaultRouteInterfaceIndices(out HashSet<int> ifIndices)
         {
-            detectedAdapterName = "";
+            ifIndices = new HashSet<int>();
             try
             {
+                int size = 0;
+                GetIpForwardTable(null, ref size, false);
+                if (size <= 4) return false;
+                byte[] buf = new byte[size];
+                int err = GetIpForwardTable(buf, ref size, false);
+                if (err != 0 || size < 4) return false;
+                int count = BitConverter.ToInt32(buf, 0);
+                if (count < 0 || 4 + count * 56 > buf.Length)
+                {
+                    count = Math.Max(0, (buf.Length - 4) / 56);
+                }
+                for (int i = 0; i < count; i++)
+                {
+                    int off = 4 + i * 56;
+                    uint dest = BitConverter.ToUInt32(buf, off);
+                    uint mask = BitConverter.ToUInt32(buf, off + 4);
+                    int ifIdx = BitConverter.ToInt32(buf, off + 16);
+                    bool isDefaultRoute =
+                        (dest == 0 && mask == 0) ||
+                        ((dest == 0 || dest == 0x00000080u) && mask == 0x00000080u);
+                    if (isDefaultRoute && ifIdx > 0)
+                    {
+                        ifIndices.Add(ifIdx);
+                    }
+                }
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool ComputeEffectiveTunMode(bool proActive, bool hasConflictTun, bool routeMedia, bool routeWeb, bool tunRequested)
+        {
+            if (!_isConfigGenMode && !IsAdministratorStatic()) return false;
+            return proActive && !hasConflictTun && tunRequested && (routeMedia || routeWeb);
+        }
+
+        private static bool CheckOtherThirdPartyTunAdapters(out string conflictingVpnAdapter)
+        {
+            string coexisting;
+            return CheckOtherThirdPartyTunAdapters(out conflictingVpnAdapter, out coexisting);
+        }
+
+        private static bool CheckOtherThirdPartyTunAdapters(out string conflictingVpnAdapter, out string coexistingVirtualAdapter)
+        {
+            conflictingVpnAdapter = "";
+            coexistingVirtualAdapter = "";
+            var conflicting = new List<string>();
+            var coexisting = new List<string>();
+            try
+            {
+                HashSet<int> defaultRouteIndices;
+                bool hasRouteTable = TryGetDefaultRouteInterfaceIndices(out defaultRouteIndices);
+
                 foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
                 {
                     if (ni.OperationalStatus != OperationalStatus.Up) continue;
@@ -9754,26 +11974,59 @@ namespace PixelTunnel
                         string.Equals(name, "PixelTunnel", StringComparison.OrdinalIgnoreCase) ||
                         desc.IndexOf("PixelTunnel", StringComparison.OrdinalIgnoreCase) >= 0) continue;
 
-                    if (desc.IndexOf("Wintun", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    bool isVirtual =
+                        desc.IndexOf("Wintun", StringComparison.OrdinalIgnoreCase) >= 0 ||
                         desc.IndexOf("WireGuard", StringComparison.OrdinalIgnoreCase) >= 0 ||
                         desc.IndexOf("Sing-Box", StringComparison.OrdinalIgnoreCase) >= 0 ||
                         desc.IndexOf("sing-tun", StringComparison.OrdinalIgnoreCase) >= 0 ||
                         desc.IndexOf("Clash", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        desc.IndexOf("Radmin", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        desc.IndexOf("ZeroTier", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        desc.IndexOf("Tailscale", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        desc.IndexOf("CloudflareWARP", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        desc.IndexOf("ProtonVPN", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        desc.IndexOf("Mullvad", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        desc.IndexOf("NordLynx", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        desc.IndexOf("OpenVPN", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        desc.IndexOf("TAP-Windows", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        desc.IndexOf("AdGuard", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        desc.IndexOf("Kaspersky", StringComparison.OrdinalIgnoreCase) >= 0 ||
                         name.IndexOf("PixelTUN", StringComparison.OrdinalIgnoreCase) >= 0 ||
                         name.IndexOf("Nekoray", StringComparison.OrdinalIgnoreCase) >= 0 ||
                         name.IndexOf("Hiddify", StringComparison.OrdinalIgnoreCase) >= 0 ||
                         name.IndexOf("Amnezia", StringComparison.OrdinalIgnoreCase) >= 0 ||
                         name.IndexOf("Outline", StringComparison.OrdinalIgnoreCase) >= 0 ||
                         name.IndexOf("Clash", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        name.IndexOf("Mihomo", StringComparison.OrdinalIgnoreCase) >= 0)
+                        name.IndexOf("Mihomo", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        name.IndexOf("CloudflareWARP", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        name.IndexOf("ProtonVPN", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        name.IndexOf("Mullvad", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        name.IndexOf("NordLynx", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        name.IndexOf("OpenVPN", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        name.IndexOf("TAP-Windows", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        name.IndexOf("AdGuard", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        name.IndexOf("Kaspersky", StringComparison.OrdinalIgnoreCase) >= 0;
+                    if (!isVirtual) continue;
+
+                    int v4Idx = -1;
+                    try
                     {
-                        detectedAdapterName = string.Format("{0} ({1})", name, desc);
-                        return true;
+                        var ipProps = ni.GetIPProperties();
+                        var v4 = ipProps != null ? ipProps.GetIPv4Properties() : null;
+                        if (v4 != null) v4Idx = v4.Index;
                     }
+                    catch { }
+
+                    string entry = string.Format("{0} ({1})", name, desc);
+                    bool ownsDefaultRoute = !hasRouteTable || (v4Idx > 0 && defaultRouteIndices.Contains(v4Idx));
+                    if (ownsDefaultRoute) conflicting.Add(entry);
+                    else coexisting.Add(entry);
                 }
             }
             catch { }
-            return false;
+            conflictingVpnAdapter = string.Join(", ", conflicting.ToArray());
+            coexistingVirtualAdapter = string.Join(", ", coexisting.ToArray());
+            return conflicting.Count > 0;
         }
 
         // ====================================================================
@@ -9803,6 +12056,7 @@ namespace PixelTunnel
             string catchErrMsg = "";
             try
             {
+                _wasManualStop = false;
                 _statusHasCustomMessage = false;
                 string rawKey = ReadFromUiThread(() => _keyInput != null ? (_keyInput.Text ?? "").Trim() : "", "");
                 if (string.IsNullOrEmpty(rawKey))
@@ -9891,7 +12145,7 @@ namespace PixelTunnel
 
                 bool isCustomKey = IsCustomPaidKey(vlessUri);
 
-                if (pingMs < 0 && isCustomKey)
+                if (pingMs < 0 && isCustomKey && !isClusterHost)
                 {
                     RunOnUiThread(delegate
                     {
@@ -10070,6 +12324,8 @@ namespace PixelTunnel
 
         private void StopTunnelProcess(bool updateUi = true)
         {
+            if (updateUi) _wasManualStop = true;
+            _speedHistory.Reset();
             bool wasOAuthHelperActive = _oauthHelperActive;
             _oauthHelperActive = false;
             _currentPing = 0;
@@ -10157,10 +12413,64 @@ namespace PixelTunnel
             catch { return false; }
         }
 
+        private static readonly string[] HostsHijackTargetSuffixes = new[]
+        {
+            "antigravity.google", "antigravity-unleash.goog", "googleapis.com", "google.com",
+            "gstatic.com", "gemini.google.com", "aistudio.google.com", "ai.studio", "makersuite.google.com",
+            "googleusercontent.com", "usercontent.goog", "withgoogle.com", "google.dev",
+            "claude.ai", "anthropic.com", "openai.com", "chatgpt.com",
+            "oaistatic.com", "oaiusercontent.com", "cursor.com", "cursor.sh", "cursorapi.com",
+            "codeium.com", "windsurf.com", "github.com", "githubusercontent.com", "npmjs.org",
+            "pypi.org", "huggingface.co", "discord.com", "discordapp.com", "discord.gg",
+            "spotify.com", "googlevideo.com", "youtube.com", "ytimg.com", "pixelstore.space"
+        };
+
+        private static int CountPoisonedHostsEntriesInFile(string hostsPath)
+        {
+            int count = 0;
+            try
+            {
+                if (!File.Exists(hostsPath)) return 0;
+                string[] rawLines = File.ReadAllLines(hostsPath, Encoding.UTF8);
+                foreach (string line in rawLines)
+                {
+                    string trimmed = (line ?? "").Trim();
+                    if (string.IsNullOrEmpty(trimmed) || trimmed.StartsWith("#")) continue;
+                    int hashComment = trimmed.IndexOf('#');
+                    string activePart = hashComment >= 0 ? trimmed.Substring(0, hashComment).Trim() : trimmed;
+                    string[] tokens = Regex.Split(activePart, "\\s+");
+                    if (tokens.Length < 2) continue;
+                    for (int i = 1; i < tokens.Length; i++)
+                    {
+                        string dom = tokens[i].Trim().ToLowerInvariant();
+                        if (dom == "localhost" || dom == "ip6-localhost" || dom == "ip6-loopback" || dom == "broadcasthost" || dom == "local")
+                            continue;
+                        foreach (string suf in HostsHijackTargetSuffixes)
+                        {
+                            if (dom == suf || dom.EndsWith("." + suf, StringComparison.OrdinalIgnoreCase))
+                            {
+                                count++;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+            return count;
+        }
+
         public static List<string> ScanAndHealPoisonedHostsFile(string customHostsPath, bool attemptAutoComment, out int poisonedCount, out bool healedByWrite)
+        {
+            int dummyRemaining;
+            return ScanAndHealPoisonedHostsFile(customHostsPath, attemptAutoComment, out poisonedCount, out healedByWrite, out dummyRemaining);
+        }
+
+        public static List<string> ScanAndHealPoisonedHostsFile(string customHostsPath, bool attemptAutoComment, out int poisonedCount, out bool healedByWrite, out int remainingCount)
         {
             poisonedCount = 0;
             healedByWrite = false;
+            remainingCount = 0;
             var findings = new List<string>();
 
             try
@@ -10170,18 +12480,6 @@ namespace PixelTunnel
                     : customHostsPath;
 
                 if (!File.Exists(hostsPath)) return findings;
-
-                string[] targetSuffixes = new[]
-                {
-                    "antigravity.google", "antigravity-unleash.goog", "googleapis.com", "google.com",
-                    "gstatic.com", "gemini.google.com", "aistudio.google.com", "ai.studio", "makersuite.google.com",
-                    "googleusercontent.com", "usercontent.goog", "withgoogle.com", "google.dev",
-                    "claude.ai", "anthropic.com", "openai.com", "chatgpt.com",
-                    "oaistatic.com", "oaiusercontent.com", "cursor.com", "cursor.sh", "cursorapi.com",
-                    "codeium.com", "windsurf.com", "github.com", "githubusercontent.com", "npmjs.org",
-                    "pypi.org", "huggingface.co", "discord.com", "discordapp.com", "discord.gg",
-                    "spotify.com", "googlevideo.com", "youtube.com", "ytimg.com"
-                };
 
                 string[] rawLines = File.ReadAllLines(hostsPath, Encoding.UTF8);
                 var rebuiltLines = new List<string>(rawLines.Length);
@@ -10213,7 +12511,7 @@ namespace PixelTunnel
                         if (dom == "localhost" || dom == "ip6-localhost" || dom == "ip6-loopback" || dom == "broadcasthost" || dom == "local")
                             continue;
 
-                        foreach (string suf in targetSuffixes)
+                        foreach (string suf in HostsHijackTargetSuffixes)
                         {
                             if (dom == suf || dom.EndsWith("." + suf, StringComparison.OrdinalIgnoreCase))
                             {
@@ -10225,15 +12523,11 @@ namespace PixelTunnel
 
                     if (matchedDomains.Count > 0)
                     {
-                        bool aliveMapping = attemptAutoComment && IsHostMappedIpAliveTcp(mappedIp, 1000);
-                        if (!aliveMapping)
+                        poisonedCount += matchedDomains.Count;
+                        findings.Add(string.Join(", ", matchedDomains.ToArray()) + " -> " + mappedIp);
+                        if (attemptAutoComment)
                         {
-                            poisonedCount += matchedDomains.Count;
-                            findings.Add(string.Join(", ", matchedDomains.ToArray()) + " -> " + mappedIp);
-                        }
-                        if (attemptAutoComment && !aliveMapping)
-                        {
-                            rebuiltLines.Add("# [PixelTunnel Disabled Dead IP] " + line);
+                            rebuiltLines.Add("# [PixelTunnel Disabled Hosts Override] " + line);
                             modified = true;
                         }
                         else
@@ -10247,6 +12541,7 @@ namespace PixelTunnel
                     }
                 }
 
+                remainingCount = poisonedCount;
                 if (modified && attemptAutoComment)
                 {
                     try
@@ -10254,11 +12549,13 @@ namespace PixelTunnel
                         string backupPath = hostsPath + ".pixeltunnel.bak";
                         try { File.Copy(hostsPath, backupPath, true); } catch { }
                         File.WriteAllLines(hostsPath, rebuiltLines.ToArray(), new UTF8Encoding(false));
-                        healedByWrite = true;
+                        remainingCount = CountPoisonedHostsEntriesInFile(hostsPath);
+                        healedByWrite = (remainingCount == 0);
                     }
                     catch
                     {
                         healedByWrite = false;
+                        remainingCount = poisonedCount;
                     }
                 }
             }
@@ -10302,7 +12599,7 @@ namespace PixelTunnel
                 {
                     try
                     {
-                        if (_useSmartPacMode)
+                        if (_useSmartPacMode && !IsWinHttpAutoProxyServiceDisabled())
                         {
                             // Refresh Smart PAC AutoConfigURL only without forcing ProxyEnable=1
                             string pacUrl = BuildSmartPacUrl();
@@ -10441,8 +12738,9 @@ namespace PixelTunnel
             string tier = string.IsNullOrEmpty(PixelCoreService.ServerLicenseTier)
                 ? "LOCAL/TRIAL"
                 : PixelCoreService.ServerLicenseTier.ToUpperInvariant();
+            if (tier == "PAID") tier = "PRO";
             string daysStr = PixelCoreService.ServerDaysLeft < 0
-                ? "?"
+                ? (PixelCoreService.UsingGoEngine && IsModernGoPwp5Protocol(PixelCoreService.ActiveProtocol) ? "PWP-5" : "?")
                 : ((string.Equals(tier, "FREE", StringComparison.OrdinalIgnoreCase) || PixelCoreService.ServerDaysLeft >= 9000)
                     ? "\u221e"
                     : PixelCoreService.ServerDaysLeft.ToString());
@@ -10455,6 +12753,10 @@ namespace PixelTunnel
             else if (noServerTelemetryYet)
             {
                 licInfo = tier + " (нет связи с сервером)";
+            }
+            else if (PixelCoreService.ServerDaysLeft < 0 && PixelCoreService.UsingGoEngine && IsModernGoPwp5Protocol(PixelCoreService.ActiveProtocol))
+            {
+                licInfo = tier + " (активна, PWP-5)";
             }
             else
             {
@@ -10509,7 +12811,8 @@ namespace PixelTunnel
             string tunName;
             CheckOtherThirdPartyTunAdapters(out tunName);
             List<string> dummyLogs;
-            bool lsOk = PatchAntigravitySanctionsAndProxy(out dummyLogs, false);
+            bool dummyNeedsPatch;
+            bool lsOk = InspectAntigravityLsPatchStatus(out dummyLogs, out dummyNeedsPatch);
             return BuildCompactSupportPassport(
                 pCount, hOk,
                 PixelCoreService.LastDetectedSslMitm,
@@ -10521,9 +12824,47 @@ namespace PixelTunnel
         }
 
         // ====================================================================
-        // SMART DIAGNOSTICS & SELF-HEALING ENGINE ("АВТО-ДОКТОР КЛИЕНТА")
+        // SMART DIAGNOSTICS 3.0: COLLECT -> CORRELATE -> 9-STEP REPAIR -> SURGICAL VERIFY
         // ====================================================================
-        private void SetDiagItem(string id, DiagItemState state, string detail, string recommendation, bool canAutoFix, string unusedTag = "")
+        private sealed class DiagSessionContext
+        {
+            public DiagSignalSnapshot Snap = new DiagSignalSnapshot();
+            public int PoisonedHosts;
+            public bool HostsHealed;
+            public string SslMitm = "";
+            public string NodeMatrix = "";
+            public string AgCode = "000";
+            public string GemCode = "000";
+            public string AiStudioCode = "000";
+            public string OAuthCode = "000";
+            public string YaCode = "000";
+            public string YtCode = "000";
+            public string DcCode = "000";
+            public string ThirdPartyTun = "";
+            public string CoexistingTun = "";
+            public bool LsPatched;
+            public bool ForeignKey;
+            public string ForeignReason = "";
+            public string LicErrSummary = "";
+            public string GoReason = "";
+            public string AgValidationUrl = "";
+            public bool HasFreshLsError;
+            public bool ActiveStreamBlockedRestart;
+            public VlessNode Node;
+            public List<NodeBenchmarkResult> BenchResults = new List<NodeBenchmarkResult>();
+            public int HealthyNodesCount;
+            public int StaleAgCount;
+            public int StaleLsCount;
+            public bool HasRouteOrTimeoutBanner;
+            public bool HasRelaunchTipInLogs;
+            public bool SmartPacProbeFailed;
+            public string SmartPacUrl = "";
+            public bool WinInetProxyActive;
+            public int IssuesFound;
+            public int IssuesFixed;
+        }
+
+        private void SetDiagItem(string id, DiagItemState state, string detail, string recommendation, bool canAutoFix, string fixActionId = "", string fixButtonText = "", bool requiresAdmin = false, bool isSuppressed = false, string suppressedByCauseId = "", string plainSummary = "")
         {
             RunOnUiThread(delegate
             {
@@ -10536,23 +12877,72 @@ namespace PixelTunnel
                         _diagItems[i].Detail = detail ?? "";
                         _diagItems[i].Recommendation = recommendation ?? "";
                         _diagItems[i].CanAutoFix = canAutoFix;
+                        _diagItems[i].FixActionId = fixActionId ?? "";
+                        _diagItems[i].FixButtonText = fixButtonText ?? "";
+                        _diagItems[i].RequiresAdmin = requiresAdmin;
+                        _diagItems[i].IsSuppressedByRootCause = isSuppressed;
+                        _diagItems[i].SuppressedByCauseId = suppressedByCauseId ?? "";
+                        _diagItems[i].PlainSummary = plainSummary ?? "";
                         break;
                     }
                 }
                 if (_activeModalKind == "diag")
                 {
-                    BuildDiagModalContent(false);
+                    if (_diagModalRoot != null)
+                        UpdateDiagModalInPlace();
+                    else
+                        BuildDiagModalContent(false);
                 }
             });
         }
 
-        private static void ProbeAllDiagChannels(string proxyUrl, int timeoutSec, out string agCode, out string gemCode, out string aiStudioCode, out string oauthCode, out string yaCode)
+        private static bool InspectAntigravityLsPatchStatus(out List<string> logs, out bool needsPatch)
+        {
+            logs = new List<string>();
+            needsPatch = false;
+            bool anyVerified = false;
+            try
+            {
+                var candidateBins = DiscoverAntigravityLanguageServerBinaries();
+                if (candidateBins.Count == 0)
+                {
+                    logs.Add("  ℹ [ИНФО] Исполняемые файлы Antigravity language_server.exe не найдены.");
+                    return false;
+                }
+                for (int i = 0; i < candidateBins.Count; i++)
+                {
+                    string binPath = candidateBins[i];
+                    string fileName = System.IO.Path.GetFileName(binPath);
+                    var offTiers1 = ScanBinaryForPatternOffsets(binPath, _patTiers1);
+                    var offTiers2 = ScanBinaryForPatternOffsets(binPath, _patTiers2);
+                    bool tiersOk = (offTiers1.Count == 0 && offTiers2.Count == 0);
+                    bool proxyOk = ScanBinaryForPatternOffsets(binPath, _patAgLsProxy).Count > 0;
+                    if (tiersOk && proxyOk)
+                    {
+                        anyVerified = true;
+                        logs.Add(string.Format("  ✓ [OK] {0}: патч санкций и AG_LS_PROXY на месте.", fileName));
+                    }
+                    else
+                    {
+                        needsPatch = true;
+                        logs.Add(string.Format("  ⚠ [ТРЕБУЕТСЯ ПАТЧ] {0}: tiers={1}, proxy={2}.",
+                            fileName, tiersOk ? "OK" : "нет", proxyOk ? "OK" : "нет"));
+                    }
+                }
+            }
+            catch { }
+            return anyVerified && !needsPatch;
+        }
+
+        private static void ProbeAllDiagChannels(string proxyUrl, int timeoutSec, out string agCode, out string gemCode, out string aiStudioCode, out string oauthCode, out string yaCode, out string ytCode, out string dcCode)
         {
             string ag = "000";
             string gem = "000";
             string aiStudio = "000";
             string oauth = "000";
             string ya = "000";
+            string yt = "000";
+            string dc = "000";
             int effTimeoutSec = Math.Max(2, timeoutSec);
             int yaTimeout = Math.Min(5, effTimeoutSec);
             try
@@ -10568,7 +12958,9 @@ namespace PixelTunnel
                 Task.Run(() => { gem = RunHttpProbe("https://gemini.google.com", proxyUrl, effTimeoutSec); }),
                 Task.Run(() => { aiStudio = RunHttpProbe("https://aistudio.google.com", proxyUrl, effTimeoutSec); }),
                 Task.Run(() => { oauth = RunHttpProbe("https://oauth2.googleapis.com/token", proxyUrl, effTimeoutSec); }),
-                Task.Run(() => { ya = RunHttpProbe("https://ya.ru", "", yaTimeout); })
+                Task.Run(() => { ya = RunHttpProbe("https://ya.ru", "", yaTimeout); }),
+                Task.Run(() => { yt = RunHttpProbe("https://www.youtube.com/generate_204", proxyUrl, effTimeoutSec); }),
+                Task.Run(() => { dc = RunHttpProbe("https://discord.com/api/v9/experiments", proxyUrl, effTimeoutSec); })
             };
             try { Task.WaitAll(tasks, (effTimeoutSec + 2) * 1000); } catch { }
 
@@ -10577,6 +12969,8 @@ namespace PixelTunnel
             aiStudioCode = Volatile.Read(ref aiStudio);
             oauthCode = Volatile.Read(ref oauth);
             yaCode = Volatile.Read(ref ya);
+            ytCode = Volatile.Read(ref yt);
+            dcCode = Volatile.Read(ref dc);
         }
 
         private static bool IsControlStatusConnected()
@@ -10604,6 +12998,1697 @@ namespace PixelTunnel
                    proto.IndexOf("pwp5", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
+        private string ReadCurrentKeyReadOnly()
+        {
+            string rawKey = ReadFromUiThread(() => _keyInput != null ? (_keyInput.Text ?? "").Trim() : "", "");
+            if (string.IsNullOrEmpty(rawKey))
+            {
+                try
+                {
+                    if (File.Exists(_savedKeyPath))
+                    {
+                        string[] lines = File.ReadAllLines(_savedKeyPath, Encoding.UTF8);
+                        if (lines.Length > 0 && !string.IsNullOrWhiteSpace(lines[0]))
+                            rawKey = lines[0].Trim();
+                    }
+                }
+                catch { }
+            }
+            if (string.IsNullOrEmpty(rawKey)) rawKey = GetFreeModeSentinelUri();
+            return rawKey;
+        }
+
+        private void CollectCheckIspAndProxyReadOnly(DiagSessionContext ctx, StringBuilder report)
+        {
+            DiagSignalSnapshot s = ctx.Snap;
+            int dnsPing = MeasureTcpPing("77.88.8.8", 53);
+            string yaDirect = RunHttpProbe("https://ya.ru", "", 3);
+            ctx.YaCode = yaDirect;
+            s.DnsPingOk = dnsPing > 0;
+            s.DirectYaOk = IsHttpCodeHealthy(yaDirect);
+            bool ispHealthy = s.DirectYaOk || s.DnsPingOk;
+            if (ispHealthy)
+            {
+                report.AppendLine(string.Format("  ✓ [OK] Прямой канал работает (ya.ru: HTTP {0}, DNS 77.88.8.8: {1} мс)", yaDirect, dnsPing > 0 ? dnsPing.ToString() : "OK"));
+            }
+            else
+            {
+                ctx.IssuesFound++;
+                report.AppendLine("  ✗ [ПРОБЛЕМА] Прямой выход в интернет заблокирован или недоступен!");
+            }
+
+            List<string> deadUserEnv, deadMachineEnv;
+            InspectDeadProxyEnvironmentVariables(out deadUserEnv, out deadMachineEnv);
+            s.DeadUserEnvProxies = deadUserEnv;
+            s.DeadMachineEnvProxies = deadMachineEnv;
+            if (deadUserEnv.Count > 0)
+            {
+                ctx.IssuesFound++;
+                report.AppendLine("  ✗ [МЁРТВЫЕ ENV USER] " + string.Join(", ", deadUserEnv.ToArray()));
+            }
+            if (deadMachineEnv.Count > 0)
+            {
+                ctx.IssuesFound++;
+                report.AppendLine("  ✗ [МЁРТВЫЕ ENV MACHINE] " + string.Join(", ", deadMachineEnv.ToArray()));
+            }
+
+            s.WinHttpAutoProxyDisabled = IsWinHttpAutoProxyServiceDisabled();
+            if (s.WinHttpAutoProxyDisabled)
+            {
+                report.AppendLine("  ⚠ [WINHTTP] Служба WinHttpAutoProxySvc отключена (Start=4) — Smart PAC переводится в локальный прокси.");
+            }
+
+            s.DeadPixelProxy = false;
+            s.StaleAutoConfig = false;
+            s.ForeignDeadProxy = false;
+            s.SmartPacReachable = true;
+            ctx.SmartPacProbeFailed = false;
+            ctx.WinInetProxyActive = false;
+
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Internet Settings", false))
+                {
+                    if (key != null)
+                    {
+                        object wpadObj = key.GetValue("AutoConfigURL", null);
+                        string wpadStr = Convert.ToString(wpadObj);
+                        if (wpadObj != null && IsActivePixelSmartPacUrl(wpadStr))
+                        {
+                            ctx.SmartPacUrl = wpadStr;
+                            string pacResp = RunHttpProbe(wpadStr, "", 2);
+                            if (IsHttpCodeHealthy(pacResp))
+                            {
+                                report.AppendLine("  ✓ [OK] Smart PAC активен (" + wpadStr + ")");
+                            }
+                            else
+                            {
+                                s.SmartPacReachable = false;
+                                ctx.SmartPacProbeFailed = true;
+                                ctx.IssuesFound++;
+                                report.AppendLine("  ⚠ [PAC] Smart PAC (" + wpadStr + ") не отвечает на HTTP GET /proxy.pac (" + pacResp + ").");
+                            }
+                        }
+                        else if (wpadObj != null && !string.IsNullOrWhiteSpace(wpadStr))
+                        {
+                            if (IsPixelOrLocalAutoConfig(wpadStr))
+                            {
+                                s.StaleAutoConfig = true;
+                                ctx.IssuesFound++;
+                                report.AppendLine("  ✗ [ПРОБЛЕМА] Обнаружен устаревший WPAD/PAC AutoConfigURL: " + wpadStr);
+                            }
+                            else
+                            {
+                                int pacPort = TryExtractLoopbackProxyPort(wpadStr);
+                                if (pacPort > 0 && !IsLocalPortOpen(pacPort, 150))
+                                {
+                                    s.ForeignDeadProxy = true;
+                                    ctx.IssuesFound++;
+                                    report.AppendLine("  ⚠ [СТОРОННИЙ PAC] Включён сторонний AutoConfigURL " + wpadStr + ", порт не отвечает.");
+                                }
+                            }
+                        }
+
+                        int proxyEn = Convert.ToInt32(key.GetValue("ProxyEnable", 0));
+                        string proxySrv = Convert.ToString(key.GetValue("ProxyServer", ""));
+                        if (proxyEn == 1 && !string.IsNullOrEmpty(proxySrv))
+                        {
+                            ctx.WinInetProxyActive = true;
+                            int pPort = TryExtractLoopbackProxyPort(proxySrv);
+                            bool isOurPort = IsPixelTunnelLocalPort(pPort);
+                            bool portAlive = pPort > 0 && IsLocalPortOpen(pPort, 200);
+                            bool foreign7890Blocked = false;
+                            if (portAlive && pPort == 7890 && !isOurPort)
+                            {
+                                bool upstreamOk = ProbeLocalProxyUpstreamHealthy(7890, 1800);
+                                UpdateForeign7890DeadState(!upstreamOk);
+                                foreign7890Blocked = !upstreamOk;
+                            }
+
+                            if (isOurPort && !portAlive)
+                            {
+                                s.DeadPixelProxy = true;
+                                ctx.IssuesFound++;
+                                report.AppendLine(string.Format("  ✗ [МЁРТВЫЙ ШЛЮЗ] Системный прокси включён ({0}), но порт {1} не отвечает!", proxySrv, pPort));
+                            }
+                            else if (!isOurPort && !portAlive)
+                            {
+                                s.ForeignDeadProxy = true;
+                                ctx.IssuesFound++;
+                                report.AppendLine(string.Format("  ⚠ [СТОРОННИЙ ПРОКСИ] Включён сторонний системный прокси {0}, порт не отвечает.", proxySrv));
+                            }
+                            else if (foreign7890Blocked)
+                            {
+                                s.ForeignDeadProxy = true;
+                                ctx.IssuesFound++;
+                                report.AppendLine(string.Format("  ⚠ [СТОРОННИЙ UPSTREAM] Чужой локальный прокси {0} слушает порт 7890, но его upstream не отвечает.", proxySrv));
+                            }
+                            else
+                            {
+                                report.AppendLine(string.Format("  ✓ [OK] Системный прокси ({0}) активен и порт отвечает.", proxySrv));
+                            }
+                        }
+                        else
+                        {
+                            report.AppendLine("  ✓ [OK] Системный прокси не блокирует сеть.");
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private void CollectCheckHostsReadOnly(DiagSessionContext ctx, StringBuilder report)
+        {
+            int rem;
+            bool dummyHealed;
+            var poisonedList = ScanAndHealPoisonedHostsFile(null, false, out ctx.PoisonedHosts, out dummyHealed, out rem);
+            ctx.Snap.PoisonedHostsCount = ctx.PoisonedHosts;
+            if (ctx.PoisonedHosts == 0)
+            {
+                report.AppendLine("  ✓ [OK] Файл C:\\Windows\\System32\\drivers\\etc\\hosts чист.");
+            }
+            else
+            {
+                ctx.IssuesFound++;
+                for (int i = 0; i < poisonedList.Count; i++)
+                {
+                    report.AppendLine("  ✗ [ОТРАВЛЕННЫЙ HOSTS] Перехвачен AI-домен: " + poisonedList[i]);
+                }
+            }
+        }
+
+        private void CollectCheckConflictsPortsReadOnly(DiagSessionContext ctx, StringBuilder report)
+        {
+            ctx.Snap.ProksiFiRunning = IsProcessRunning("ProksiFi") || IsProcessRunning("ProksiFi_Tray") || IsServiceRunning("ProksiFiService");
+            if (ctx.Snap.ProksiFiRunning)
+            {
+                ctx.IssuesFound++;
+                report.AppendLine("  ⚠ [КОНФЛИКТ] Обнаружен запущенный процесс/служба ProksiFi.");
+            }
+            else
+            {
+                report.AppendLine("  ✓ [OK] Конфликтующих служб ProksiFi не обнаружено.");
+            }
+
+            if (!_isConnected && !PixelCoreService.IsRunning)
+            {
+                bool portsOk = CanBindLocalTcpPort(_activeHttpPort) && CanBindLocalTcpPort(_activeSocksPort);
+                ctx.Snap.PortRelocationNeeded = !portsOk;
+                if (!portsOk)
+                {
+                    ctx.IssuesFound++;
+                    report.AppendLine(string.Format("  ⚠ [ПОРТЫ ЗАНЯТЫ] Локальные порты :{0}/:{1} заняты системой — потребуется перенос при ремонте.", _activeHttpPort, _activeSocksPort));
+                }
+                else
+                {
+                    report.AppendLine(string.Format("  ✓ [OK] Локальные порты HTTP :{0} / SOCKS5 :{1} свободны.", _activeHttpPort, _activeSocksPort));
+                }
+            }
+            else
+            {
+                ctx.Snap.PortRelocationNeeded = false;
+                report.AppendLine(string.Format("  ✓ [OK] Активный локальный шлюз работает на портах HTTP :{0} / SOCKS5 :{1}.", _activeHttpPort, _activeSocksPort));
+            }
+        }
+
+        private void CollectCheckTunDpiReadOnly(DiagSessionContext ctx, StringBuilder report)
+        {
+            if (PixelCoreService.UsingGoEngine && PixelCoreService.IsRunning)
+            {
+                ctx.Snap.GoTunActive = PixelCoreService.GoTunActive;
+                ctx.Snap.GoTunStatus = PixelCoreService.GoTunStatus ?? "";
+                ctx.Snap.GoTunLastError = PixelCoreService.GoTunLastError ?? "";
+                string tunStateTxt = PixelCoreService.GoTunActive
+                    ? ("АКТИВЕН (" + (string.IsNullOrEmpty(PixelCoreService.GoTunStatus) ? "PixelTUN" : PixelCoreService.GoTunStatus) + ")")
+                    : ("выкл (" + (string.IsNullOrEmpty(PixelCoreService.GoTunStatus) ? "stopped" : PixelCoreService.GoTunStatus) + ")");
+                if (!string.IsNullOrEmpty(PixelCoreService.GoTunLastError))
+                {
+                    tunStateTxt = tunStateTxt + " · " + PixelCoreService.GoTunLastError;
+                }
+                report.AppendLine("  • [PixelTUN L3] Состояние собственного TUN-драйвера: " + tunStateTxt);
+            }
+            bool hasForeignTun = CheckOtherThirdPartyTunAdapters(out ctx.ThirdPartyTun, out ctx.CoexistingTun);
+            ctx.Snap.ForeignDefaultTun = hasForeignTun ? ctx.ThirdPartyTun : "";
+            ctx.Snap.CoexistingTun = ctx.CoexistingTun ?? "";
+            if (!string.IsNullOrEmpty(ctx.CoexistingTun))
+            {
+                report.AppendLine("  ✓ [СОВМЕСТИМЫЕ ВИРТУАЛЬНЫЕ АДАПТЕРЫ] Без 0.0.0.0/0: " + ctx.CoexistingTun);
+            }
+            if (hasForeignTun)
+            {
+                ctx.IssuesFound++;
+                report.AppendLine("  ⚠ [КОНФЛИКТ L3 VPN (0.0.0.0/0)] Обнаружен сторонний TUN с маршрутом по умолчанию: " + ctx.ThirdPartyTun);
+            }
+            ctx.Snap.ExternalDesyncTool = PixelCoreService.DetectExternalDesyncProcess();
+            if (!string.IsNullOrEmpty(ctx.Snap.ExternalDesyncTool))
+            {
+                report.AppendLine(string.Format("  ⚡ [СОВМЕСТИМОСТЬ] Обнаружен активный обход DPI ({0}) — включён режим No-Split.", ctx.Snap.ExternalDesyncTool));
+            }
+        }
+
+        private void CollectCheckEngineClockMitmFirewallReadOnly(DiagSessionContext ctx, StringBuilder report)
+        {
+            bool manifestLoaded = PixelCoreService.EnsureEmbeddedManifestLoaded();
+            ctx.Snap.ManifestLoaded = manifestLoaded || PixelCoreService.ManifestVersion > 0;
+            ctx.Snap.ManifestVersion = PixelCoreService.ManifestVersion;
+            ctx.Snap.GoEngineFallbackReason = PixelCoreService.LastGoEngineFailureReason ?? "";
+
+            long clockDriftSec;
+            string clockSource;
+            bool clockOk = PixelCoreService.ProbeAndSyncClockOffset(out clockDriftSec, out clockSource);
+            ctx.Snap.ClockProbeSucceeded = PixelCoreService.LastClockProbeSucceeded && clockOk;
+            ctx.Snap.ClockSkewSec = clockDriftSec;
+
+            if (ctx.Snap.ClockProbeSucceeded)
+            {
+                if (Math.Abs(clockDriftSec) < 45L)
+                {
+                    report.AppendLine(string.Format("  ✓ [OK] Системные часы ПК точны (расхождение с {0}: {1:+#;-#;0} сек).", clockSource, clockDriftSec));
+                }
+                else
+                {
+                    ctx.IssuesFound++;
+                    long mins = clockDriftSec / 60L;
+                    report.AppendLine(string.Format("  ⚠ [СБОЙ ЧАСОВ ПК] Часы Windows сбиты на {0:+#;-#;0} мин ({1:+#;-#;0} сек) относительно {2}!", mins, clockDriftSec, clockSource));
+                }
+            }
+            else
+            {
+                report.AppendLine("  ⚠ [ВРЕМЯ] Не удалось сверить системные часы по HTTP Date (офлайн или блокировка).");
+            }
+
+            string certIssuer, avMitm;
+            bool hasSslMitm = PixelCoreService.DetectSslMitmInterceptor(out certIssuer, out avMitm);
+            ctx.SslMitm = hasSslMitm ? avMitm : "";
+            ctx.Snap.SslMitmProduct = ctx.SslMitm;
+            if (hasSslMitm)
+            {
+                ctx.IssuesFound++;
+                report.AppendLine("  ⚠ [НАЙДЕН ПЕРЕХВАТ HTTPS] Антивирус подменяет TLS-сертификаты: " + avMitm);
+            }
+            else
+            {
+                report.AppendLine("  ✓ [OK] Перехвата HTTPS антивирусами (Kaspersky / Dr.Web / ESET / AdGuard) не обнаружено.");
+            }
+
+            string fwSummary;
+            ctx.Snap.FirewallBlockedEngine = PixelCoreService.DetectWindowsFirewallBlock(out fwSummary);
+            ctx.Snap.FirewallBlockDetail = fwSummary;
+            if (ctx.Snap.FirewallBlockedEngine)
+            {
+                ctx.IssuesFound++;
+                report.AppendLine("  ✗ [БРАНДМАУЭР] Обнаружены блокирующие правила Windows Firewall: " + fwSummary);
+            }
+
+            string standbyInfo = string.IsNullOrEmpty(PixelCoreService.StandbyNodeName) ? "" : (" • резерв: " + PixelCoreService.StandbyNodeName);
+            report.AppendLine(string.Format("  • [ЯДРО] {0} | Манифест v{1} ({2}){3}",
+                PixelCoreService.ActiveEngineLabel,
+                PixelCoreService.ManifestVersion,
+                string.IsNullOrEmpty(PixelCoreService.ManifestSource) ? "embedded" : PixelCoreService.ManifestSource,
+                standbyInfo));
+
+            if (PixelCoreService.IsRunning && !PixelCoreService.UsingGoEngine)
+            {
+                ctx.IssuesFound++;
+                report.AppendLine("  ⚠ [GO FALLBACK] " + (string.IsNullOrEmpty(PixelCoreService.LastGoEngineFailureReason) ? "Работает резервный C# Fallback без Go uTLS" : PixelCoreService.LastGoEngineFailureReason));
+            }
+            else if (!string.IsNullOrEmpty(PixelCoreService.LastGoEngineFailureReason))
+            {
+                report.AppendLine("  ⚠ [GO FALLBACK] " + PixelCoreService.LastGoEngineFailureReason);
+            }
+        }
+
+        private void CollectGoV4AndLicenseReadOnly(DiagSessionContext ctx, StringBuilder report)
+        {
+            string rawKey = ReadCurrentKeyReadOnly();
+            ctx.ForeignKey = IsForeignIncompatibleVpnKey(rawKey, out ctx.ForeignReason);
+            ctx.Snap.IsForeignKey = ctx.ForeignKey;
+            if (ctx.ForeignKey)
+            {
+                ctx.IssuesFound++;
+                report.AppendLine("  ✗ [ЧУЖОЙ КЛЮЧ] " + ctx.ForeignReason);
+            }
+
+            string resolvedUri = rawKey;
+            if (!ctx.ForeignKey && (rawKey.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || rawKey.StartsWith("https://", StringComparison.OrdinalIgnoreCase)))
+            {
+                resolvedUri = FetchVlessFromSubscription(rawKey);
+            }
+            ctx.Node = ctx.ForeignKey ? null : ParseVlessUri(resolvedUri);
+            if (ctx.Node == null || string.IsNullOrEmpty(ctx.Node.Server))
+            {
+                ctx.Node = ParseVlessUri(GetFreeModeSentinelUri());
+            }
+            if (!ctx.ForeignKey && ctx.Node != null && !PixelCoreService.IsRunning)
+            {
+                string probeUuid = IsLegacyOrFreeKey(ctx.Node.Uuid) ? "" : (ctx.Node.Uuid ?? "").Trim();
+                PixelCoreService.SyncProbeClientUuid(probeUuid);
+            }
+
+            ctx.Snap.TunnelRunning = PixelCoreService.IsRunning;
+            ctx.Snap.UsingGoEngine = PixelCoreService.UsingGoEngine;
+            ctx.Snap.IsConnected = _isConnected || IsControlStatusConnected();
+
+            if (PixelCoreService.UsingGoEngine && PixelCoreService.IsRunning)
+            {
+                try { PixelCoreService.SyncGoTelemetryAsync().GetAwaiter().GetResult(); } catch { }
+                ctx.Snap.GoIsElevated = PixelCoreService.GoIsElevated;
+                ctx.Snap.GoTunActive = PixelCoreService.GoTunActive;
+                ctx.Snap.GoTunStatus = PixelCoreService.GoTunStatus ?? "";
+                ctx.Snap.GoTunLastError = PixelCoreService.GoTunLastError ?? "";
+
+                string xrayFastRaw = "";
+                string mcpRaw = "";
+                string tiersRaw = "";
+                Task tMatrix = Task.Run(() => { try { _lastDiagMatrix = PixelCoreService.QueryDiagMatrixAsync().GetAwaiter().GetResult(); } catch { } });
+                Task tXray = Task.Run(() => { try { xrayFastRaw = PixelCoreService.RunXrayFastV4JsonAsync().GetAwaiter().GetResult(); } catch { } });
+                Task tMcp = Task.Run(() => { try { mcpRaw = PixelCoreService.InspectMcpV4Async().GetAwaiter().GetResult(); } catch { } });
+                Task tTiers = Task.Run(() => { try { tiersRaw = PixelCoreService.InspectTiersV4Async().GetAwaiter().GetResult(); } catch { } });
+                try { Task.WaitAll(new[] { tMatrix, tXray, tMcp, tTiers }, 6000); } catch { }
+
+                _lastDiagPwp5 = PixelCoreService.GetLatestPwp5DiagSnapshot();
+                _lastDiagXrayFast = DiagSiteTestParser.ParseXrayFastJson(xrayFastRaw);
+                _lastDiagMcp = DiagSiteTestParser.ParseMcpInspectJson(mcpRaw);
+                _lastDiagTiers = DiagSiteTestParser.ParseTiersInspectJson(tiersRaw);
+
+                if (_lastDiagXrayFast != null && _lastDiagXrayFast.Available)
+                {
+                    ctx.Snap.DohAvailable = _lastDiagXrayFast.DohOk;
+                    ctx.Snap.DohSinkhole = _lastDiagXrayFast.DnsSinkhole;
+                    ctx.Snap.GoUtlsMitmDetected = _lastDiagXrayFast.UtlsMitmDetected;
+                    ctx.Snap.GoUtlsMitmDetail = _lastDiagXrayFast.UtlsMitmIssuer;
+                    ctx.Snap.IdeLeakedSockets = _lastDiagXrayFast.LeakedSocketsCount;
+                    if (_lastDiagXrayFast.AntigravityLsUnpatched > 0) ctx.Snap.LsNeedsPatch = true;
+                    if (_lastDiagXrayFast.DnsSinkhole)
+                    {
+                        ctx.IssuesFound++;
+                        report.AppendLine("  ✗ [DNS SINKHOLE] Go X-Ray обнаружил подмену DNS: " + _lastDiagXrayFast.IspSummary);
+                    }
+                    if (_lastDiagXrayFast.UtlsMitmDetected)
+                    {
+                        ctx.IssuesFound++;
+                        if (string.IsNullOrEmpty(ctx.SslMitm)) ctx.SslMitm = _lastDiagXrayFast.UtlsMitmIssuer;
+                        report.AppendLine("  ⚠ [uTLS MITM] " + _lastDiagXrayFast.UtlsSummary);
+                    }
+                    if (_lastDiagXrayFast.LeakedSocketsCount > 0)
+                    {
+                        ctx.IssuesFound++;
+                        report.AppendLine("  ⚠ [IDE SOCKETS] " + _lastDiagXrayFast.IdeSocketsSummary);
+                    }
+                }
+                if (_lastDiagMcp != null && _lastDiagMcp.Available)
+                {
+                    ctx.Snap.McpServersNeedingHeal = _lastDiagMcp.ServersNeedingHeal;
+                    ctx.Snap.McpStalePort = _lastDiagMcp.StalePortConfigs != null && _lastDiagMcp.StalePortConfigs.Count > 0;
+                    ctx.Snap.NodeVersion = _lastDiagMcp.NodeVersion ?? "";
+                    ctx.Snap.NodeNeedsUpgrade = _lastDiagMcp.NodeNeedsUpgrade;
+                }
+                if (_lastDiagTiers != null && _lastDiagTiers.Available && _lastDiagTiers.ScanDetected)
+                {
+                    ctx.Snap.LsNeedsPatch = true;
+                }
+            }
+            else
+            {
+                _lastDiagMatrix = new PixelCoreService.DiagMatrixResult
+                {
+                    Available = false,
+                    Classification = "UNKNOWN",
+                    ErrorNote = PixelCoreService.IsRunning
+                        ? "X-Ray матрица доступна только в режиме Go uTLS."
+                        : "Туннель остановлен — X-Ray зондирование не выполнялось."
+                };
+                _lastDiagPwp5 = PixelCoreService.GetLatestPwp5DiagSnapshot();
+                _lastDiagXrayFast = null;
+                _lastDiagMcp = null;
+                _lastDiagTiers = null;
+            }
+
+            if (_lastDiagMatrix != null && _lastDiagMatrix.Available)
+            {
+                ctx.Snap.DiagMatrixAvailable = true;
+                ctx.Snap.DiagMatrixClassification = _lastDiagMatrix.Classification ?? "UNKNOWN";
+                bool allZero = _lastDiagMatrix.Probes != null && _lastDiagMatrix.Probes.Count > 0;
+                bool anyTcp = false;
+                if (_lastDiagMatrix.Probes != null)
+                {
+                    for (int pi = 0; pi < _lastDiagMatrix.Probes.Count; pi++)
+                    {
+                        var pr = _lastDiagMatrix.Probes[pi];
+                        if (pr.TcpMs > 0 || pr.TlsOk || pr.PhantomOk || pr.Hydra4kbMs > 0)
+                        {
+                            allZero = false;
+                            anyTcp = true;
+                        }
+                    }
+                }
+                ctx.Snap.DiagMatrixAllTcpZero = allZero;
+                ctx.Snap.DiagMatrixAnyTcp = anyTcp;
+            }
+            if (_lastDiagPwp5 != null && _lastDiagPwp5.HasData)
+            {
+                ctx.Snap.Pwp5Handshakes = _lastDiagPwp5.HydraTlsHandshakes;
+                ctx.Snap.Pwp5OldestUnackedMs = _lastDiagPwp5.OldestUnackedMs;
+                ctx.Snap.Pwp5RxOooGapMs = _lastDiagPwp5.RxOooGapMs;
+            }
+            ctx.Snap.AntiFreezeOk = PixelCoreService.LastAntiFreezeProbePassed;
+
+            bool isModernGoProto =
+                PixelCoreService.UsingGoEngine &&
+                PixelCoreService.IsRunning &&
+                IsModernGoPwp5Protocol(PixelCoreService.ActiveProtocol);
+            bool hasDiagMatrixProbes =
+                _lastDiagMatrix != null &&
+                _lastDiagMatrix.Available &&
+                _lastDiagMatrix.Probes != null &&
+                _lastDiagMatrix.Probes.Count > 0;
+            bool skipLegacyBench = isModernGoProto || hasDiagMatrixProbes;
+
+            ctx.BenchResults = new List<NodeBenchmarkResult>();
+            if (!skipLegacyBench)
+            {
+                try
+                {
+                    var benchTask = PixelCoreService.RunParallelNodeBenchmarkAsync(3200);
+                    if (benchTask.Wait(8500))
+                    {
+                        ctx.BenchResults = benchTask.Result ?? new List<NodeBenchmarkResult>();
+                    }
+                    else
+                    {
+                        report.AppendLine("  ⚠ [ТАЙМАУТ PWP-3] Бенчмарк узлов ограничен 8.5с для исключения зависаний.");
+                    }
+                }
+                catch { }
+            }
+
+            var matrixParts = new List<string>();
+            ctx.HealthyNodesCount = 0;
+            if (skipLegacyBench)
+            {
+                if (hasDiagMatrixProbes)
+                {
+                    for (int pi = 0; pi < _lastDiagMatrix.Probes.Count; pi++)
+                    {
+                        PixelCoreService.DiagMatrixProbe mp = _lastDiagMatrix.Probes[pi];
+                        string tName = string.IsNullOrEmpty(mp.Target) ? ("Target" + (pi + 1)) : mp.Target;
+                        if (IsDiagMatrixProbeHealthy(mp))
+                        {
+                            ctx.HealthyNodesCount++;
+                            long msVal = mp.TcpMs > 0 ? mp.TcpMs : mp.Hydra4kbMs;
+                            matrixParts.Add(msVal > 0 ? string.Format("{0}={1}ms[OK]", tName, msVal) : (tName + "[OK]"));
+                        }
+                        else
+                        {
+                            matrixParts.Add(tName + "[FAIL]");
+                        }
+                    }
+                    report.AppendLine(string.Format("  • [X-Ray Go] Матрица зондов выполнена ({0}/{1} целей доступны, классификация: {2}).",
+                        ctx.HealthyNodesCount, _lastDiagMatrix.Probes.Count, _lastDiagMatrix.Classification));
+                }
+                else
+                {
+                    matrixParts.Add((string.IsNullOrEmpty(PixelCoreService.ActiveProtocol) ? "PWP-5" : PixelCoreService.ActiveProtocol) + "[ACTIVE]");
+                    report.AppendLine("  • [PWP-5] Активен современный Go-транспорт.");
+                }
+            }
+            for (int bi = 0; bi < ctx.BenchResults.Count; bi++)
+            {
+                NodeBenchmarkResult br = ctx.BenchResults[bi];
+                if (br.Ok)
+                {
+                    ctx.HealthyNodesCount++;
+                    string star = br.IsBestSelected ? " ★ ЛУЧШИЙ ДЛЯ ВАШЕГО ПРОВАЙДЕРА" : "";
+                    report.AppendLine(string.Format("  ✓ [{0}] :{1} -> {2} мс (ТСПУ 36KB: {3}, SNI: {4}){5}",
+                        br.Name, br.Port, br.HandshakeMs, br.AntiFreezeOk ? "OK" : "FAIL", br.EffectiveSni, star));
+                    matrixParts.Add(string.Format("{0}={1}ms[OK]", br.Name, br.HandshakeMs));
+                }
+                else
+                {
+                    report.AppendLine(string.Format("  • [{0}] :{1} -> пропущен ({2})",
+                        br.Name, br.Port, string.IsNullOrEmpty(br.Error) ? "недоступен" : br.Error));
+                    matrixParts.Add(string.Format("{0}[FAIL]", br.Name));
+                }
+            }
+            ctx.NodeMatrix = string.Join(" | ", matrixParts.ToArray());
+
+            ctx.Snap.LicenseError = PixelCoreService.LastLicenseError ?? "";
+            ctx.Snap.DevicesUsed = PixelCoreService.ServerDevicesUsed;
+            ctx.Snap.DevicesMax = PixelCoreService.ServerDevicesMax;
+            if (!string.IsNullOrEmpty(PixelCoreService.LastLicenseError))
+            {
+                ctx.IssuesFound++;
+                ctx.LicErrSummary = PixelCoreService.LastLicenseError;
+                report.AppendLine("  ✗ [КЛЮЧ ОТКЛОНЁН] Статус лицензии на сервере: " + PixelCoreService.LastLicenseError);
+            }
+        }
+
+        private void CollectCheckChannelsReadOnly(DiagSessionContext ctx, StringBuilder report)
+        {
+            string proxyUrl = string.Format("http://127.0.0.1:{0}", _activeHttpPort);
+            bool portOpen = IsLocalPortOpen(_activeHttpPort, 200);
+            bool coreAlive = PixelCoreService.IsRunning;
+            ctx.Snap.TunnelRunning = coreAlive;
+            ctx.Snap.IsConnected = _isConnected || IsControlStatusConnected();
+
+            if (portOpen)
+            {
+                int diagProbeTimeoutSec = IsModernGoPwp5Protocol(PixelCoreService.ActiveProtocol) ? 8 : 5;
+                ProbeAllDiagChannels(proxyUrl, diagProbeTimeoutSec,
+                    out ctx.AgCode, out ctx.GemCode, out ctx.AiStudioCode, out ctx.OAuthCode, out ctx.YaCode, out ctx.YtCode, out ctx.DcCode);
+            }
+            else
+            {
+                ctx.AgCode = "000"; ctx.GemCode = "000"; ctx.AiStudioCode = "000"; ctx.OAuthCode = "000";
+                ctx.YtCode = "000"; ctx.DcCode = "000";
+                ctx.YaCode = RunHttpProbe("https://ya.ru", "", 4);
+            }
+
+            ctx.Snap.AgChannelOk = IsHttpCodeHealthy(ctx.AgCode);
+            ctx.Snap.GemChannelOk = IsHttpCodeHealthy(ctx.GemCode);
+            ctx.Snap.AiStudioChannelOk = IsHttpCodeHealthy(ctx.AiStudioCode);
+            ctx.Snap.OAuthChannelOk = IsHttpCodeHealthy(ctx.OAuthCode);
+            ctx.Snap.YtChannelOk = IsHttpCodeHealthy(ctx.YtCode);
+            ctx.Snap.DcChannelOk = IsHttpCodeHealthy(ctx.DcCode);
+
+            bool reqAiOk = ctx.Snap.AgChannelOk && ctx.Snap.GemChannelOk && ctx.Snap.AiStudioChannelOk && ctx.Snap.OAuthChannelOk;
+            bool reqMediaOk = !_optDiscordYt || (ctx.Snap.YtChannelOk && ctx.Snap.DcChannelOk);
+            ctx.Snap.ChannelsAllHealthy = portOpen && coreAlive && reqAiOk && reqMediaOk;
+
+            if (ctx.Snap.ChannelsAllHealthy)
+            {
+                report.AppendLine(string.Format("  ✓ [OK] Все каналы работают! CloudCode: HTTP {0}, Gemini: HTTP {1}, AI Studio: HTTP {4}, OAuth2: HTTP {2}, РФ: HTTP {3}, YouTube: HTTP {5}, Discord: HTTP {6}",
+                    ctx.AgCode, ctx.GemCode, ctx.OAuthCode, ctx.YaCode, ctx.AiStudioCode, ctx.YtCode, ctx.DcCode));
+            }
+            else if (!portOpen || !coreAlive)
+            {
+                ctx.IssuesFound++;
+                report.AppendLine("  ⚠ [ТУННЕЛЬ ОСТАНОВЛЕН] Шлюз сейчас не запущен.");
+            }
+            else
+            {
+                ctx.IssuesFound++;
+                report.AppendLine(string.Format("  ✗ [КАНАЛЫ НЕДОСТУПНЫ/ЧАСТИЧНО] CloudCode: {0}, Gemini: {1}, AI Studio: {2}, OAuth2: {3}, РФ: {4}, YouTube: {5}, Discord: {6}",
+                    ctx.AgCode, ctx.GemCode, ctx.AiStudioCode, ctx.OAuthCode, ctx.YaCode, ctx.YtCode, ctx.DcCode));
+            }
+        }
+
+        private void CollectCheckIdeAndMcpReadOnly(DiagSessionContext ctx, StringBuilder report, bool trackHighWater)
+        {
+            if (_lastDiagMcp != null && _lastDiagMcp.Available)
+            {
+                ctx.Snap.McpServersNeedingHeal = _lastDiagMcp.ServersNeedingHeal;
+                ctx.Snap.McpStalePort = _lastDiagMcp.StalePortConfigs != null && _lastDiagMcp.StalePortConfigs.Count > 0;
+                ctx.Snap.NodeVersion = _lastDiagMcp.NodeVersion ?? "";
+                ctx.Snap.NodeNeedsUpgrade = _lastDiagMcp.NodeNeedsUpgrade;
+                report.AppendLine(string.Format("  • [MCP Инспекция] Проверено конфигов: {0} · Требуют настройки: {1} · Устаревший порт: {2}{3}",
+                    _lastDiagMcp.ConfigsScanned,
+                    _lastDiagMcp.ServersNeedingHeal,
+                    _lastDiagMcp.StalePortConfigs != null ? _lastDiagMcp.StalePortConfigs.Count : 0,
+                    string.IsNullOrEmpty(_lastDiagMcp.NodeVersion) ? "" : (" · Node v" + _lastDiagMcp.NodeVersion)));
+                if (_lastDiagMcp.ServersNeedingHeal > 0 || (_lastDiagMcp.StalePortConfigs != null && _lastDiagMcp.StalePortConfigs.Count > 0))
+                {
+                    ctx.IssuesFound++;
+                }
+                if (_lastDiagMcp.NodeNeedsUpgrade && !string.IsNullOrEmpty(_lastDiagMcp.NodeWarning))
+                {
+                    report.AppendLine("  ⚠ [NODE.JS] " + _lastDiagMcp.NodeWarning);
+                }
+            }
+            else if (_optAntigravity && _optMcpTerminal)
+            {
+                ctx.Snap.McpServersNeedingHeal = 0;
+                ctx.Snap.McpStalePort = false;
+                report.AppendLine("  • [MCP] Проверка конфигов MCP выполнится после запуска Go-модуля.");
+            }
+
+            if (_lastDiagXrayFast != null && _lastDiagXrayFast.Available)
+            {
+                ctx.Snap.IdeLeakedSockets = _lastDiagXrayFast.LeakedSocketsCount;
+                ctx.Snap.DohAvailable = _lastDiagXrayFast.DohOk;
+                ctx.Snap.DohSinkhole = _lastDiagXrayFast.DnsSinkhole;
+                ctx.Snap.GoUtlsMitmDetected = _lastDiagXrayFast.UtlsMitmDetected;
+                ctx.Snap.GoUtlsMitmDetail = _lastDiagXrayFast.UtlsMitmIssuer ?? "";
+            }
+            else
+            {
+                ctx.Snap.IdeLeakedSockets = 0;
+            }
+
+            List<string> sanctionPatchLogs;
+            bool lsNeedsPatch;
+            ctx.LsPatched = InspectAntigravityLsPatchStatus(out sanctionPatchLogs, out lsNeedsPatch);
+            if (_lastDiagTiers != null && _lastDiagTiers.Available && _lastDiagTiers.ScanDetected)
+            {
+                lsNeedsPatch = true;
+                report.AppendLine("  ⚠ [GEO-TIERS] Обнаружена ошибка региона в логе language_server (" + _lastDiagTiers.ScanMatchToken + ").");
+            }
+            if (_lastDiagXrayFast != null && _lastDiagXrayFast.Available && _lastDiagXrayFast.AntigravityLsUnpatched > 0)
+            {
+                lsNeedsPatch = true;
+            }
+            ctx.Snap.LsNeedsPatch = lsNeedsPatch;
+            if (lsNeedsPatch) ctx.IssuesFound++;
+            for (int i = 0; i < sanctionPatchLogs.Count; i++)
+            {
+                report.AppendLine(sanctionPatchLogs[i]);
+            }
+
+            bool diagAgEnvLive;
+            int diagAgEnvPort;
+            string diagAgEnvVal = GetCurrentAgLsProxyState(out diagAgEnvLive, out diagAgEnvPort);
+            bool agEnvHealthy = !string.IsNullOrEmpty(diagAgEnvVal) && diagAgEnvLive;
+            ctx.Snap.AgEnvHealthy = !_optAntigravity || !_isConnected || agEnvHealthy;
+            if (agEnvHealthy)
+            {
+                report.AppendLine(string.Format("  ✓ [OK] AG_LS_PROXY env: {0} (порт :{1} активен).", diagAgEnvVal, diagAgEnvPort));
+            }
+            else if (_optAntigravity && _isConnected)
+            {
+                ctx.IssuesFound++;
+                report.AppendLine(string.Format("  ✗ [ПРОБЛЕМА АНТИГРАВИТИ] AG_LS_PROXY env: {0}.", string.IsNullOrEmpty(diagAgEnvVal) ? "не задана" : (diagAgEnvVal + " (порт закрыт)")));
+            }
+
+            DateTime agCutoffUtc = GetAntigravityStateCutoffUtc();
+            ctx.StaleLsCount = CountProcessesStartedBefore(new[] { "language_server", "language_server_windows_x64" }, agCutoffUtc);
+            ctx.Snap.StaleLsProcess = ctx.StaleLsCount > 0;
+            if (ctx.StaleLsCount > 0)
+            {
+                ctx.IssuesFound++;
+                report.AppendLine(string.Format("  ⚠ [УСТАРЕВШИЙ LS] Обнаружен language_server ({0}), запущенный до обновления AG_LS_PROXY.", ctx.StaleLsCount));
+            }
+
+            string agLogBanner;
+            Color agLogCol;
+            List<string> agDiagLines;
+            InspectAntigravityLogs(trackHighWater, out agLogBanner, out agLogCol, out ctx.AgValidationUrl, out agDiagLines, out ctx.HasFreshLsError);
+            ctx.HasRelaunchTipInLogs = false;
+            for (int i = 0; i < agDiagLines.Count; i++)
+            {
+                string dl = agDiagLines[i];
+                if (dl.IndexOf("Перезапустить Antigravity в туннеле", StringComparison.OrdinalIgnoreCase) >= 0)
+                    ctx.HasRelaunchTipInLogs = true;
+                if (dl.Contains("✗") && ctx.HasFreshLsError) ctx.IssuesFound++;
+                report.AppendLine(dl);
+            }
+
+            ctx.HasRouteOrTimeoutBanner = ctx.HasFreshLsError && agLogBanner != null &&
+                (agLogBanner.IndexOf("блок региона", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                 agLogBanner.IndexOf("loadCodeAssist timeout", StringComparison.OrdinalIgnoreCase) >= 0);
+
+            string ideSig = "";
+            if (!string.IsNullOrEmpty(ctx.AgValidationUrl)) ideSig = "validation_required";
+            else if (agLogBanner != null && agLogBanner.IndexOf("перегружены (503/429", StringComparison.OrdinalIgnoreCase) >= 0) ideSig = "overload_503_429";
+            else if (agLogBanner != null && agLogBanner.IndexOf("Сессия Google в IDE истекла", StringComparison.OrdinalIgnoreCase) >= 0) ideSig = "auth_401";
+            else if (agLogBanner != null && agLogBanner.IndexOf("блок региона", StringComparison.OrdinalIgnoreCase) >= 0) ideSig = "region_err";
+            else if (agLogBanner != null && agLogBanner.IndexOf("loadCodeAssist timeout", StringComparison.OrdinalIgnoreCase) >= 0) ideSig = "loadcodeassist_timeout";
+            else if (agLogBanner != null && agLogBanner.IndexOf("Таймаут сети", StringComparison.OrdinalIgnoreCase) >= 0) ideSig = "net_timeout";
+            ctx.Snap.IdeLogSignal = ideSig;
+
+            ctx.StaleAgCount = CountProcessesStartedBefore(new[] { "Antigravity" }, agCutoffUtc);
+            ctx.Snap.StaleAgProcess = (_optAntigravity && (ctx.StaleAgCount > 0 || ctx.HasRelaunchTipInLogs));
+            if (ctx.StaleAgCount > 0 && _optAntigravity)
+            {
+                ctx.IssuesFound++;
+                report.AppendLine("  ⚠ [УСТАРЕВШИЙ ПРОЦЕСС IDE] Antigravity.exe запущен ДО включения туннеля.");
+            }
+        }
+
+        private void ApplyCausalityReportToDiagItems(DiagSessionContext ctx, DiagRootCauseReport rootRep)
+        {
+            DiagSignalSnapshot s = ctx.Snap;
+
+            // 1. isp_dns
+            bool ispSup = rootRep.SuppressedCheckIds.Contains("isp_dns");
+            if (ispSup)
+            {
+                SetDiagItem("isp_dns", DiagItemState.Warn, "следствие", "", false, "", "", false, true, rootRep.PrimaryCauseId);
+            }
+            else if (!s.DirectYaOk && !s.DnsPingOk)
+            {
+                bool hasLocalFix = s.DeadPixelProxy || s.StaleAutoConfig || s.DeadUserEnvProxies.Count > 0;
+                SetDiagItem("isp_dns", DiagItemState.Error, "нет подключения",
+                    "Прямой интернет не отвечает. Проверьте Wi-Fi или сбросьте зависший прокси.",
+                    hasLocalFix, hasLocalFix ? "fix_proxy_env" : "", hasLocalFix ? "Сбросить прокси" : "", false, false, "",
+                    "Не удаётся связаться ни с российскими сайтами, ни с DNS.");
+            }
+            else if (s.DeadPixelProxy || s.StaleAutoConfig || s.DeadUserEnvProxies.Count > 0 || s.DeadMachineEnvProxies.Count > 0 || s.ForeignDeadProxy || (s.WinHttpAutoProxyDisabled && s.UseSmartPacMode) || ctx.SmartPacProbeFailed)
+            {
+                bool onlyMachineNeedsAdmin = !s.DeadPixelProxy && !s.StaleAutoConfig && s.DeadUserEnvProxies.Count == 0 && s.DeadMachineEnvProxies.Count > 0 && !s.IsAdmin;
+                bool onlyForeign = !s.DeadPixelProxy && !s.StaleAutoConfig && s.DeadUserEnvProxies.Count == 0 && s.DeadMachineEnvProxies.Count == 0 && s.ForeignDeadProxy;
+                if (onlyMachineNeedsAdmin)
+                {
+                    SetDiagItem("isp_dns", DiagItemState.Error, "нужны права админа",
+                        "В системных переменных Windows остался старый локальный прокси.",
+                        false, "elevate_admin", "Запустить от админа", true);
+                }
+                else if (onlyForeign)
+                {
+                    SetDiagItem("isp_dns", DiagItemState.Warn, "мешает чужой прокси",
+                        "В Windows включён неработающий сторонний прокси — отключите его в параметрах сети Windows.",
+                        false, "", "");
+                }
+                else if (s.WinHttpAutoProxyDisabled && s.UseSmartPacMode)
+                {
+                    SetDiagItem("isp_dns", DiagItemState.Warn, "отключен WinHTTP",
+                        "Служба автонастройки прокси Windows отключена — можно включить безопасный локальный режим.",
+                        true, "fix_winhttp_fallback", "Исправить прокси");
+                }
+                else
+                {
+                    SetDiagItem("isp_dns", DiagItemState.Warn, "мешает старый прокси",
+                        "В Windows остался зависший старый прокси или автоконфиг.",
+                        true, "fix_proxy_env", "Сбросить прокси");
+                }
+            }
+            else
+            {
+                SetDiagItem("isp_dns", DiagItemState.Ok, "Работает", "", false);
+            }
+
+            // 2. hosts
+            if (s.PoisonedHostsCount > 0)
+            {
+                SetDiagItem("hosts", DiagItemState.Error, string.Format("{0} старых записей", s.PoisonedHostsCount),
+                    s.IsAdmin
+                        ? "В системном файле hosts найдены старые адреса AI-сервисов."
+                        : "В системном файле hosts найдены старые адреса AI-сервисов — для очистки нужны права Администратора.",
+                    s.IsAdmin,
+                    s.IsAdmin ? "fix_hosts" : "elevate_admin",
+                    s.IsAdmin ? "Очистить" : "Запустить от админа",
+                    !s.IsAdmin);
+            }
+            else
+            {
+                SetDiagItem("hosts", DiagItemState.Ok, "Чисто", "", false);
+            }
+
+            // 3. conflicts_ports
+            if (s.ProksiFiRunning)
+            {
+                SetDiagItem("conflicts_ports", DiagItemState.Warn, "мешает ProksiFi",
+                    s.IsAdmin ? "Обнаружена программа ProksiFi, блокирующая шлюз." : "Для остановки службы ProksiFi нужны права Администратора.",
+                    s.IsAdmin,
+                    s.IsAdmin ? "fix_conflicts_ports" : "elevate_admin",
+                    s.IsAdmin ? "Остановить ProksiFi" : "Запустить от админа",
+                    !s.IsAdmin);
+            }
+            else if (s.PortRelocationNeeded)
+            {
+                SetDiagItem("conflicts_ports", DiagItemState.Warn, "порт занят системой",
+                    "Стандартный порт шлюза занят Windows — программа автоматически выберет свободный порт.",
+                    true, "fix_conflicts_ports", "Подобрать порт");
+            }
+            else
+            {
+                SetDiagItem("conflicts_ports", DiagItemState.Ok, "Конфликтов нет", "", false);
+            }
+
+            // 4. tun_dpi
+            if (!string.IsNullOrEmpty(s.ForeignDefaultTun))
+            {
+                SetDiagItem("tun_dpi", DiagItemState.Warn, "мешает " + s.ForeignDefaultTun,
+                    "Другой VPN перехватывает трафик. Отключите его или включите безопасный режим без TUN.",
+                    s.OptTunMode,
+                    s.OptTunMode ? "fix_tun_safe_mode" : "",
+                    s.OptTunMode ? "Безопасный режим" : "");
+            }
+            else if (s.OptTunMode && (string.Equals(s.GoTunStatus, "admin_required", StringComparison.OrdinalIgnoreCase) || !s.IsAdmin))
+            {
+                SetDiagItem("tun_dpi", DiagItemState.Warn, "для TUN нужен админ",
+                    "Драйвер TUN работает только от Администратора. Переключите на безопасный режим или перезапуститесь от админа.",
+                    true, "fix_tun_safe_mode", "Безопасный режим", true);
+            }
+            else if (!string.IsNullOrEmpty(s.ExternalDesyncTool))
+            {
+                SetDiagItem("tun_dpi", DiagItemState.Ok, "Совместимо с " + s.ExternalDesyncTool, "", false);
+            }
+            else
+            {
+                SetDiagItem("tun_dpi", DiagItemState.Ok, "Не мешают", "", false);
+            }
+
+            // 5. engine_manifest
+            if (!string.IsNullOrEmpty(s.SslMitmProduct) || s.GoUtlsMitmDetected)
+            {
+                string av = !string.IsNullOrEmpty(s.SslMitmProduct) ? s.SslMitmProduct : s.GoUtlsMitmDetail;
+                SetDiagItem("engine_manifest", DiagItemState.Warn, "перехват антивирусом",
+                    "Антивирус (" + av + ") подменяет сертификаты HTTPS — добавьте исключения по инструкции ниже.",
+                    false, "", "");
+            }
+            else if (s.FirewallBlockedEngine || (s.DirectYaOk && s.TunnelRunning && s.DiagMatrixAvailable && s.DiagMatrixAllTcpZero && s.Pwp5Handshakes == 0))
+            {
+                SetDiagItem("engine_manifest", DiagItemState.Error, "блокирует Брандмауэр",
+                    "Брандмауэр Windows не выпускает защищённое ядро в сеть.",
+                    s.IsAdmin,
+                    s.IsAdmin ? "fix_firewall" : "elevate_admin",
+                    s.IsAdmin ? "Разрешить в Брандмауэре" : "Запустить от админа",
+                    !s.IsAdmin);
+            }
+            else if (s.ClockProbeSucceeded && Math.Abs(s.ClockSkewSec) >= 180L)
+            {
+                SetDiagItem("engine_manifest", DiagItemState.Error, "сбиты часы Windows",
+                    "Системные часы сильно сбиты — обновите дату и время в Windows.",
+                    s.IsAdmin,
+                    s.IsAdmin ? "fix_engine_wake" : "elevate_admin",
+                    s.IsAdmin ? "Синхронизировать" : "Запустить от админа",
+                    !s.IsAdmin);
+            }
+            else if (s.TunnelRunning && !s.UsingGoEngine)
+            {
+                SetDiagItem("engine_manifest", DiagItemState.Warn, "запасной режим",
+                    string.IsNullOrEmpty(s.GoEngineFallbackReason)
+                        ? "Основной модуль uTLS не запустился — работает резервный режим."
+                        : s.GoEngineFallbackReason,
+                    true, "fix_engine_wake", "Восстановить связь");
+            }
+            else if (!s.ManifestLoaded && s.ManifestVersion <= 0)
+            {
+                SetDiagItem("engine_manifest", DiagItemState.Warn, "нет списка узлов",
+                    "Не удалось загрузить резервный список серверов.",
+                    true, "fix_engine_wake", "Обновить узлы");
+            }
+            else
+            {
+                SetDiagItem("engine_manifest", DiagItemState.Ok, s.TunnelRunning ? "Активен" : "Готов", "", false);
+            }
+
+            // 6. license
+            if (s.IsForeignKey)
+            {
+                SetDiagItem("license", DiagItemState.Error, "чужой ключ",
+                    "Вставлен ключ от другого VPN. Переключитесь на бесплатный режим или вставьте ключ PixelTunnel.",
+                    false, "open_key", "Открыть «Ключ»");
+            }
+            else if (!string.IsNullOrEmpty(s.LicenseError))
+            {
+                string up = s.LicenseError.ToUpperInvariant();
+                string shortLbl = up.IndexOf("DEVICE_LIMIT", StringComparison.Ordinal) >= 0
+                    ? "лимит устройств"
+                    : (up.IndexOf("EXPIRED", StringComparison.Ordinal) >= 0 ? "ключ истёк" : "ключ отклонён");
+                SetDiagItem("license", DiagItemState.Error, shortLbl,
+                    "Проверьте ключ или переключитесь на бесплатный режим в разделе «Ключ».",
+                    false, "open_key", "Открыть «Ключ»");
+            }
+            else
+            {
+                string licDetail;
+                if (HasActiveProAccess())
+                {
+                    licDetail = (PixelCoreService.ServerDaysLeft > 0 && PixelCoreService.ServerDaysLeft < 9000)
+                        ? string.Format("PRO · {0} дн.", PixelCoreService.ServerDaysLeft)
+                        : "PRO активен";
+                }
+                else
+                {
+                    licDetail = "Бесплатный доступ";
+                }
+                SetDiagItem("license", DiagItemState.Ok, licDetail, "", false);
+            }
+
+            // 7. channels
+            bool chSup = rootRep.SuppressedCheckIds.Contains("channels");
+            if (chSup)
+            {
+                string why = rootRep.SuppressedReasons.ContainsKey("channels") ? rootRep.SuppressedReasons["channels"] : "следствие основной причины";
+                SetDiagItem("channels", DiagItemState.Warn, "следствие", "", false, "", "", false, true, rootRep.PrimaryCauseId, why);
+            }
+            else if (s.ChannelsAllHealthy)
+            {
+                SetDiagItem("channels", DiagItemState.Ok, "AI и РФ доступны", "", false);
+            }
+            else if (!s.TunnelRunning || !IsLocalPortOpen(_activeHttpPort, 100))
+            {
+                SetDiagItem("channels", DiagItemState.Warn, "туннель выключен",
+                    "Подключение сейчас не запущено — нажмите «Запустить туннель».",
+                    true, "fix_engine_wake", "Запустить туннель");
+            }
+            else if (ctx.ActiveStreamBlockedRestart)
+            {
+                SetDiagItem("channels", DiagItemState.Warn, "идёт активный чат",
+                    "Обнаружен активный запрос в AI — автоматический перезапуск отложен, чтобы не оборвать ответ.",
+                    false, "", "");
+            }
+            else
+            {
+                bool isTspu = string.Equals(s.DiagMatrixClassification, "CF_ONLY_16KB", StringComparison.OrdinalIgnoreCase) ||
+                              string.Equals(s.DiagMatrixClassification, "FOREIGN_ASN_16KB", StringComparison.OrdinalIgnoreCase) ||
+                              string.Equals(s.DiagMatrixClassification, "SNI_ONLY_BLOCK", StringComparison.OrdinalIgnoreCase) ||
+                              string.Equals(s.DiagMatrixClassification, "HYDRA_STALL", StringComparison.OrdinalIgnoreCase);
+                SetDiagItem("channels", DiagItemState.Error,
+                    isTspu ? "ограничение провайдера" : "нет ответа от AI",
+                    "Каналы связи с AI отвечают с перебоями. Нажмите «Восстановить связь».",
+                    true, "fix_engine_wake", "Восстановить связь");
+            }
+
+            // 8. ide_check
+            bool ideSup = rootRep.SuppressedCheckIds.Contains("ide_check");
+            if (ideSup)
+            {
+                string why = rootRep.SuppressedReasons.ContainsKey("ide_check") ? rootRep.SuppressedReasons["ide_check"] : "следствие основной причины";
+                SetDiagItem("ide_check", DiagItemState.Warn, "следствие", "", false, "", "", false, true, rootRep.PrimaryCauseId, why);
+            }
+            else if (string.Equals(s.IdeLogSignal, "validation_required", StringComparison.OrdinalIgnoreCase))
+            {
+                SetDiagItem("ide_check", DiagItemState.Warn, "проверка Google",
+                    "Пройдите подтверждение аккаунта Google на главном экране или перезапустите IDE.",
+                    false, "restart_ide", "Перезапустить IDE");
+            }
+            else if (string.Equals(s.IdeLogSignal, "auth_401", StringComparison.OrdinalIgnoreCase))
+            {
+                SetDiagItem("ide_check", DiagItemState.Warn, "нужен вход в IDE",
+                    "Перезайдите в аккаунт Google внутри Antigravity IDE.",
+                    false, "restart_ide", "Перезапустить IDE");
+            }
+            else if (!s.AgEnvHealthy || s.StaleLsProcess || s.LsNeedsPatch || s.McpServersNeedingHeal > 0 || s.McpStalePort || s.IdeLeakedSockets > 0)
+            {
+                SetDiagItem("ide_check", DiagItemState.Warn, "нужна настройка",
+                    "Параметры редактора или MCP устарели — нажмите «Настроить IDE и MCP».",
+                    true, "fix_ide_mcp", "Настроить IDE и MCP");
+            }
+            else if (s.StaleAgProcess)
+            {
+                SetDiagItem("ide_check", DiagItemState.Warn, "нужен перезапуск IDE",
+                    "Antigravity был открыт до туннеля и обходит шлюз — перезапустите редактор одной кнопкой.",
+                    false, "restart_ide", "Перезапустить IDE");
+            }
+            else if (string.Equals(s.IdeLogSignal, "overload_503_429", StringComparison.OrdinalIgnoreCase))
+            {
+                SetDiagItem("ide_check", DiagItemState.Ok, "Настроено (AI занят)", "", false);
+            }
+            else
+            {
+                SetDiagItem("ide_check", DiagItemState.Ok, "Настроено", "", false);
+            }
+        }
+
+        private List<DiagStepResult> RunDiagRepairAsync(string[] onlyStepIdsOrNullForAll, DiagSessionContext ctx, StringBuilder report)
+        {
+            var results = new List<DiagStepResult>();
+            var filter = onlyStepIdsOrNullForAll != null && onlyStepIdsOrNullForAll.Length > 0
+                ? new HashSet<string>(onlyStepIdsOrNullForAll, StringComparer.OrdinalIgnoreCase)
+                : null;
+            Func<string, bool> shouldRun = delegate(string stepId)
+            {
+                return filter == null || filter.Contains(stepId);
+            };
+
+            DiagSignalSnapshot s = ctx.Snap;
+            int prevHttpPort = _activeHttpPort;
+            bool portRelocated = false;
+            bool anyProxyOrDnsChanged = false;
+
+            // Step 1: fix_proxy_env (touches: isp_dns, ide_check)
+            if (shouldRun("fix_proxy_env"))
+            {
+                var st = new DiagStepResult { StepId = "fix_proxy_env" };
+                st.TouchedCheckIds.Add("isp_dns");
+                st.TouchedCheckIds.Add("ide_check");
+                bool changed = false;
+                bool machineNeedsAdmin = false;
+
+                string clearedDead;
+                if (TryClearDeadSystemProxyInRegistry(180, false, out clearedDead))
+                {
+                    changed = true;
+                    report.AppendLine("  ⚡ [fix_proxy_env] Очищен мёртвый системный прокси: " + clearedDead);
+                }
+
+                try
+                {
+                    using (var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Internet Settings", true))
+                    {
+                        if (key != null)
+                        {
+                            object wpadObj = key.GetValue("AutoConfigURL", null);
+                            string wpadStr = Convert.ToString(wpadObj);
+                            if (wpadObj != null && IsPixelOrLocalAutoConfig(wpadStr) && !IsActivePixelSmartPacUrl(wpadStr))
+                            {
+                                key.DeleteValue("AutoConfigURL", false);
+                                if (Convert.ToInt32(key.GetValue("ProxyEnable", 0)) != 1)
+                                    ApplyWinInetPerConnectionProxy(false, "", "", "");
+                                else
+                                    ApplyWinInetPerConnectionProxy(true, Convert.ToString(key.GetValue("ProxyServer", "")), Convert.ToString(key.GetValue("ProxyOverride", "")), "");
+                                changed = true;
+                                report.AppendLine("  ⚡ [fix_proxy_env] Удалён устаревший AutoConfigURL: " + wpadStr);
+                            }
+
+                            int proxyEn = Convert.ToInt32(key.GetValue("ProxyEnable", 0));
+                            string proxySrv = Convert.ToString(key.GetValue("ProxyServer", ""));
+                            string proxyOvr = Convert.ToString(key.GetValue("ProxyOverride", ""));
+                            if (proxyEn == 1 && !string.IsNullOrEmpty(proxySrv))
+                            {
+                                int pPort = TryExtractLoopbackProxyPort(proxySrv);
+                                if (IsPixelTunnelLocalPort(pPort) && IsLocalPortOpen(pPort, 200))
+                                {
+                                    string effOvr = MergeProxyOverride(proxyOvr, BuildEffectiveProxyOverride());
+                                    if (!string.Equals(proxyOvr, effOvr, StringComparison.Ordinal))
+                                    {
+                                        key.SetValue("ProxyOverride", effOvr, RegistryValueKind.String);
+                                        ApplyWinInetPerConnectionProxy(true, proxySrv, effOvr);
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                catch { }
+
+                if (CleanDeadProxyEnvironmentVariables(out machineNeedsAdmin))
+                {
+                    changed = true;
+                    report.AppendLine("  ⚡ [fix_proxy_env] Удалены зависшие прокси-переменные окружения (User).");
+                }
+                if (machineNeedsAdmin)
+                {
+                    report.AppendLine("  ⚠ [fix_proxy_env] В системных переменных Machine есть мёртвый прокси — требуются права Администратора.");
+                }
+                if (changed)
+                {
+                    RefreshWinInet();
+                    BroadcastEnvironmentChange();
+                    anyProxyOrDnsChanged = true;
+                    ctx.IssuesFixed++;
+                    st.Outcome = RepairOutcome.Fixed;
+                    st.SummaryRu = "Старый прокси и переменные окружения очищены";
+                }
+                else if (machineNeedsAdmin)
+                {
+                    st.Outcome = RepairOutcome.NeedsAdmin;
+                    st.SummaryRu = "Системные переменные Machine требуют прав Администратора";
+                }
+                else
+                {
+                    st.Outcome = RepairOutcome.NoOp;
+                }
+                results.Add(st);
+            }
+
+            // Step 2: fix_winhttp_fallback (touches: isp_dns)
+            if (shouldRun("fix_winhttp_fallback"))
+            {
+                var st = new DiagStepResult { StepId = "fix_winhttp_fallback" };
+                st.TouchedCheckIds.Add("isp_dns");
+                bool needed = s.WinHttpAutoProxyDisabled || ctx.SmartPacProbeFailed;
+                if (needed || filter != null)
+                {
+                    bool fixedSomething = false;
+                    if (s.WinHttpAutoProxyDisabled && IsAdministratorStatic())
+                    {
+                        try
+                        {
+                            using (var p1 = Process.Start(new ProcessStartInfo("sc.exe", "config WinHttpAutoProxySvc start= demand") { CreateNoWindow = true, UseShellExecute = false }))
+                            { if (p1 != null) p1.WaitForExit(1500); }
+                            using (var p2 = Process.Start(new ProcessStartInfo("sc.exe", "start WinHttpAutoProxySvc") { CreateNoWindow = true, UseShellExecute = false }))
+                            { if (p2 != null) p2.WaitForExit(2000); }
+                            if (!IsWinHttpAutoProxyServiceDisabled())
+                            {
+                                fixedSomething = true;
+                                report.AppendLine("  ⚡ [fix_winhttp_fallback] Служба WinHttpAutoProxySvc включена.");
+                            }
+                        }
+                        catch { }
+                    }
+                    if (_isConnected && IsLocalPortOpen(_activeHttpPort, 150))
+                    {
+                        ApplyConnectedProxyPolicy();
+                        fixedSomething = true;
+                        report.AppendLine("  ⚡ [fix_winhttp_fallback] Переключен / синхронизирован системный прокси-режим.");
+                    }
+                    if (fixedSomething)
+                    {
+                        anyProxyOrDnsChanged = true;
+                        ctx.IssuesFixed++;
+                        st.Outcome = RepairOutcome.Fixed;
+                    }
+                }
+                results.Add(st);
+            }
+
+            // Step 3: fix_hosts (touches: hosts, isp_dns)
+            if (shouldRun("fix_hosts"))
+            {
+                var st = new DiagStepResult { StepId = "fix_hosts" };
+                st.TouchedCheckIds.Add("hosts");
+                st.TouchedCheckIds.Add("isp_dns");
+                int pCount, remCount;
+                bool healed;
+                ScanAndHealPoisonedHostsFile(null, true, out pCount, out healed, out remCount);
+                ctx.PoisonedHosts = pCount;
+                ctx.HostsHealed = healed;
+                if (pCount > 0)
+                {
+                    if (healed)
+                    {
+                        FlushWindowsDnsCache();
+                        anyProxyOrDnsChanged = true;
+                        ctx.IssuesFixed++;
+                        st.Outcome = RepairOutcome.Fixed;
+                        st.SummaryRu = string.Format("Очищено записей в hosts: {0}", pCount);
+                        report.AppendLine("  ⚡ [fix_hosts] Записи в hosts закомментированы (бэкап hosts.pixeltunnel.bak) + сброшен DNS.");
+                    }
+                    else
+                    {
+                        st.Outcome = IsAdministratorStatic() ? RepairOutcome.Failed : RepairOutcome.NeedsAdmin;
+                        st.SummaryRu = "Для очистки hosts требуются права Администратора";
+                        report.AppendLine("  ⚠ [fix_hosts] Не удалось записать hosts (нужны права Администратора).");
+                    }
+                }
+                results.Add(st);
+            }
+
+            // Step 4: fix_dns (touches: isp_dns, channels)
+            if (shouldRun("fix_dns"))
+            {
+                var st = new DiagStepResult { StepId = "fix_dns" };
+                st.TouchedCheckIds.Add("isp_dns");
+                st.TouchedCheckIds.Add("channels");
+                if (anyProxyOrDnsChanged || s.DohSinkhole || !s.DirectYaOk || filter != null)
+                {
+                    if (PixelCoreService.DnsFlushResolverCache())
+                    {
+                        report.AppendLine("  ⚡ [fix_dns] Кэш DNS Windows сброшен (DnsFlushResolverCache).");
+                        if (filter != null || s.DohSinkhole)
+                        {
+                            ctx.IssuesFixed++;
+                            st.Outcome = RepairOutcome.Fixed;
+                        }
+                    }
+                }
+                results.Add(st);
+            }
+
+            // Step 5: fix_conflicts_ports (touches: conflicts_ports, isp_dns)
+            if (shouldRun("fix_conflicts_ports"))
+            {
+                var st = new DiagStepResult { StepId = "fix_conflicts_ports" };
+                st.TouchedCheckIds.Add("conflicts_ports");
+                st.TouchedCheckIds.Add("isp_dns");
+                bool hadConflict = s.ProksiFiRunning;
+                if (hadConflict || filter != null)
+                {
+                    var earlyFixed = StopConflictingVpnAndApplyFixes();
+                    for (int ei = 0; ei < earlyFixed.Count; ei++)
+                    {
+                        ctx.IssuesFixed++;
+                        report.AppendLine("  ⚡ [fix_conflicts_ports] " + earlyFixed[ei]);
+                    }
+                    bool stillRunning = IsProcessRunning("ProksiFi") || IsProcessRunning("ProksiFi_Tray") || IsServiceRunning("ProksiFiService");
+                    if (stillRunning)
+                    {
+                        st.Outcome = IsAdministratorStatic() ? RepairOutcome.Failed : RepairOutcome.NeedsAdmin;
+                        report.AppendLine("  ⚠ [fix_conflicts_ports] Служба ProksiFi всё ещё активна (требуются права Администратора).");
+                    }
+                    else if (earlyFixed.Count > 0)
+                    {
+                        st.Outcome = RepairOutcome.Fixed;
+                    }
+                }
+                if (!_isConnected && !PixelCoreService.IsRunning)
+                {
+                    string portMsg = EnsureAvailableLocalPorts();
+                    if (!string.IsNullOrEmpty(portMsg) || prevHttpPort != _activeHttpPort)
+                    {
+                        portRelocated = true;
+                        ctx.IssuesFixed++;
+                        st.Outcome = RepairOutcome.Fixed;
+                        if (!string.IsNullOrEmpty(portMsg)) report.AppendLine("  ⚡ [fix_conflicts_ports] " + portMsg);
+                    }
+                }
+                if (portRelocated && _isConnected)
+                {
+                    st.TouchedCheckIds.Add("ide_check");
+                    string pUrl = string.Format("http://127.0.0.1:{0}", _activeHttpPort);
+                    SetAgLsProxyEnv(pUrl, true);
+                    ApplyConnectedProxyPolicy();
+                    if (PixelCoreService.UsingGoEngine && PixelCoreService.IsRunning)
+                    {
+                        try { PixelCoreService.HealMcpV4Async().GetAwaiter().GetResult(); } catch { }
+                    }
+                }
+                results.Add(st);
+            }
+
+            // Step 6: fix_firewall (touches: engine_manifest, channels)
+            if (shouldRun("fix_firewall"))
+            {
+                var st = new DiagStepResult { StepId = "fix_firewall" };
+                st.TouchedCheckIds.Add("engine_manifest");
+                st.TouchedCheckIds.Add("channels");
+                bool fwNeeded = s.FirewallBlockedEngine ||
+                    (s.DirectYaOk && s.TunnelRunning && s.DiagMatrixAvailable && s.DiagMatrixAllTcpZero && s.Pwp5Handshakes == 0) ||
+                    (filter != null);
+                if (fwNeeded)
+                {
+                    string fwDetail;
+                    bool fwAdmin;
+                    bool fwOk = PixelCoreService.EnsureWindowsFirewallAllowRule(out fwDetail, out fwAdmin);
+                    if (fwOk)
+                    {
+                        ctx.IssuesFixed++;
+                        st.Outcome = RepairOutcome.Fixed;
+                        report.AppendLine("  ⚡ [fix_firewall] " + fwDetail);
+                    }
+                    else
+                    {
+                        st.Outcome = fwAdmin ? RepairOutcome.NeedsAdmin : RepairOutcome.Failed;
+                        report.AppendLine("  ⚠ [fix_firewall] " + fwDetail);
+                    }
+                }
+                results.Add(st);
+            }
+
+            // Step 7: fix_tun_safe_mode (touches: tun_dpi)
+            if (shouldRun("fix_tun_safe_mode"))
+            {
+                var st = new DiagStepResult { StepId = "fix_tun_safe_mode" };
+                st.TouchedCheckIds.Add("tun_dpi");
+                bool needSafe = (!string.IsNullOrEmpty(s.ForeignDefaultTun) && _optTunMode) ||
+                                (_optTunMode && (!IsAdministratorStatic() || string.Equals(s.GoTunStatus, "admin_required", StringComparison.OrdinalIgnoreCase))) ||
+                                (filter != null && _optTunMode);
+                if (needSafe)
+                {
+                    _preferSafeProxyMode = true;
+                    _optTunMode = false;
+                    RunOnUiThreadSync(delegate
+                    {
+                        SyncRoutesFromOptions(false);
+                        SaveCurrentState();
+                    });
+                    if (PixelCoreService.UsingGoEngine && PixelCoreService.IsRunning)
+                    {
+                        try
+                        {
+                            string prx, dir, eds;
+                            ReadCustomRulesConfig(out prx, out dir, out eds);
+                            PixelCoreService.ReloadRulesV4Async(BuildReloadRulesJsonPayload(prx, dir)).GetAwaiter().GetResult();
+                        }
+                        catch { }
+                    }
+                    ctx.IssuesFixed++;
+                    st.Outcome = RepairOutcome.Fixed;
+                    st.SummaryRu = "Включён безопасный режим без TUN";
+                    report.AppendLine(string.Format("  ⚡ [fix_tun_safe_mode] Включён безопасный локальный шлюз :{0} (состояние сохранено).", _activeHttpPort));
+                }
+                results.Add(st);
+            }
+
+            // Step 8: fix_engine_wake (touches: engine_manifest, channels) — MUST guard IsAiStreamActivelyFlowing()
+            if (shouldRun("fix_engine_wake"))
+            {
+                var st = new DiagStepResult { StepId = "fix_engine_wake" };
+                st.TouchedCheckIds.Add("engine_manifest");
+                st.TouchedCheckIds.Add("channels");
+
+                if (!s.ManifestLoaded || filter != null)
+                {
+                    bool remoteSynced = PixelCoreService.EnsureManifestLoadedForConfig(4500, true);
+                    if (remoteSynced)
+                    {
+                        ctx.IssuesFixed++;
+                        st.Outcome = RepairOutcome.Fixed;
+                        report.AppendLine(string.Format("  ⚡ [fix_engine_wake] Манифест узлов синхронизирован (v{0}, {1}).", PixelCoreService.ManifestVersion, PixelCoreService.ManifestSource));
+                    }
+                }
+
+                if (s.ClockProbeSucceeded && Math.Abs(s.ClockSkewSec) >= 180L && IsAdministratorStatic())
+                {
+                    try
+                    {
+                        using (var w32 = Process.Start(new ProcessStartInfo("w32tm.exe", "/resync /force") { CreateNoWindow = true, UseShellExecute = false }))
+                        { if (w32 != null) w32.WaitForExit(4000); }
+                        long newDrift;
+                        string newSrc;
+                        if (PixelCoreService.ProbeAndSyncClockOffset(out newDrift, out newSrc))
+                        {
+                            s.ClockSkewSec = newDrift;
+                            ctx.IssuesFixed++;
+                            st.Outcome = RepairOutcome.Fixed;
+                            report.AppendLine(string.Format("  ⚡ [fix_engine_wake] Выполнена синхронизация часов Windows (w32tm): сдвиг {0:+#;-#;0} сек.", newDrift));
+                        }
+                    }
+                    catch { }
+                }
+
+                bool keyBlocked = ctx.ForeignKey || !string.IsNullOrEmpty(PixelCoreService.LastLicenseError);
+                bool portOpen = IsLocalPortOpen(_activeHttpPort, 200);
+                bool coreAlive = PixelCoreService.IsRunning;
+                bool needChannelFix = !keyBlocked && ctx.Node != null && !string.IsNullOrEmpty(ctx.Node.Server) &&
+                    (!portOpen || !coreAlive || !s.ChannelsAllHealthy || !PixelCoreService.UsingGoEngine || filter != null);
+
+                if (needChannelFix)
+                {
+                    string proxyUrl = string.Format("http://127.0.0.1:{0}", _activeHttpPort);
+                    bool wokeOk = false;
+                    if (coreAlive && portOpen && PixelCoreService.UsingGoEngine && IsControlStatusConnected())
+                    {
+                        report.AppendLine("  ↻ [fix_engine_wake] Пробуем Instant Wake канала...");
+                        try
+                        {
+                            PixelCoreService.TriggerInstantWakeAsync("diag_autofix").GetAwaiter().GetResult();
+                            ProbeAllDiagChannels(proxyUrl, 6, out ctx.AgCode, out ctx.GemCode, out ctx.AiStudioCode, out ctx.OAuthCode, out ctx.YaCode, out ctx.YtCode, out ctx.DcCode);
+                            wokeOk = IsHttpCodeHealthy(ctx.AgCode) && IsHttpCodeHealthy(ctx.GemCode) && IsHttpCodeHealthy(ctx.AiStudioCode) && IsHttpCodeHealthy(ctx.OAuthCode) &&
+                                     (!_optDiscordYt || (IsHttpCodeHealthy(ctx.YtCode) && IsHttpCodeHealthy(ctx.DcCode)));
+                            if (wokeOk)
+                            {
+                                ctx.IssuesFixed++;
+                                st.Outcome = RepairOutcome.Fixed;
+                                report.AppendLine("  ⚡ [fix_engine_wake] Instant Wake восстановил каналы без перезапуска ядра.");
+                            }
+                        }
+                        catch { }
+                    }
+
+                    if (!wokeOk)
+                    {
+                        if (coreAlive && portOpen && IsAiStreamActivelyFlowing())
+                        {
+                            ctx.ActiveStreamBlockedRestart = true;
+                            st.Outcome = RepairOutcome.SkippedActiveStream;
+                            report.AppendLine("  ⚠ [ЗАЩИТА ПОТОКА] Обнаружен активный AI-поток — перезапуск ядра пропущен, чтобы не оборвать сессию.");
+                        }
+                        else
+                        {
+                            report.AppendLine("  ↻ [fix_engine_wake] Запускаем/перезапускаем локальный шлюз в безопасном режиме...");
+                            PixelCoreService.StopService();
+                            Thread.Sleep(200);
+
+                            _preferSafeProxyMode = true;
+                            _activeNode = ctx.Node;
+                            string healedCfg = BuildSingBoxConfig(ctx.Node, _optAntigravity, _optCursorAi, _optDiscordYt, _optSocialWeb, false);
+                            ApplyAndStartCoreConfig(healedCfg);
+
+                            for (int i = 0; i < 80; i++)
+                            {
+                                if (!string.IsNullOrEmpty(PixelCoreService.LastLicenseError)) break;
+                                if (IsLocalPortOpen(_activeHttpPort, 150)) break;
+                                if (!PixelCoreService.IsRunning) break;
+                                Thread.Sleep(100);
+                            }
+
+                            if (string.IsNullOrEmpty(PixelCoreService.LastLicenseError) && IsLocalPortOpen(_activeHttpPort, 200))
+                            {
+                                ProbeAllDiagChannels(proxyUrl, 10, out ctx.AgCode, out ctx.GemCode, out ctx.AiStudioCode, out ctx.OAuthCode, out ctx.YaCode, out ctx.YtCode, out ctx.DcCode);
+                            }
+                            try { PixelCoreService.SyncGoTelemetryAsync().GetAwaiter().GetResult(); } catch { }
+
+                            if (string.IsNullOrEmpty(PixelCoreService.LastLicenseError) &&
+                                (!IsHttpCodeHealthy(ctx.AgCode) || !IsHttpCodeHealthy(ctx.GemCode) || !IsHttpCodeHealthy(ctx.OAuthCode)))
+                            {
+                                report.AppendLine("  ↻ [fix_engine_wake] Повторная балансировка маршрута...");
+                                PixelCoreService.StopService();
+                                Thread.Sleep(150);
+                                string retryCfg = BuildSingBoxConfig(ctx.Node, _optAntigravity, _optCursorAi, _optDiscordYt, _optSocialWeb, false);
+                                ApplyAndStartCoreConfig(retryCfg);
+                                for (int i = 0; i < 80; i++)
+                                {
+                                    if (!string.IsNullOrEmpty(PixelCoreService.LastLicenseError)) break;
+                                    if (IsLocalPortOpen(_activeHttpPort, 150)) break;
+                                    if (!PixelCoreService.IsRunning) break;
+                                    Thread.Sleep(100);
+                                }
+                                if (string.IsNullOrEmpty(PixelCoreService.LastLicenseError) && IsLocalPortOpen(_activeHttpPort, 200))
+                                {
+                                    ProbeAllDiagChannels(proxyUrl, 10, out ctx.AgCode, out ctx.GemCode, out ctx.AiStudioCode, out ctx.OAuthCode, out ctx.YaCode, out ctx.YtCode, out ctx.DcCode);
+                                }
+                                try { PixelCoreService.SyncGoTelemetryAsync().GetAwaiter().GetResult(); } catch { }
+                            }
+
+                            bool anyAiUp = IsHttpCodeHealthy(ctx.AgCode) || IsHttpCodeHealthy(ctx.GemCode);
+                            if (anyAiUp && string.IsNullOrEmpty(PixelCoreService.LastLicenseError))
+                            {
+                                ApplyConnectedProxyPolicy();
+                                FlushWindowsDnsCache();
+                                ctx.IssuesFixed++;
+                                st.Outcome = RepairOutcome.Fixed;
+                                RunOnUiThreadSync(delegate
+                                {
+                                    _isConnected = true;
+                                    _consecutivePortCheckFailures = 0;
+                                    _connState = TunnelState.Online;
+                                    _statusHasCustomMessage = false;
+                                    if (_tunnelConnectedUtc == DateTime.MinValue) _tunnelConnectedUtc = DateTime.UtcNow;
+                                    _lastTunnelConnectedUtc = _tunnelConnectedUtc;
+                                    _currentPing = PixelCoreService.LivePingMs > 0 ? PixelCoreService.LivePingMs : PixelCoreService.ActiveNodeLatencyMs;
+                                    ResetButtonState(true);
+                                    UpdateLicenseHintFromServer();
+                                });
+                            }
+                            else
+                            {
+                                ctx.LicErrSummary = PixelCoreService.LastLicenseError ?? "";
+                                ctx.GoReason = !string.IsNullOrEmpty(PixelCoreService.LastConnectError) ? PixelCoreService.LastConnectError : PixelCoreService.GoEngineFallbackReason;
+                                StopTunnelProcess(false);
+                                st.Outcome = RepairOutcome.Failed;
+                                report.AppendLine("  ✗ [fix_engine_wake] Зарубежный узел не пропускает трафик — прокси отключён для защиты прямого интернета.");
+                                RunOnUiThreadSync(delegate
+                                {
+                                    ResetButtonState(false);
+                                    ApplyLicenseErrorToUi(ctx.LicErrSummary);
+                                });
+                            }
+                        }
+                    }
+                }
+                results.Add(st);
+            }
+
+            // Step 9: fix_ide_mcp (touches: ide_check) — NEVER auto-kills Antigravity.exe!
+            if (shouldRun("fix_ide_mcp"))
+            {
+                var st = new DiagStepResult { StepId = "fix_ide_mcp" };
+                st.TouchedCheckIds.Add("ide_check");
+                bool ideTouched = false;
+                bool tunnelAlive = PixelCoreService.IsRunning && IsLocalPortOpen(_activeHttpPort, 150);
+
+                if (tunnelAlive && PixelCoreService.UsingGoEngine)
+                {
+                    try
+                    {
+                        string mcpHealRes = PixelCoreService.HealMcpV4Async().GetAwaiter().GetResult();
+                        if (!string.IsNullOrEmpty(mcpHealRes))
+                        {
+                            var mcpObj = MiniJson.Deserialize(mcpHealRes) as Dictionary<string, object>;
+                            var repObj = mcpObj != null ? MiniJson.GetDict(mcpObj, "report") : null;
+                            var updList = repObj != null ? MiniJson.GetStrList(repObj, "updated_files") : null;
+                            if (updList != null && updList.Count > 0)
+                            {
+                                ideTouched = true;
+                                ctx.IssuesFixed++;
+                                report.AppendLine("  ⚡ [fix_ide_mcp] Обновлены MCP конфиги: " + string.Join(", ", updList.ToArray()));
+                            }
+                        }
+                    }
+                    catch { }
+
+                    if (s.LsNeedsPatch)
+                    {
+                        try
+                        {
+                            PixelCoreService.PatchTiersV4Async(false).GetAwaiter().GetResult();
+                        }
+                        catch { }
+                    }
+                }
+
+                List<string> pLogs;
+                bool anyPatchedNow;
+                ctx.LsPatched = PatchAntigravitySanctionsAndProxy(out pLogs, false, out anyPatchedNow);
+                for (int i = 0; i < pLogs.Count; i++) report.AppendLine(pLogs[i]);
+                if (anyPatchedNow)
+                {
+                    ideTouched = true;
+                    ctx.IssuesFixed++;
+                }
+
+                if (_optAntigravity && tunnelAlive)
+                {
+                    bool agEnvLive;
+                    int agEnvPort;
+                    string curEnv = GetCurrentAgLsProxyState(out agEnvLive, out agEnvPort);
+                    if (string.IsNullOrEmpty(curEnv) || !agEnvLive || portRelocated)
+                    {
+                        string pUrl = string.Format("http://127.0.0.1:{0}", _activeHttpPort);
+                        SetAgLsProxyEnv(pUrl, true);
+                        PurgeGlobalCliProxyEnvVars();
+                        BroadcastEnvironmentChange();
+                        ideTouched = true;
+                        ctx.IssuesFixed++;
+                        report.AppendLine("  ⚡ [fix_ide_mcp] Обновлена переменная AG_LS_PROXY -> " + pUrl);
+                    }
+                }
+
+                var aiFixedList = HealAiEditorsAndServices(tunnelAlive, false, _optAntigravity, _optCursorAi, _optDiscordYt, _optSocialWeb, false);
+                for (int i = 0; i < aiFixedList.Count; i++)
+                {
+                    ideTouched = true;
+                    ctx.IssuesFixed++;
+                    report.AppendLine("  ⚡ [fix_ide_mcp] " + aiFixedList[i]);
+                }
+
+                if ((ctx.StaleLsCount > 0 || ctx.HasRouteOrTimeoutBanner || anyPatchedNow))
+                {
+                    if (!IsAiStreamActivelyFlowing())
+                    {
+                        int restarted = RestartStaleLanguageServers(GetAntigravityStateCutoffUtc());
+                        if (ctx.HasRouteOrTimeoutBanner && restarted == 0)
+                        {
+                            foreach (var lsName in new[] { "language_server", "language_server_windows_x64" })
+                            {
+                                Process[] lsProcs = GetProcessesByNameSafe(lsName);
+                                try { foreach (var p in lsProcs) { try { p.Kill(); restarted++; } catch { } } }
+                                finally { DisposeProcessArray(lsProcs); }
+                            }
+                        }
+                        if (restarted > 0)
+                        {
+                            ideTouched = true;
+                            ctx.IssuesFixed++;
+                            report.AppendLine(string.Format("  ⚡ [fix_ide_mcp] Перезапущено процессов language_server: {0}.", restarted));
+                        }
+                    }
+                    else
+                    {
+                        if (st.Outcome == RepairOutcome.NoOp) st.Outcome = RepairOutcome.SkippedActiveStream;
+                        report.AppendLine("  ⚠ [ЗАЩИТА ПОТОКА] Перезапуск language_server пропущен, так как идёт активный AI-поток.");
+                    }
+                }
+
+                if (ideTouched && st.Outcome == RepairOutcome.NoOp) st.Outcome = RepairOutcome.Fixed;
+                results.Add(st);
+            }
+
+            return results;
+        }
+
+        private void RunSurgicalDiagReverify(DiagSessionContext ctx, List<DiagStepResult> stepResults, StringBuilder report)
+        {
+            var touched = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            bool anyInfraStep = false;
+            for (int i = 0; i < stepResults.Count; i++)
+            {
+                var r = stepResults[i];
+                if (r.Outcome == RepairOutcome.NoOp) continue;
+                for (int t = 0; t < r.TouchedCheckIds.Count; t++) touched.Add(r.TouchedCheckIds[t]);
+                if (!string.Equals(r.StepId, "fix_ide_mcp", StringComparison.Ordinal)) anyInfraStep = true;
+            }
+            if (anyInfraStep) touched.Add("channels");
+            if (touched.Count == 0) return;
+
+            report.AppendLine("\r\n[Пост-проверка затронутых узлов: " + string.Join(", ", new List<string>(touched).ToArray()) + "]");
+            if (PixelCoreService.UsingGoEngine && PixelCoreService.IsRunning &&
+                (touched.Contains("ide_check") || touched.Contains("isp_dns") || touched.Contains("hosts") || touched.Contains("engine_manifest") || touched.Contains("channels")))
+            {
+                try { _lastDiagXrayFast = DiagSiteTestParser.ParseXrayFastJson(PixelCoreService.RunXrayFastV4JsonAsync().GetAwaiter().GetResult()); } catch { }
+                if (_lastDiagXrayFast != null && _lastDiagXrayFast.Available)
+                {
+                    ctx.Snap.DohAvailable = _lastDiagXrayFast.DohOk;
+                    ctx.Snap.DohSinkhole = _lastDiagXrayFast.DnsSinkhole;
+                    ctx.Snap.GoUtlsMitmDetected = _lastDiagXrayFast.UtlsMitmDetected;
+                    ctx.Snap.GoUtlsMitmDetail = _lastDiagXrayFast.UtlsMitmIssuer ?? "";
+                    ctx.Snap.IdeLeakedSockets = _lastDiagXrayFast.LeakedSocketsCount;
+                }
+            }
+            if (touched.Contains("isp_dns")) CollectCheckIspAndProxyReadOnly(ctx, report);
+            if (touched.Contains("hosts")) CollectCheckHostsReadOnly(ctx, report);
+            if (touched.Contains("conflicts_ports")) CollectCheckConflictsPortsReadOnly(ctx, report);
+            if (touched.Contains("tun_dpi")) CollectCheckTunDpiReadOnly(ctx, report);
+            if (touched.Contains("engine_manifest")) CollectCheckEngineClockMitmFirewallReadOnly(ctx, report);
+            if (touched.Contains("channels"))
+            {
+                if (PixelCoreService.UsingGoEngine && PixelCoreService.IsRunning)
+                {
+                    try { PixelCoreService.SyncGoTelemetryAsync().GetAwaiter().GetResult(); } catch { }
+                    try { _lastDiagMatrix = PixelCoreService.QueryDiagMatrixAsync().GetAwaiter().GetResult(); } catch { }
+                    _lastDiagPwp5 = PixelCoreService.GetLatestPwp5DiagSnapshot();
+                }
+                CollectCheckChannelsReadOnly(ctx, report);
+            }
+            if (touched.Contains("ide_check"))
+            {
+                if (PixelCoreService.UsingGoEngine && PixelCoreService.IsRunning)
+                {
+                    try { _lastDiagMcp = DiagSiteTestParser.ParseMcpInspectJson(PixelCoreService.InspectMcpV4Async().GetAwaiter().GetResult()); } catch { }
+                    try { _lastDiagTiers = DiagSiteTestParser.ParseTiersInspectJson(PixelCoreService.InspectTiersV4Async().GetAwaiter().GetResult()); } catch { }
+                }
+                CollectCheckIdeAndMcpReadOnly(ctx, report, true);
+            }
+        }
+
+        private async void RunSingleDiagQuickFixAsync(string[] stepIds)
+        {
+            if (_isDiagRunning || _diagFixing || stepIds == null || stepIds.Length == 0) return;
+            _isDiagRunning = true;
+            _diagFixing = true;
+            _diagFixActionNotice = "";
+            _diagFixSummaryPill = "";
+
+            RunOnUiThread(delegate { RefreshDiagModalIfOpen(); });
+
+            try
+            {
+                await Task.Run(() =>
+                {
+                    var report = new StringBuilder();
+                    var ctx = _lastDiagSnapshot != null
+                        ? new DiagSessionContext { Snap = _lastDiagSnapshot }
+                        : new DiagSessionContext();
+                    ctx.Snap.IsAdmin = IsAdministratorStatic();
+                    ctx.Snap.OptAntigravity = _optAntigravity;
+                    ctx.Snap.OptMcpTerminal = _optMcpTerminal;
+                    ctx.Snap.OptMedia = _optDiscordYt;
+                    ctx.Snap.OptSocialWeb = _optSocialWeb;
+                    ctx.Snap.OptTunMode = _optTunMode;
+                    ctx.Snap.UseSmartPacMode = _useSmartPacMode;
+                    string dummyForeign;
+                    string rawKey = ReadCurrentKeyReadOnly();
+                    ctx.ForeignKey = IsForeignIncompatibleVpnKey(rawKey, out dummyForeign);
+                    ctx.Node = ctx.ForeignKey ? null : (ParseVlessUri(rawKey) ?? ParseVlessUri(GetFreeModeSentinelUri()));
+
+                    List<DiagStepResult> stepResults = RunDiagRepairAsync(stepIds, ctx, report);
+                    RunSurgicalDiagReverify(ctx, stepResults, report);
+
+                    DiagRootCauseReport rootRep = DiagCausalityEngine.Evaluate(ctx.Snap);
+                    _lastDiagSnapshot = ctx.Snap;
+                    _lastDiagRootReport = rootRep;
+                    ApplyCausalityReportToDiagItems(ctx, rootRep);
+
+                    int manualRemain = CountRemainingManualOrFailedChecks(rootRep);
+                    _diagFixSummaryPill = string.Format("Готово: исправлено {0} · Осталось вручную: {1}", ctx.IssuesFixed, manualRemain);
+                    if (!string.IsNullOrEmpty(_lastDiagReport))
+                        _lastDiagReport = _lastDiagReport + "\r\n\r\n" + report.ToString();
+                });
+            }
+            catch { }
+            finally
+            {
+                _isDiagRunning = false;
+                _diagFixing = false;
+            }
+
+            RunOnUiThread(delegate
+            {
+                RefreshAiTelemetryBanner();
+                CheckAntigravityPreTunnelState();
+                RefreshDiagModalIfOpen();
+            });
+        }
+
+        private int CountRemainingManualOrFailedChecks(DiagRootCauseReport rootRep)
+        {
+            int rem = 0;
+            for (int i = 0; i < _diagItems.Count; i++)
+            {
+                var it = _diagItems[i];
+                if (!it.IsSuppressedByRootCause && (it.State == DiagItemState.Warn || it.State == DiagItemState.Error))
+                    rem++;
+            }
+            if (rem == 0 && rootRep != null && rootRep.Severity != DiagSeverity.Ok) rem = 1;
+            return rem;
+        }
+
         private async void RunSmartDiagnosticsAsync(bool autoFix, bool isAutoDiagCli = false)
         {
             if (_isDiagRunning) return;
@@ -10611,25 +14696,18 @@ namespace PixelTunnel
             _diagFixing = autoFix;
             _lastDiagMatrix = null;
             _lastDiagPwp5 = null;
+            if (!autoFix) _diagFixSummaryPill = "";
 
-            int issuesFound = 0;
-            int issuesFixed = 0;
             var report = new StringBuilder();
-
-            int diagPoisonedHosts = 0;
-            bool diagHostsHealed = false;
-            string diagSslMitm = "";
-            string diagNodeMatrix = "";
-            string diagAgCode = "000";
-            string diagGemCode = "000";
-            string diagOAuthCode = "000";
-            string diagYaCode = "000";
-            string diagThirdPartyTun = "";
-            bool diagLsPatched = false;
-            string diagGoReason = "";
-            string diagLicErrSummary = "";
-            bool diagForeignKey = false;
-            string diagForeignReason = "";
+            var ctx = new DiagSessionContext();
+            ctx.Snap.IsAdmin = IsAdministratorStatic();
+            ctx.Snap.IsProAccess = HasActiveProAccess();
+            ctx.Snap.OptAntigravity = _optAntigravity;
+            ctx.Snap.OptMcpTerminal = _optMcpTerminal;
+            ctx.Snap.OptMedia = _optDiscordYt;
+            ctx.Snap.OptSocialWeb = _optSocialWeb;
+            ctx.Snap.OptTunMode = _optTunMode;
+            ctx.Snap.UseSmartPacMode = _useSmartPacMode;
 
             try
             {
@@ -10641,10 +14719,7 @@ namespace PixelTunnel
                         {
                             InitPendingDiagItems();
                         }
-                        if (_activeModalKind == "diag")
-                        {
-                            BuildDiagModalContent(false);
-                        }
+                        RefreshDiagModalIfOpen();
                     }
                 });
 
@@ -10653,1174 +14728,120 @@ namespace PixelTunnel
                     var sw = Stopwatch.StartNew();
                     report.AppendLine("╔══ ДИАГНОСТИКА И АВТО-ДОКТОР PIXELTUNNEL ══╗");
 
-                // ----------------------------------------------------------------
-                // 1. CHECK DIRECT ISP INTERNET, WININET PROXY & POISONED HOSTS FILE
-                // ----------------------------------------------------------------
-                SetDiagItem("isp_dns", DiagItemState.Running, "проверка", "", false, "");
-                report.AppendLine("\r\n[1/9] Прямой интернет РФ и проверка системного прокси WinInet:");
-                int dnsPing = MeasureTcpPing("77.88.8.8", 53);
-                string yaDirect = RunHttpProbe("https://ya.ru", "", 3);
-                diagYaCode = yaDirect;
-                bool ispHealthy = IsHttpCodeHealthy(yaDirect) || dnsPing > 0;
-                if (ispHealthy)
-                {
-                    report.AppendLine(string.Format("  ✓ [OK] Прямой канал работает (ya.ru: HTTP {0}, DNS 77.88.8.8: {1} мс)", yaDirect, dnsPing > 0 ? dnsPing.ToString() : "OK"));
-                }
-                else
-                {
-                    issuesFound++;
-                    report.AppendLine("  ✗ [ПРОБЛЕМА] Прямой выход в интернет заблокирован или недоступен!");
+                    // 1. ISP & WinInet & Proxy Env (Read-Only Collect)
+                    SetDiagItem("isp_dns", DiagItemState.Running, "проверка", "", false);
+                    report.AppendLine("\r\n[1/9] Прямой интернет РФ и проверка системного прокси WinInet:");
+                    CollectCheckIspAndProxyReadOnly(ctx, report);
+
+                    // 2. Hosts (Read-Only Collect)
+                    SetDiagItem("hosts", DiagItemState.Running, "проверка", "", false);
+                    CollectCheckHostsReadOnly(ctx, report);
+
+                    // 3. Conflicts & Ports (Read-Only Collect)
+                    SetDiagItem("conflicts_ports", DiagItemState.Running, "проверка", "", false);
+                    report.AppendLine("\r\n[2/9] Проверка конфликтов служб ProksiFi и локальных портов:");
+                    CollectCheckConflictsPortsReadOnly(ctx, report);
+
+                    // 4. TUN & DPI (Read-Only Collect)
+                    SetDiagItem("tun_dpi", DiagItemState.Running, "проверка", "", false);
+                    CollectCheckTunDpiReadOnly(ctx, report);
+
+                    // 5. Engine, Manifest, Clock, SSL-MITM & Firewall (Read-Only Collect)
+                    SetDiagItem("engine_manifest", DiagItemState.Running, "проверка", "", false);
+                    report.AppendLine("\r\n[3/9] Проверка ядра Go uTLS / Fallback, манифеста, часов и SSL:");
+                    CollectCheckEngineClockMitmFirewallReadOnly(ctx, report);
+
+                    // 6. License, Node Benchmark & Go X-Ray/MCP/Tiers (Read-Only Collect)
+                    SetDiagItem("license", DiagItemState.Running, "проверка", "", false);
+                    report.AppendLine("\r\n[4/9] Матрица узлов, X-Ray Fast и проверка лицензии:");
+                    CollectGoV4AndLicenseReadOnly(ctx, report);
+                    if (!isAutoDiagCli) RefreshDiagModalIfOpen();
+
+                    // 7. Channels (Read-Only Collect)
+                    SetDiagItem("channels", DiagItemState.Running, "проверка", "", false);
+                    report.AppendLine("\r\n[5/9] Сквозной тест каналов (CloudCode + Gemini + AI Studio + OAuth2 + РФ):");
+                    CollectCheckChannelsReadOnly(ctx, report);
+
+                    // 8. IDE, AG_LS_PROXY, MCP & LS Logs (Read-Only Collect)
+                    SetDiagItem("ide_check", DiagItemState.Running, "проверка", "", false);
+                    report.AppendLine("\r\n[6/9] Antigravity IDE, AG_LS_PROXY, MCP и логи:");
+                    CollectCheckIdeAndMcpReadOnly(ctx, report, autoFix);
+
+                    // Phase 2: Causality Evaluation
+                    DiagRootCauseReport rootRep = DiagCausalityEngine.Evaluate(ctx.Snap);
+
                     if (autoFix)
                     {
-                        bool liveTunnelProtected = false;
-                        if (IsControlStatusConnected() && IsLocalPortOpen(_activeHttpPort, 150))
-                        {
-                            string pUrl = string.Format("http://127.0.0.1:{0}", _activeHttpPort);
-                            string probeAg = RunHttpProbe("https://daily-cloudcode-pa.googleapis.com", pUrl, 4);
-                            string probeGem = RunHttpProbe("https://gemini.google.com", pUrl, 4);
-                            if (IsHttpCodeHealthy(probeAg) || IsHttpCodeHealthy(probeGem))
-                            {
-                                liveTunnelProtected = true;
-                            }
-                        }
-
-                        if (liveTunnelProtected)
-                        {
-                            FlushWindowsDnsCache();
-                            report.AppendLine("  ℹ [СОХРАНЁН ТУННЕЛЬ] Ядро активно и пропускает AI-трафик — сбой прямого канала РФ не затронул туннель.");
-                        }
-                        else
-                        {
-                            string clearedDead;
-                            TryClearDeadSystemProxyInRegistry(180, false, out clearedDead);
-                            CleanDeadProxyEnvironmentVariables();
-                            FlushWindowsDnsCache();
-                            Thread.Sleep(300);
-                            yaDirect = RunHttpProbe("https://ya.ru", "", 3);
-                            diagYaCode = yaDirect;
-                            if (IsHttpCodeHealthy(yaDirect))
-                            {
-                                ispHealthy = true;
-                                issuesFixed++;
-                                report.AppendLine("  ⚡ [АВТО-ФИКС] Сброшены мёртвые прокси PixelTunnel и DNS-кэш -> Прямой интернет восстановлен (HTTP " + yaDirect + ")!");
-                            }
-                            else
-                            {
-                                report.AppendLine("  💡 [СОВЕТ] Проверьте Wi-Fi/кабель провайдера или отключите сторонний фаервол.");
-                            }
-                        }
-                    }
-                }
-
-                bool winInetIssue = false;
-                bool winInetFixed = false;
-                string winInetRec = "";
-                try
-                {
-                    using (var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Internet Settings", true))
-                    {
-                        if (key != null)
-                        {
-                            object wpadObj = key.GetValue("AutoConfigURL", null);
-                            string wpadStr = Convert.ToString(wpadObj);
-                            if (wpadObj != null && IsActivePixelSmartPacUrl(wpadStr))
-                            {
-                                report.AppendLine("  ✓ [OK] Smart PAC активен (" + wpadStr + ")");
-                            }
-                            else if (wpadObj != null && IsPixelOrLocalAutoConfig(wpadStr))
-                            {
-                                issuesFound++;
-                                winInetIssue = true;
-                                report.AppendLine("  ✗ [ПРОБЛЕМА] Обнаружен устаревший WPAD/PAC AutoConfigURL: " + wpadStr);
-                                if (autoFix)
-                                {
-                                    key.DeleteValue("AutoConfigURL", false);
-                                    RefreshWinInet();
-                                    issuesFixed++;
-                                    winInetFixed = true;
-                                    report.AppendLine("  ⚡ [АВТО-ФИКС] Устаревший AutoConfigURL удалён из реестра.");
-                                }
-                                else
-                                {
-                                    winInetRec = "Обнаружен зависший PAC/WPAD AutoConfigURL — нажмите «Починить автоматически» для сброса.";
-                                }
-                            }
-
-                            int proxyEn = Convert.ToInt32(key.GetValue("ProxyEnable", 0));
-                            string proxySrv = Convert.ToString(key.GetValue("ProxyServer", ""));
-                            string proxyOvr = Convert.ToString(key.GetValue("ProxyOverride", ""));
-
-                            if (proxyEn == 1 && !string.IsNullOrEmpty(proxySrv))
-                            {
-                                int pPort = TryExtractLoopbackProxyPort(proxySrv);
-                                bool isOurPort = IsPixelTunnelLocalPort(pPort);
-                                bool portAlive = pPort > 0 && IsLocalPortOpen(pPort, 200);
-                                bool foreign7890Blocked = false;
-                                if (portAlive && pPort == 7890 && !isOurPort)
-                                {
-                                    bool upstreamOk = ProbeLocalProxyUpstreamHealthy(7890, 1800);
-                                    UpdateForeign7890DeadState(!upstreamOk);
-                                    foreign7890Blocked = !upstreamOk;
-                                }
-
-                                if (isOurPort && !portAlive)
-                                {
-                                    issuesFound++;
-                                    winInetIssue = true;
-                                    report.AppendLine(string.Format("  ✗ [МЁРТВЫЙ ШЛЮЗ] Системный прокси включён ({0}), но порт {1} не отвечает!", proxySrv, pPort));
-                                    if (autoFix)
-                                    {
-                                        key.SetValue("ProxyEnable", 0, RegistryValueKind.DWord);
-                                        ApplyWinInetPerConnectionProxy(false, "", "");
-                                        FlushWindowsDnsCache();
-                                        issuesFixed++;
-                                        winInetFixed = true;
-                                        report.AppendLine("  ⚡ [АВТО-ФИКС] Мёртвый системный прокси PixelTunnel отключён -> Браузеры разблокированы!");
-                                    }
-                                    else
-                                    {
-                                        winInetRec = string.Format("Включён мёртвый системный прокси {0} — нажмите «Починить автоматически».", proxySrv);
-                                    }
-                                }
-                                else if (!isOurPort && !portAlive)
-                                {
-                                    issuesFound++;
-                                    winInetIssue = true;
-                                    report.AppendLine(string.Format("  ⚠ [СТОРОННИЙ ПРОКСИ] Включён сторонний системный прокси {0}, порт не отвечает.", proxySrv));
-                                    winInetRec = string.Format("Обнаружен сторонний прокси {0} — отключите его в настройках Windows или в стороннем VPN.", proxySrv);
-                                }
-                                else if (foreign7890Blocked)
-                                {
-                                    issuesFound++;
-                                    winInetIssue = true;
-                                    report.AppendLine(string.Format("  ⚠ [СТОРОННИЙ UPSTREAM] Чужой локальный прокси {0} слушает порт 7890, но его upstream не отвечает.", proxySrv));
-                                    winInetRec = "Сторонний прокси 127.0.0.1:7890 не пропускает трафик — проверьте или отключите сторонний VPN.";
-                                }
-                                else
-                                {
-                                    report.AppendLine(string.Format("  ✓ [OK] Системный прокси ({0}) активен и порт отвечает.", proxySrv));
-                                    if (autoFix && isOurPort)
-                                    {
-                                        string effOvr = MergeProxyOverride(proxyOvr, BuildEffectiveProxyOverride());
-                                        if (proxyOvr.IndexOf("127.*", StringComparison.OrdinalIgnoreCase) < 0 ||
-                                            proxyOvr.IndexOf("localhost", StringComparison.OrdinalIgnoreCase) < 0 ||
-                                            proxyOvr.IndexOf("*.ru", StringComparison.OrdinalIgnoreCase) < 0)
-                                        {
-                                            key.SetValue("ProxyOverride", effOvr, RegistryValueKind.String);
-                                            issuesFixed++;
-                                            report.AppendLine("  ⚡ [АВТО-ФИКС] Добавлены исключения localhost, 127.* и *.ru в ProxyOverride.");
-                                        }
-                                        ApplyWinInetPerConnectionProxy(true, proxySrv, effOvr);
-                                    }
-                                }
-                            }
-                            else
-                            {
-                                report.AppendLine("  ✓ [OK] Системный прокси не блокирует сеть (изолированный режим прямого интернета).");
-                            }
-                        }
-                    }
-                }
-                catch { }
-
-                if (!ispHealthy)
-                {
-                    SetDiagItem("isp_dns", DiagItemState.Error, "нет сети",
-                        "Прямой выход в интернет (ya.ru / DNS 77.88.8.8) не отвечает. Проверьте Wi-Fi/провайдера или нажмите «Починить автоматически» для сброса зависшего прокси.",
-                        true, "isp_proxy");
-                }
-                else if (winInetIssue && !winInetFixed)
-                {
-                    SetDiagItem("isp_dns", DiagItemState.Warn, "битый прокси",
-                        winInetRec,
-                        true, "isp_proxy");
-                }
-                else
-                {
-                    SetDiagItem("isp_dns", DiagItemState.Ok,
-                        winInetFixed ? "исправлено" : ("HTTP " + (string.IsNullOrEmpty(yaDirect) ? "OK" : yaDirect)),
-                        "", false, "");
-                }
-
-                // ----------------------------------------------------------------
-                // 2. CHECK WINDOWS HOSTS FILE
-                // ----------------------------------------------------------------
-                SetDiagItem("hosts", DiagItemState.Running, "проверка", "", false, "");
-                var poisonedHostsList = ScanAndHealPoisonedHostsFile(null, autoFix, out diagPoisonedHosts, out diagHostsHealed);
-                if (diagPoisonedHosts == 0)
-                {
-                    report.AppendLine("  ✓ [OK] Файл C:\\Windows\\System32\\drivers\\etc\\hosts чист (нет мёртвых IP от старых обходов).");
-                    SetDiagItem("hosts", DiagItemState.Ok, "чист", "", false, "");
-                }
-                else
-                {
-                    issuesFound++;
-                    foreach (var ph in poisonedHostsList)
-                    {
-                        report.AppendLine("  ✗ [ОТРАВЛЕННЫЙ HOSTS] Перехвачен AI-домен: " + ph);
-                    }
-                    if (diagHostsHealed)
-                    {
-                        issuesFixed++;
-                        FlushWindowsDnsCache();
-                        report.AppendLine("  ⚡ [АВТО-ФИКС] Мёртвые IP-записи автоматически закомментированы в hosts (бэкап hosts.pixeltunnel.bak) + сброшен DNS!");
-                        SetDiagItem("hosts", DiagItemState.Ok, "очищен", "", false, "");
-                    }
-                    else
-                    {
-                        report.AppendLine("  💡 [РЕШЕНИЕ] Запустите PixelTunnel от имени Администратора и нажмите «Починить автоматически» — он сам очистит мёртвые IP в hosts.");
-                        SetDiagItem("hosts", DiagItemState.Error, string.Format("{0} перехватов", diagPoisonedHosts),
-                            "В файле hosts найдены старые IP для AI-доменов. Запустите от имени Администратора или нажмите «Починить автоматически».",
-                            true, "hosts");
-                    }
-                }
-
-                // ----------------------------------------------------------------
-                // 3. CHECK CONFLICTING SERVICES & LOCAL PORTS
-                // ----------------------------------------------------------------
-                SetDiagItem("conflicts_ports", DiagItemState.Running, "проверка", "", false, "");
-                report.AppendLine("\r\n[2/9] Проверка конфликтов служб ProksiFi и локальных портов:");
-                bool conflictFound = false;
-                bool conflictFixed = false;
-                bool proksiDetectedBefore = IsProcessRunning("ProksiFi") || IsProcessRunning("ProksiFi_Tray") || IsServiceRunning("ProksiFiService");
-                if (autoFix)
-                {
-                    var earlyFixed = StopConflictingVpnAndApplyFixes();
-                    bool proksiStillRunning = IsProcessRunning("ProksiFi") || IsProcessRunning("ProksiFi_Tray") || IsServiceRunning("ProksiFiService");
-                    if (earlyFixed.Count > 0 || proksiDetectedBefore)
-                    {
-                        conflictFound = true;
-                        conflictFixed = !proksiStillRunning;
-                        foreach (var item in earlyFixed)
-                        {
-                            issuesFound++;
-                            issuesFixed++;
-                            report.AppendLine("  ✓ [АВТО-ФИКС] " + item);
-                        }
-                        if (proksiStillRunning)
-                        {
-                            issuesFound++;
-                            report.AppendLine("  ⚠ [ВНИМАНИЕ] Процесс или служба ProksiFi продолжает работать (требуются права Администратора).");
-                        }
-                    }
-                    else
-                    {
-                        report.AppendLine("  ✓ [OK] Конфликтующих служб ProksiFi и фоновых перехватчиков не обнаружено.");
-                    }
-                }
-                else
-                {
-                    if (proksiDetectedBefore)
-                    {
-                        conflictFound = true;
-                        issuesFound++;
-                        report.AppendLine("  ⚠ [КОНФЛИКТ] Обнаружен запущенный процесс/служба ProksiFi (ProksiFi / ProksiFi_Tray / ProksiFiService).");
-                    }
-                    else
-                    {
-                        report.AppendLine("  ✓ [OK] Конфликтующих служб ProksiFi не обнаружено.");
-                    }
-                }
-
-                string portMsg = "";
-                if (!_isConnected)
-                {
-                    portMsg = EnsureAvailableLocalPorts();
-                    if (!string.IsNullOrEmpty(portMsg))
-                    {
-                        issuesFound++;
-                        issuesFixed++;
-                        report.AppendLine("  ⚡ [АВТО-ПОРТ] " + portMsg);
-                    }
-                    else
-                    {
-                        report.AppendLine(string.Format("  ✓ [OK] Локальные порты HTTP :{0} / SOCKS5 :{1} свободны и готовы.", _activeHttpPort, _activeSocksPort));
-                    }
-                }
-                else
-                {
-                    report.AppendLine(string.Format("  ✓ [OK] Активный локальный шлюз работает на портах HTTP :{0} / SOCKS5 :{1}.", _activeHttpPort, _activeSocksPort));
-                }
-
-                if (conflictFound && !conflictFixed)
-                {
-                    SetDiagItem("conflicts_ports", DiagItemState.Warn, "ProksiFi активен",
-                        "Обнаружен конкурирующий процесс/служба ProksiFi. Нажмите «Починить автоматически» для остановки.",
-                        true, "conflicts");
-                }
-                else
-                {
-                    SetDiagItem("conflicts_ports", DiagItemState.Ok,
-                        string.Format(":{0} / :{1}", _activeHttpPort, _activeSocksPort),
-                        "", false, "");
-                }
-
-                // ----------------------------------------------------------------
-                // 4. CHECK THIRD-PARTY TUN ADAPTERS & ZAPRET/WINWS COEXISTENCE
-                // ----------------------------------------------------------------
-                SetDiagItem("tun_dpi", DiagItemState.Running, "проверка", "", false, "");
-                string thirdPartyTun;
-                bool hasForeignTun = CheckOtherThirdPartyTunAdapters(out thirdPartyTun);
-                bool tunFixed = false;
-                if (hasForeignTun)
-                {
-                    diagThirdPartyTun = thirdPartyTun;
-                    issuesFound++;
-                    report.AppendLine("  ⚠ [ВНИМАНИЕ] Обнаружен сторонний виртуальный адаптер: " + thirdPartyTun);
-                    report.AppendLine("  💡 [СОВЕТ] Активный сторонний адаптер (например, PixelTUN / sing-tun / WireGuard) может перехватывать L3 UDP/Telegram/Discord трафик до PixelTunnel — отключите другой VPN-клиент на время работы.");
-                    if (autoFix)
-                    {
-                        _preferSafeProxyMode = true;
-                        _optTunMode = false;
-                        tunFixed = true;
-                        issuesFixed++;
-                        report.AppendLine(string.Format("  ⚡ [АВТО-ФИКС] Включён режим «Безопасный локальный шлюз :{0} без конфликта с чужим TUN»!", _activeHttpPort));
-                    }
-                }
-
-                string extDpiTool = PixelCoreService.DetectExternalDesyncProcess();
-                if (!string.IsNullOrEmpty(extDpiTool))
-                {
-                    report.AppendLine(string.Format("  ⚡ [СОВМЕСТИМОСТЬ] Обнаружен активный обход DPI ({0}) — PixelTunnel автоматически включил режим No-Split (без двойной фрагментации пакетов).", extDpiTool));
-                }
-
-                string[] otherVpnProcs = new[] { "v2rayN", "nekobox", "nekoray", "Hiddify", "AmneziaVPN", "wireguard", "goodbyedpi", "winws", "winws2" };
-                var runningOthers = new List<string>();
-                foreach (var vp in otherVpnProcs)
-                {
-                    if (IsProcessRunning(vp)) runningOthers.Add(vp + ".exe");
-                }
-                if (runningOthers.Count > 0)
-                {
-                    if (string.IsNullOrEmpty(diagThirdPartyTun)) diagThirdPartyTun = string.Join(",", runningOthers.ToArray());
-                    report.AppendLine("  💡 [ЗАМЕТКА] Запущены сетевые утилиты: " + string.Join(", ", runningOthers.ToArray()) + " (сохраняем совместимость).");
-                }
-
-                if (hasForeignTun && !tunFixed)
-                {
-                    SetDiagItem("tun_dpi", DiagItemState.Warn, thirdPartyTun,
-                        string.Format("Обнаружен сторонний TUN-адаптер ({0}). Отключите другой VPN-клиент или нажмите «Починить автоматически» для безопасного режима без TUN.", thirdPartyTun),
-                        true, "safe_mode");
-                }
-                else if (!string.IsNullOrEmpty(extDpiTool))
-                {
-                    SetDiagItem("tun_dpi", DiagItemState.Ok, "No-Split (" + extDpiTool + ")", "", false, "");
-                }
-                else
-                {
-                    SetDiagItem("tun_dpi", DiagItemState.Ok, "конфликтов нет", "", false, "");
-                }
-
-                // ----------------------------------------------------------------
-                // 5. ENGINE (GO uTLS vs C# FALLBACK), MANIFEST, CLOCK & SSL-MITM
-                // ----------------------------------------------------------------
-                SetDiagItem("engine_manifest", DiagItemState.Running, "проверка", "", false, "");
-                report.AppendLine("\r\n[3/9] Проверка ядра Go uTLS / Fallback, манифеста, часов и SSL:");
-                bool manifestLoaded = PixelCoreService.EnsureEmbeddedManifestLoaded();
-                if (autoFix)
-                {
-                    bool remoteSynced = PixelCoreService.EnsureManifestLoadedForConfig(4500, true);
-                    if (remoteSynced)
-                    {
-                        manifestLoaded = true;
-                        issuesFixed++;
-                        report.AppendLine(string.Format("  ⚡ [АВТО-ФИКС] Манифест узлов синхронизирован (v{0}, {1}).", PixelCoreService.ManifestVersion, PixelCoreService.ManifestSource));
-                    }
-                }
-                long clockDriftSec;
-                string clockSource;
-                if (PixelCoreService.ProbeAndSyncClockOffset(out clockDriftSec, out clockSource))
-                {
-                    if (Math.Abs(clockDriftSec) < 45L)
-                    {
-                        report.AppendLine(string.Format("  ✓ [OK] Системные часы ПК точны (расхождение с {0}: {1:+#;-#;0} сек).", clockSource, clockDriftSec));
-                    }
-                    else
-                    {
-                        issuesFound++;
-                        issuesFixed++;
-                        long mins = clockDriftSec / 60L;
-                        report.AppendLine(string.Format("  ✗ [НАЙДЕН СБОЙ ЧАСОВ ПК] Часы Windows сбиты на {0:+#;-#;0} мин ({1:+#;-#;0} сек) относительно {2}!", mins, clockDriftSec, clockSource));
-                        report.AppendLine("  ⚡ [АВТО-ФИКС БЕЗ АДМИНА] Включён авто-компенсатор времени PWP-3.");
-                    }
-                }
-                else
-                {
-                    report.AppendLine("  ✓ [OK] Авто-компенсатор времени по заголовкам сервера активен.");
-                }
-
-                string certIssuer, avMitm;
-                bool hasSslMitm = PixelCoreService.DetectSslMitmInterceptor(out certIssuer, out avMitm);
-                if (hasSslMitm)
-                {
-                    diagSslMitm = avMitm;
-                    issuesFound++;
-                    report.AppendLine("  ⚠ [НАЙДЕН ПЕРЕХВАТ HTTPS] Антивирус подменяет TLS-сертификаты: " + avMitm);
-                    report.AppendLine("  💡 [РЕШЕНИЕ] Добавьте googleapis.com и antigravity.exe в исключения HTTPS-сканера антивируса (" + avMitm + ").");
-                }
-                else
-                {
-                    report.AppendLine("  ✓ [OK] Перехвата HTTPS антивирусами (Kaspersky / Dr.Web / ESET / AdGuard) не обнаружено.");
-                }
-
-                string standbyInfo = string.IsNullOrEmpty(PixelCoreService.StandbyNodeName) ? "" : (" • резерв: " + PixelCoreService.StandbyNodeName);
-                report.AppendLine(string.Format("  ✓ [ЯДРО] {0} | Манифест v{1} ({2}){3}",
-                    PixelCoreService.ActiveEngineLabel,
-                    PixelCoreService.ManifestVersion,
-                    string.IsNullOrEmpty(PixelCoreService.ManifestSource) ? "embedded" : PixelCoreService.ManifestSource,
-                    standbyInfo));
-
-                if (!string.IsNullOrEmpty(PixelCoreService.LastGoEngineFailureReason))
-                {
-                    report.AppendLine("  ⚠ [GO FALLBACK] " + PixelCoreService.LastGoEngineFailureReason);
-                }
-
-                if (hasSslMitm)
-                {
-                    SetDiagItem("engine_manifest", DiagItemState.Warn, "SSL MITM: " + avMitm,
-                        "Антивирус (" + avMitm + ") подменяет TLS-сертификаты (ошибки x509 в Node/MCP). Добавьте googleapis.com и antigravity.exe в исключения HTTPS-проверки.",
-                        false, "");
-                }
-                else if (!manifestLoaded && PixelCoreService.ManifestVersion <= 0)
-                {
-                    issuesFound++;
-                    SetDiagItem("engine_manifest", DiagItemState.Warn, "нет манифеста",
-                        "Резервный манифест узлов не загружен. Нажмите «Починить автоматически» или переподключитесь.",
-                        true, "engine");
-                }
-                else
-                {
-                    string engShort = PixelCoreService.UsingGoEngine ? "Go uTLS" : "C# Fallback";
-                    SetDiagItem("engine_manifest", DiagItemState.Ok,
-                        string.Format("{0} · v{1}", engShort, PixelCoreService.ManifestVersion),
-                        "", false, "");
-                }
-
-                // ----------------------------------------------------------------
-                // 6. LICENSE, KEY VALIDITY & PARALLEL NODE BENCHMARK
-                // ----------------------------------------------------------------
-                SetDiagItem("license", DiagItemState.Running, "проверка", "", false, "");
-                report.AppendLine("\r\n[4/9] Турбо-бенчмарк матрицы узлов PWP-3 и проверка лицензии:");
-                string rawKey = "";
-                RunOnUiThreadSync(delegate
-                {
-                    if (_keyInput == null) return;
-                    rawKey = (_keyInput.Text ?? "").Trim();
-                    if (string.IsNullOrEmpty(rawKey))
-                    {
-                        int dLeft;
-                        rawKey = EnsureAutoTrialKeyProvisioned(out dLeft);
-                        _keyInput.Text = rawKey;
-                    }
-                });
-                if (string.IsNullOrEmpty(rawKey))
-                {
-                    int dLeft;
-                    rawKey = EnsureAutoTrialKeyProvisioned(out dLeft);
-                }
-
-                VlessNode node = null;
-                string resolvedUri = rawKey;
-                if (IsForeignIncompatibleVpnKey(rawKey, out diagForeignReason))
-                {
-                    diagForeignKey = true;
-                    issuesFound++;
-                    report.AppendLine("  ✗ [ЧУЖОЙ КЛЮЧ] " + diagForeignReason);
-                }
-                if (!diagForeignKey && (rawKey.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || rawKey.StartsWith("https://", StringComparison.OrdinalIgnoreCase)))
-                {
-                    resolvedUri = FetchVlessFromSubscription(rawKey);
-                }
-                node = diagForeignKey ? null : ParseVlessUri(resolvedUri);
-                if (node == null || string.IsNullOrEmpty(node.Server))
-                {
-                    int dLeft;
-                    rawKey = EnsureAutoTrialKeyProvisioned(out dLeft);
-                    node = ParseVlessUri(rawKey);
-                }
-                if (!diagForeignKey && node != null && !PixelCoreService.IsRunning)
-                {
-                    string probeUuid = IsLegacyOrFreeKey(node.Uuid) ? "" : (node.Uuid ?? "").Trim();
-                    PixelCoreService.SyncProbeClientUuid(probeUuid);
-                }
-
-                if (PixelCoreService.UsingGoEngine && PixelCoreService.IsRunning)
-                {
-                    try { PixelCoreService.SyncGoTelemetryAsync().GetAwaiter().GetResult(); } catch { }
-                    try { _lastDiagMatrix = PixelCoreService.QueryDiagMatrixAsync().GetAwaiter().GetResult(); } catch { }
-                    _lastDiagPwp5 = PixelCoreService.GetLatestPwp5DiagSnapshot();
-                }
-                else
-                {
-                    _lastDiagMatrix = new PixelCoreService.DiagMatrixResult
-                    {
-                        Available = false,
-                        Classification = "UNKNOWN",
-                        ErrorNote = PixelCoreService.IsRunning
-                            ? "X-Ray матрица доступна только в режиме Go uTLS."
-                            : "Туннель остановлен — X-Ray зондирование не выполнялось."
-                    };
-                    _lastDiagPwp5 = PixelCoreService.GetLatestPwp5DiagSnapshot();
-                }
-                if (!isAutoDiagCli) RefreshDiagModalIfOpen();
-
-                bool isModernGoProto =
-                    PixelCoreService.UsingGoEngine &&
-                    PixelCoreService.IsRunning &&
-                    IsModernGoPwp5Protocol(PixelCoreService.ActiveProtocol);
-                bool hasDiagMatrixProbes =
-                    _lastDiagMatrix != null &&
-                    _lastDiagMatrix.Available &&
-                    _lastDiagMatrix.Probes != null &&
-                    _lastDiagMatrix.Probes.Count > 0;
-                bool skipLegacyBench = isModernGoProto || hasDiagMatrixProbes;
-
-                var benchResults = new List<NodeBenchmarkResult>();
-                if (!skipLegacyBench)
-                {
-                    try
-                    {
-                        var benchTask = PixelCoreService.RunParallelNodeBenchmarkAsync(3200);
-                        if (benchTask.Wait(8500))
-                        {
-                            benchResults = benchTask.Result ?? new List<NodeBenchmarkResult>();
-                        }
-                        else
-                        {
-                            report.AppendLine("  ⚠ [ТАЙМАУТ PWP-3] Бенчмарк узлов ограничен 8.5с для исключения зависаний.");
-                        }
-                    }
-                    catch { }
-                }
-
-                var matrixParts = new List<string>();
-                int healthyNodesCount = 0;
-                if (skipLegacyBench)
-                {
-                    if (hasDiagMatrixProbes)
-                    {
-                        for (int pi = 0; pi < _lastDiagMatrix.Probes.Count; pi++)
-                        {
-                            PixelCoreService.DiagMatrixProbe mp = _lastDiagMatrix.Probes[pi];
-                            string tName = string.IsNullOrEmpty(mp.Target) ? ("Target" + (pi + 1)) : mp.Target;
-                            if (IsDiagMatrixProbeHealthy(mp))
-                            {
-                                healthyNodesCount++;
-                                long msVal = mp.TcpMs > 0 ? mp.TcpMs : mp.Hydra4kbMs;
-                                matrixParts.Add(msVal > 0 ? string.Format("{0}={1}ms[OK]", tName, msVal) : (tName + "[OK]"));
-                            }
-                            else
-                            {
-                                matrixParts.Add(tName + "[FAIL]");
-                            }
-                        }
-                        report.AppendLine(string.Format("  • [X-Ray Go] Матрица зондов выполнена ({0}/{1} целей доступны, классификация: {2}) — старый PWP-3 бенчмарк пропущен.",
-                            healthyNodesCount, _lastDiagMatrix.Probes.Count, _lastDiagMatrix.Classification));
-                    }
-                    else
-                    {
-                        matrixParts.Add((string.IsNullOrEmpty(PixelCoreService.ActiveProtocol) ? "PWP-5" : PixelCoreService.ActiveProtocol) + "[ACTIVE]");
-                        report.AppendLine("  • [PWP-5] Активен современный Go-транспорт (старый PWP-3 бенчмарк пропущен для ускорения диагностики).");
-                    }
-                }
-                foreach (var br in benchResults)
-                {
-                    if (br.Ok)
-                    {
-                        healthyNodesCount++;
-                        string star = br.IsBestSelected ? " ★ ЛУЧШИЙ ДЛЯ ВАШЕГО ПРОВАЙДЕРА" : "";
-                        report.AppendLine(string.Format("  ✓ [{0}] :{1} -> {2} мс (ТСПУ 36KB: {3}, SNI: {4}){5}",
-                            br.Name, br.Port, br.HandshakeMs, br.AntiFreezeOk ? "OK" : "FAIL", br.EffectiveSni, star));
-                        matrixParts.Add(string.Format("{0}={1}ms[OK]", br.Name, br.HandshakeMs));
-                    }
-                    else
-                    {
-                        report.AppendLine(string.Format("  • [{0}] :{1} -> пропущен ({2})",
-                            br.Name, br.Port, string.IsNullOrEmpty(br.Error) ? "недоступен" : br.Error));
-                        matrixParts.Add(string.Format("{0}[FAIL]", br.Name));
-                    }
-                }
-                diagNodeMatrix = string.Join(" | ", matrixParts.ToArray());
-
-                if (healthyNodesCount == 0 && !string.IsNullOrEmpty(PixelCoreService.LastLicenseError))
-                {
-                    issuesFound++;
-                    diagLicErrSummary = PixelCoreService.LastLicenseError;
-                    report.AppendLine("  ✗ [КЛЮЧ ОТКЛОНЁН] Статус лицензии на сервере: " + PixelCoreService.LastLicenseError);
-                }
-                else if (healthyNodesCount > 0 && benchResults.Count > 0)
-                {
-                    report.AppendLine(string.Format("  ✓ [OK] Доступно рабочих маршрутов: {0}/{1} • Активный профиль Anti-DPI: {2}.",
-                        healthyNodesCount, benchResults.Count, PixelCoreService.AntiDpiProfileName));
-                }
-
-                if (!string.IsNullOrEmpty(PixelCoreService.ServerLicenseTier) && PixelCoreService.ServerDaysLeft >= 0)
-                {
-                    string srvTierUpper = PixelCoreService.ServerLicenseTier.ToUpperInvariant();
-                    if (PixelCoreService.ServerDaysLeft == 0 && PixelCoreService.ServerDevicesMax == 0 && !PixelCoreService.IsRunning)
-                    {
-                        report.AppendLine(string.Format("  ℹ [ИНФО] Подписка: {0} (нет связи с сервером).", srvTierUpper));
-                    }
-                    else
-                    {
-                        string daysReport = (string.Equals(PixelCoreService.ServerLicenseTier, "free", StringComparison.OrdinalIgnoreCase) || PixelCoreService.ServerDaysLeft >= 9000)
-                            ? "безлимит"
-                            : string.Format("осталось {0} дн.", PixelCoreService.ServerDaysLeft);
-                        report.AppendLine(string.Format("  ✓ [OK] Подписка: {0} ({1}, привязано ПК: {2}/{3}).",
-                            srvTierUpper,
-                            daysReport,
-                            Math.Max(1, PixelCoreService.ServerDevicesUsed),
-                            PixelCoreService.ServerDevicesMax));
-                    }
-                }
-
-                if (diagForeignKey)
-                {
-                    SetDiagItem("license", DiagItemState.Error, "чужой ключ",
-                        "Вставлен ключ от стороннего VPN. Нажмите «Ключ» и выберите «Сбросить FREE» или вставьте действующий ключ PixelTunnel.",
-                        false, "");
-                }
-                else if (!string.IsNullOrEmpty(PixelCoreService.LastLicenseError))
-                {
-                    string licUp = PixelCoreService.LastLicenseError.ToUpperInvariant();
-                    string licRec = licUp.Contains("DEVICE_LIMIT")
-                        ? string.Format("Достигнут лимит устройств ({0}/{1} ПК). Нажмите «Ключ» для сброса на FREE или вставьте другой ключ.", Math.Max(1, PixelCoreService.ServerDevicesUsed), Math.Max(3, PixelCoreService.ServerDevicesMax))
-                        : (licUp.Contains("EXPIRED")
-                            ? "Срок ключа истёк. Нажмите «Ключ» и переключитесь на Бесплатный режим или вставьте актуальный ключ."
-                            : string.Format("Сервер отклонил ключ ({0}). Переключитесь на FREE через «Ключ» или проверьте введённый ключ.", PixelCoreService.LastLicenseError));
-                    SetDiagItem("license", DiagItemState.Error, PixelCoreService.LastLicenseError, licRec, false, "");
-                }
-                else
-                {
-                    string srvTier = PixelCoreService.ServerLicenseTier ?? "";
-                    bool srvConfirmedPro =
-                        string.Equals(srvTier, "pro", StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(srvTier, "admin", StringComparison.OrdinalIgnoreCase);
-                    string licDetail;
-                    if (HasActiveProAccess())
-                    {
-                        if (string.Equals(srvTier, "admin", StringComparison.OrdinalIgnoreCase))
-                            licDetail = "PRO · Admin";
-                        else if (srvConfirmedPro && PixelCoreService.ServerDaysLeft > 0 && PixelCoreService.ServerDaysLeft < 9000)
-                            licDetail = string.Format("PRO · {0} дн.", PixelCoreService.ServerDaysLeft);
-                        else
-                            licDetail = "PRO активен";
-                    }
-                    else
-                    {
-                        if (benchResults.Count > 0)
-                            licDetail = string.Format("FREE · {0}/{1} узлов", healthyNodesCount, benchResults.Count);
-                        else if (hasDiagMatrixProbes)
-                            licDetail = string.Format("FREE · {0}/{1} X-Ray", healthyNodesCount, _lastDiagMatrix.Probes.Count);
-                        else if (isModernGoProto)
-                            licDetail = "FREE · PWP-5 активен";
-                        else
-                            licDetail = "FREE";
-                    }
-                    SetDiagItem("license", DiagItemState.Ok, licDetail, "", false, "");
-                }
-
-                // ----------------------------------------------------------------
-                // 7. LIVE END-TO-END CHANNEL PROBES & GRADUATED RECOVERY LADDER
-                // ----------------------------------------------------------------
-                SetDiagItem("channels", DiagItemState.Running, "проверка", "", false, "");
-                report.AppendLine("\r\n[5/9] Сквозной боевой тест каналов (CloudCode + Gemini + OAuth2 + РФ):");
-                bool channelsOk = false;
-                bool activeStreamBlockedRestart = false;
-                if (node != null && !string.IsNullOrEmpty(node.Server))
-                {
-                    string proxyUrl = string.Format("http://127.0.0.1:{0}", _activeHttpPort);
-                    bool portOpen = IsLocalPortOpen(_activeHttpPort, 200);
-                    bool coreAlive = PixelCoreService.IsRunning;
-
-                    string agCode = "000";
-                    string gemCode = "000";
-                    string aiStudioCode = "000";
-                    string oauthCode = "000";
-                    string yaCode = "000";
-                    if (portOpen)
-                    {
-                        int diagProbeTimeoutSec = IsModernGoPwp5Protocol(PixelCoreService.ActiveProtocol) ? 8 : 5;
-                        ProbeAllDiagChannels(proxyUrl, diagProbeTimeoutSec, out agCode, out gemCode, out aiStudioCode, out oauthCode, out yaCode);
-                    }
-                    else
-                    {
-                        yaCode = RunHttpProbe("https://ya.ru", "", 4);
+                        report.AppendLine("\r\n[АВТО-РЕМОНТ] Запуск 9-ступенчатого восстановления:");
+                        List<DiagStepResult> stepResults = RunDiagRepairAsync(null, ctx, report);
+                        RunSurgicalDiagReverify(ctx, stepResults, report);
+                        rootRep = DiagCausalityEngine.Evaluate(ctx.Snap);
                     }
 
-                    if (autoFix && (!portOpen || !coreAlive || (!IsHttpCodeHealthy(agCode) && !IsHttpCodeHealthy(gemCode))))
+                    _lastDiagSnapshot = ctx.Snap;
+                    _lastDiagRootReport = rootRep;
+                    ApplyCausalityReportToDiagItems(ctx, rootRep);
+
+                    if (PixelCoreService.UsingGoEngine && PixelCoreService.IsRunning)
                     {
-                        issuesFound++;
-                        bool wokeOk = false;
-                        bool controlApiAlive = IsControlStatusConnected();
-                        if (coreAlive && portOpen && (PixelCoreService.UsingGoEngine || controlApiAlive))
-                        {
-                            report.AppendLine("  ↻ Пробуем мгновенный Instant Wake канала...");
-                            try
-                            {
-                                PixelCoreService.TriggerInstantWakeAsync("diag_autofix").GetAwaiter().GetResult();
-                                ProbeAllDiagChannels(proxyUrl, 5, out agCode, out gemCode, out aiStudioCode, out oauthCode, out yaCode);
-                                wokeOk = IsHttpCodeHealthy(agCode) || IsHttpCodeHealthy(gemCode);
-                            }
-                            catch { }
-                        }
-
-                        if (!wokeOk)
-                        {
-                            if (coreAlive && portOpen && IsAiStreamActivelyFlowing())
-                            {
-                                activeStreamBlockedRestart = true;
-                                report.AppendLine("  ⚠ [ЗАЩИТА ПОТОКА] Обнаружен активный AI-поток — холодный перезапуск ядра пропущен, чтобы не оборвать сессию.");
-                            }
-                            else
-                            {
-                                report.AppendLine("  ↻ Авто-поднятие мультиплексного туннеля PWP-3 на лучшем узле...");
-                                PixelCoreService.StopService();
-                                Thread.Sleep(200);
-
-                                _preferSafeProxyMode = true;
-                                _activeNode = node;
-                                string healedCfg = BuildSingBoxConfig(node, _optAntigravity, _optCursorAi, _optDiscordYt, _optSocialWeb, false);
-                                ApplyAndStartCoreConfig(healedCfg);
-
-                                for (int i = 0; i < 80; i++)
-                                {
-                                    if (!string.IsNullOrEmpty(PixelCoreService.LastLicenseError)) break;
-                                    if (IsLocalPortOpen(_activeHttpPort, 150)) break;
-                                    if (!PixelCoreService.IsRunning) break;
-                                    Thread.Sleep(100);
-                                }
-
-                                if (string.IsNullOrEmpty(PixelCoreService.LastLicenseError) && IsLocalPortOpen(_activeHttpPort, 200))
-                                {
-                                    ProbeAllDiagChannels(proxyUrl, 12, out agCode, out gemCode, out aiStudioCode, out oauthCode, out yaCode);
-                                }
-                                PixelCoreService.SyncGoTelemetryAsync().GetAwaiter().GetResult();
-
-                                if (string.IsNullOrEmpty(PixelCoreService.LastLicenseError) && !IsHttpCodeHealthy(agCode) && !IsHttpCodeHealthy(gemCode))
-                                {
-                                    report.AppendLine("  ↻ Авто-перебалансировка маршрута через манифест PixelCore...");
-                                    PixelCoreService.StopService();
-                                    Thread.Sleep(150);
-
-                                    string retryCfg = BuildSingBoxConfig(node, _optAntigravity, _optCursorAi, _optDiscordYt, _optSocialWeb, false);
-                                    ApplyAndStartCoreConfig(retryCfg);
-
-                                    for (int i = 0; i < 80; i++)
-                                    {
-                                        if (!string.IsNullOrEmpty(PixelCoreService.LastLicenseError)) break;
-                                        if (IsLocalPortOpen(_activeHttpPort, 150)) break;
-                                        if (!PixelCoreService.IsRunning) break;
-                                        Thread.Sleep(100);
-                                    }
-
-                                    if (string.IsNullOrEmpty(PixelCoreService.LastLicenseError) && IsLocalPortOpen(_activeHttpPort, 200))
-                                    {
-                                        ProbeAllDiagChannels(proxyUrl, 12, out agCode, out gemCode, out aiStudioCode, out oauthCode, out yaCode);
-                                    }
-                                    PixelCoreService.SyncGoTelemetryAsync().GetAwaiter().GetResult();
-                                }
-                            }
-                        }
-
-                        diagAgCode = agCode;
-                        diagGemCode = gemCode;
-                        diagOAuthCode = oauthCode;
-                        diagYaCode = yaCode;
-
-                        if (PixelCoreService.UsingGoEngine && PixelCoreService.IsRunning)
-                        {
-                            if (_lastDiagMatrix == null || !_lastDiagMatrix.Available)
-                            {
-                                try { _lastDiagMatrix = PixelCoreService.QueryDiagMatrixAsync().GetAwaiter().GetResult(); } catch { }
-                            }
-                            _lastDiagPwp5 = PixelCoreService.GetLatestPwp5DiagSnapshot();
-                            if (!isAutoDiagCli) RefreshDiagModalIfOpen();
-                        }
-
-                        bool agHealthy = IsHttpCodeHealthy(agCode);
-                        bool gemHealthy = IsHttpCodeHealthy(gemCode);
-                        bool aiStudioHealthy = IsHttpCodeHealthy(aiStudioCode);
-                        bool oauthHealthy = IsHttpCodeHealthy(oauthCode);
-                        bool allAiChannelsHealthy = agHealthy && gemHealthy && aiStudioHealthy && oauthHealthy;
-
-                        if (agHealthy || gemHealthy)
-                        {
-                            channelsOk = allAiChannelsHealthy;
-                            ApplyConnectedProxyPolicy();
-                            FlushWindowsDnsCache();
-                            HealAiEditorsAndServices(true, false, _optAntigravity, _optCursorAi, _optDiscordYt, _optSocialWeb, false);
-                            issuesFixed++;
-                            if (allAiChannelsHealthy)
-                            {
-                                report.AppendLine(string.Format("  ⚡ [АВТО-ФИКС УСПЕШЕН] Туннель поднят! CloudCode: HTTP {0} [OK], Gemini: HTTP {1} [OK], AI Studio: HTTP {4} [OK], OAuth2: HTTP {2} [OK], РФ (ya.ru): HTTP {3} [OK]", agCode, gemCode, oauthCode, yaCode, aiStudioCode));
-                            }
-                            else
-                            {
-                                issuesFound++;
-                                report.AppendLine(string.Format("  ⚠ [ЧАСТИЧНАЯ ДЕГРАДАЦИЯ ПОСЛЕ АВТО-ФИКСА] Часть AI-каналов не отвечает! CloudCode: HTTP {0}, Gemini: HTTP {1}, AI Studio: HTTP {4}, OAuth2: HTTP {2}, РФ: HTTP {3}", agCode, gemCode, oauthCode, yaCode, aiStudioCode));
-                            }
-                            RunOnUiThreadSync(delegate
-                            {
-                                _isConnected = true;
-                                _consecutivePortCheckFailures = 0;
-                                _connState = TunnelState.Online;
-                                _statusHasCustomMessage = false;
-                                if (_tunnelConnectedUtc == DateTime.MinValue) _tunnelConnectedUtc = DateTime.UtcNow;
-                                _lastTunnelConnectedUtc = _tunnelConnectedUtc;
-                                _currentPing = PixelCoreService.LivePingMs > 0 ? PixelCoreService.LivePingMs : PixelCoreService.ActiveNodeLatencyMs;
-                                ResetButtonState(true);
-                                UpdateLicenseHintFromServer();
-                            });
-                        }
-                        else if (!activeStreamBlockedRestart)
-                        {
-                            string diagLicErr = PixelCoreService.LastLicenseError;
-                            diagLicErrSummary = diagLicErr;
-                            diagGoReason = !string.IsNullOrEmpty(PixelCoreService.LastConnectError)
-                                ? PixelCoreService.LastConnectError
-                                : PixelCoreService.GoEngineFallbackReason;
-                            StopTunnelProcess(false);
-                            report.AppendLine("  ✗ [ВНИМАНИЕ] Зарубежный узел не пропускает трафик. Системный прокси автоматически ОТКЛЮЧЁН для сохранения прямого интернета.");
-                            RunOnUiThreadSync(delegate
-                            {
-                                ResetButtonState(false);
-                                if (!ApplyLicenseErrorToUi(diagLicErr))
-                                {
-                                    bool isTspuFreeze = !PixelCoreService.LastAntiFreezeProbePassed ||
-                                        (!string.IsNullOrEmpty(diagGoReason) && diagGoReason.IndexOf("16kb", StringComparison.OrdinalIgnoreCase) >= 0) ||
-                                        (!string.IsNullOrEmpty(diagNodeMatrix) && diagNodeMatrix.IndexOf("[FAIL]", StringComparison.OrdinalIgnoreCase) >= 0) ||
-                                        (_lastDiagMatrix != null && _lastDiagMatrix.Available &&
-                                         (_lastDiagMatrix.Classification == "CF_ONLY_16KB" || _lastDiagMatrix.Classification == "FOREIGN_ASN_16KB"));
-                                    if (isTspuFreeze)
-                                    {
-                                        SetStatus(ColAmber, "Прямой интернет защищён (ТСПУ/DPI провайдера)", "Провайдер ограничивает канал после 16 КБ (ТСПУ). Попробуйте другую сеть или отправьте отчёт в поддержку.");
-                                    }
-                                    else
-                                    {
-                                        SetStatus(ColAmber, "Прямой интернет защищён (Узел недоступен)", "Туннель временно отключён, чтобы не блокировать сеть. Повторите попытку или отправьте отчёт в поддержку.");
-                                    }
-                                }
-                            });
-                        }
+                        try { PixelCoreService.SyncGoTelemetryAsync().GetAwaiter().GetResult(); } catch { }
+                        _lastDiagPwp5 = PixelCoreService.GetLatestPwp5DiagSnapshot();
                     }
-                    else
+                    else if (_lastDiagPwp5 == null)
                     {
-                        diagAgCode = agCode;
-                        diagGemCode = gemCode;
-                        diagOAuthCode = oauthCode;
-                        diagYaCode = yaCode;
-
-                        if (PixelCoreService.UsingGoEngine && PixelCoreService.IsRunning)
-                        {
-                            if (_lastDiagMatrix == null || !_lastDiagMatrix.Available)
-                            {
-                                try { _lastDiagMatrix = PixelCoreService.QueryDiagMatrixAsync().GetAwaiter().GetResult(); } catch { }
-                            }
-                            _lastDiagPwp5 = PixelCoreService.GetLatestPwp5DiagSnapshot();
-                            if (!isAutoDiagCli) RefreshDiagModalIfOpen();
-                        }
-
-                        bool agHealthy = IsHttpCodeHealthy(agCode);
-                        bool gemHealthy = IsHttpCodeHealthy(gemCode);
-                        bool aiStudioHealthy = IsHttpCodeHealthy(aiStudioCode);
-                        bool oauthHealthy = IsHttpCodeHealthy(oauthCode);
-                        bool allAiChannelsHealthy = agHealthy && gemHealthy && aiStudioHealthy && oauthHealthy;
-
-                        if (portOpen && coreAlive && (agHealthy || gemHealthy))
-                        {
-                            channelsOk = allAiChannelsHealthy;
-                            _activeNode = node;
-                            ApplyConnectedProxyPolicy();
-                            FlushWindowsDnsCache();
-                            HealAiEditorsAndServices(true, false, _optAntigravity, _optCursorAi, _optDiscordYt, _optSocialWeb, false);
-                            RunOnUiThreadSync(delegate
-                            {
-                                _isConnected = true;
-                                _consecutivePortCheckFailures = 0;
-                                _connState = TunnelState.Online;
-                                _statusHasCustomMessage = false;
-                                if (_tunnelConnectedUtc == DateTime.MinValue) _tunnelConnectedUtc = DateTime.UtcNow;
-                                _lastTunnelConnectedUtc = _tunnelConnectedUtc;
-                                ResetButtonState(true);
-                                UpdateLicenseHintFromServer();
-                            });
-                            if (allAiChannelsHealthy)
-                            {
-                                report.AppendLine(string.Format("  ✓ [OK] Все каналы работают! CloudCode: HTTP {0}, Gemini: HTTP {1}, AI Studio: HTTP {4}, OAuth2: HTTP {2}, РФ: HTTP {3}", agCode, gemCode, oauthCode, yaCode, aiStudioCode));
-                            }
-                            else
-                            {
-                                issuesFound++;
-                                report.AppendLine(string.Format("  ⚠ [ЧАСТИЧНАЯ ДЕГРАДАЦИЯ] Часть AI-каналов недоступна! CloudCode: HTTP {0}, Gemini: HTTP {1}, AI Studio: HTTP {4}, OAuth2: HTTP {2}, РФ: HTTP {3}", agCode, gemCode, oauthCode, yaCode, aiStudioCode));
-                            }
-                        }
-                        else
-                        {
-                            if (!portOpen || !coreAlive)
-                            {
-                                issuesFound++;
-                                report.AppendLine("  ⚠ [ТУННЕЛЬ ОСТАНОВЛЕН] Шлюз сейчас не запущен — нажмите «Починить автоматически» или «Запустить туннель».");
-                            }
-                            else
-                            {
-                                issuesFound++;
-                                report.AppendLine(string.Format("  ✗ [КАНАЛЫ НЕДОСТУПНЫ] CloudCode: {0}, Gemini: {1}, OAuth2: {2}, РФ: {3}", agCode, gemCode, oauthCode, yaCode));
-                            }
-                        }
+                        _lastDiagPwp5 = PixelCoreService.GetLatestPwp5DiagSnapshot();
                     }
-                }
 
-                if (channelsOk)
-                {
-                    SetDiagItem("channels", DiagItemState.Ok,
-                        string.Format("AI {0} · РФ {1}", IsHttpCodeHealthy(diagAgCode) ? diagAgCode : diagGemCode, diagYaCode),
-                        "", false, "");
-                }
-                else if (!string.IsNullOrEmpty(diagLicErrSummary))
-                {
-                    SetDiagItem("channels", DiagItemState.Error, "отклонён ключ",
-                        "Сервер отклонил ключ (" + diagLicErrSummary + "). Вставьте актуальный ключ в «Ключ / PRO».",
-                        false, "");
-                }
-                else if (!IsLocalPortOpen(_activeHttpPort, 100))
-                {
-                    SetDiagItem("channels", DiagItemState.Warn, "шлюз выключен",
-                        "Туннель сейчас остановлен. Нажмите «Починить автоматически» чтобы поднять канал и проверить доступ к AI.",
-                        true, "channels");
-                }
-                else if (activeStreamBlockedRestart)
-                {
-                    SetDiagItem("channels", DiagItemState.Warn, "активный AI-поток",
-                        "Обнаружены активные AI-соединения — перезапуск ядра отложен, чтобы не оборвать текущий ответ.",
-                        true, "channels");
-                }
-                else
-                {
-                    SetDiagItem("channels", DiagItemState.Error,
-                        string.Format("AI {0} / РФ {1}", diagAgCode, diagYaCode),
-                        "Канал CloudCode/Gemini не отвечает. Нажмите «Починить автоматически» для сброса узла и Instant Wake.",
-                        true, "channels");
-                }
+                    report.AppendLine(FormatXRayAndPwp5ReportSection(_lastDiagMatrix, _lastDiagPwp5));
+                    report.AppendLine(string.Format("\r\n[Причинность Diagnostics 3.0] {0} ({1}%): {2}",
+                        rootRep.PrimaryCauseId, rootRep.ConfidencePct, rootRep.TitleRu));
 
-                // ----------------------------------------------------------------
-                // 8. ANTIGRAVITY IDE PROXY, SANCTIONS PATCH & LANGUAGE SERVER
-                // ----------------------------------------------------------------
-                SetDiagItem("ide_check", DiagItemState.Running, "проверка", "", false, "");
-                report.AppendLine("\r\n[6/9] Патч Antigravity, AG_LS_PROXY, MCP Guard и логи IDE:");
-                if (_optAntigravity && _optMcpTerminal)
-                {
-                    report.AppendLine("  ✓ [OK] Терминал Antigravity & MCP-серверы (npx/uvx/Python) защищены изолированно.");
-                }
-                List<string> sanctionPatchLogs;
-                bool diagAnyPatchedNow;
-                diagLsPatched = PatchAntigravitySanctionsAndProxy(out sanctionPatchLogs, false, out diagAnyPatchedNow);
-                bool ideSanctionIssue = false;
-                foreach (var sLog in sanctionPatchLogs)
-                {
-                    if (sLog.Contains("АВТО-ПАТЧ")) { issuesFound++; issuesFixed++; }
-                    else if (sLog.Contains("⚠") || sLog.Contains("✗") || sLog.Contains("ОТСУТСТВУЕТ"))
+                    report.AppendLine("\r\n=== 📌 РЕКОМЕНДАЦИИ ===");
+                    int recNum = 1;
+                    if (ctx.ForeignKey)
                     {
-                        issuesFound++;
-                        ideSanctionIssue = true;
+                        report.AppendLine(string.Format("  {0}. Вставлен ключ от другого VPN. Переключитесь на FREE через «Ключ» или вставьте действующий ключ PixelTunnel.", recNum++));
                     }
-                    report.AppendLine(sLog);
-                }
-
-                bool envJustRepaired = false;
-                bool diagAgEnvLive;
-                int diagAgEnvPort;
-                string diagAgEnvVal = GetCurrentAgLsProxyState(out diagAgEnvLive, out diagAgEnvPort);
-                bool agEnvHealthy = !string.IsNullOrEmpty(diagAgEnvVal) && diagAgEnvLive;
-                if (agEnvHealthy)
-                {
-                    report.AppendLine(string.Format("  ✓ [OK] AG_LS_PROXY env: {0} (порт :{1} активен).", diagAgEnvVal, diagAgEnvPort));
-                }
-                else if (_optAntigravity)
-                {
-                    if (_isConnected && IsLocalPortOpen(_activeHttpPort, 150) && autoFix)
+                    if (!string.IsNullOrEmpty(ctx.LicErrSummary))
                     {
-                        string pUrl = string.Format("http://127.0.0.1:{0}", _activeHttpPort);
-                        SetAgLsProxyEnv(pUrl, true);
-                        PurgeGlobalCliProxyEnvVars();
-                        BroadcastEnvironmentChange();
-                        envJustRepaired = true;
-                        agEnvHealthy = true;
-                        issuesFound++;
-                        issuesFixed++;
-                        report.AppendLine(string.Format("  ⚡ [АВТО-ФИКС] AG_LS_PROXY env восстановлена -> {0}.", pUrl));
+                        report.AppendLine(string.Format("  {0}. Проверьте ключ ({1}) или переключитесь на FREE через «Ключ».", recNum++, ctx.LicErrSummary));
                     }
-                    else if (_isConnected)
+                    if (!string.IsNullOrEmpty(ctx.ThirdPartyTun))
                     {
-                        issuesFound++;
-                        report.AppendLine(string.Format("  ✗ [ПРОБЛЕМА АНТИГРАВИТИ] AG_LS_PROXY env: {0}.", string.IsNullOrEmpty(diagAgEnvVal) ? "не задана" : (diagAgEnvVal + " (порт закрыт)")));
+                        report.AppendLine(string.Format("  {0}. Отключите сторонний VPN/TUN ({1}) при использовании TUN-режима.", recNum++, ctx.ThirdPartyTun));
                     }
-                    else
+                    if (ctx.StaleAgCount > 0)
                     {
-                        report.AppendLine("  ℹ [ИНФО] AG_LS_PROXY выставится автоматически при старте туннеля.");
+                        report.AppendLine(string.Format("  {0}. Нажмите «Перезапустить IDE», чтобы Antigravity IDE перечитала AG_LS_PROXY.", recNum++));
                     }
-                }
-
-                DateTime agCutoffUtc = GetAntigravityStateCutoffUtc();
-                int staleLsCount = CountProcessesStartedBefore(new[] { "language_server", "language_server_windows_x64" }, agCutoffUtc);
-                if (staleLsCount > 0 && (diagAnyPatchedNow || envJustRepaired || autoFix))
-                {
-                    if (autoFix && !IsAiStreamActivelyFlowing())
+                    if (_lastDiagMatrix != null && _lastDiagMatrix.Available &&
+                        !string.IsNullOrEmpty(_lastDiagMatrix.SummaryRu) &&
+                        !string.Equals(_lastDiagMatrix.Classification, "HEALTHY", StringComparison.OrdinalIgnoreCase))
                     {
-                        int restarted = RestartStaleLanguageServers(agCutoffUtc);
-                        if (restarted > 0)
-                        {
-                            staleLsCount = 0;
-                            issuesFound++;
-                            issuesFixed++;
-                            report.AppendLine(string.Format("  ⚡ [АВТО-ФИКС] Перезапущено устаревших процессов language_server: {0}.", restarted));
-                        }
+                        report.AppendLine(string.Format("  {0}. [X-Ray {1}] {2}", recNum++, _lastDiagMatrix.Classification, _lastDiagMatrix.SummaryRu));
                     }
-                    else
+                    if (!ctx.Snap.ChannelsAllHealthy && string.IsNullOrEmpty(ctx.LicErrSummary) && !ctx.ForeignKey)
                     {
-                        issuesFound++;
-                        report.AppendLine(string.Format("  ⚠ [УСТАРЕВШИЙ LS] Обнаружен language_server ({0}), запущенный до обновления AG_LS_PROXY.", staleLsCount));
+                        report.AppendLine(string.Format("  {0}. Проверьте доступ к каналам AI или отправьте отчёт диагностики в канал проекта {1}.", recNum++, GetCommunityChannelHandle()));
                     }
-                }
-
-                string agLogBanner, agValUrl;
-                Color agLogCol;
-                List<string> agDiagLines;
-                bool hasFreshLsError;
-                InspectAntigravityLogs(true, out agLogBanner, out agLogCol, out agValUrl, out agDiagLines, out hasFreshLsError);
-                bool hasRelaunchTipInLogs = false;
-                foreach (var dl in agDiagLines)
-                {
-                    if (dl.IndexOf("Перезапустить Antigravity в туннеле", StringComparison.OrdinalIgnoreCase) >= 0)
-                        hasRelaunchTipInLogs = true;
-                    if (dl.Contains("✗") && hasFreshLsError) issuesFound++;
-                    report.AppendLine(dl);
-                }
-
-                bool hasRouteOrTimeoutBanner = hasFreshLsError && agLogBanner != null &&
-                    (agLogBanner.IndexOf("блок региона", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                     agLogBanner.IndexOf("loadCodeAssist timeout", StringComparison.OrdinalIgnoreCase) >= 0);
-
-                if (autoFix && hasRouteOrTimeoutBanner && !IsAiStreamActivelyFlowing())
-                {
-                    int restartedLs = 0;
-                    foreach (var lsName in new[] { "language_server", "language_server_windows_x64" })
+                    if (recNum == 1)
                     {
-                        Process[] lsProcs = GetProcessesByNameSafe(lsName);
-                        try
-                        {
-                            foreach (var p in lsProcs)
-                            {
-                                try { p.Kill(); restartedLs++; } catch { }
-                            }
-                        }
-                        finally { DisposeProcessArray(lsProcs); }
+                        report.AppendLine("  1. Все ключевые проверки завершены — локальные конфиги и шлюз в актуальном состоянии.");
                     }
-                    if (restartedLs > 0)
-                    {
-                        issuesFound++;
-                        issuesFixed++;
-                        report.AppendLine("  ⚡ [АВТО-СБРОС СЕССИИ] Перезапущен фоновый language_server без закрытия вкладок -> зависший кэш ошибки очищен!");
-                    }
-                }
 
-                int staleAgCount = CountProcessesStartedBefore(new[] { "Antigravity" }, agCutoffUtc);
-                if (staleAgCount > 0 && _optAntigravity)
-                {
-                    issuesFound++;
-                    _forceShowAgBannerOnNextCheck = true;
-                    RunOnUiThread(delegate { CheckAntigravityPreTunnelState(); });
-                    report.AppendLine("  ⚠ [УСТАРЕВШИЙ ПРОЦЕСС IDE] Antigravity.exe запущен ДО включения туннеля — нажмите «Рестарт IDE» в главном окне.");
-                }
+                    _lastSupportPassport = BuildCompactSupportPassport(
+                        ctx.PoisonedHosts, ctx.HostsHealed, ctx.SslMitm,
+                        ctx.NodeMatrix, ctx.AgCode, ctx.GemCode, ctx.OAuthCode, ctx.YaCode,
+                        ctx.ThirdPartyTun, ctx.LsPatched,
+                        _optAntigravity, _optCursorAi, _optSocialWeb, _optDiscordYt);
 
-                if (autoFix)
-                {
-                    var aiFixedList = HealAiEditorsAndServices(true, false, _optAntigravity, _optCursorAi, _optDiscordYt, _optSocialWeb, false);
-                    foreach (var aiItem in aiFixedList)
-                    {
-                        issuesFixed++;
-                        report.AppendLine("  ⚡ [АВТО-ФИКС AI] " + aiItem);
-                    }
-                }
-
-                if (staleAgCount > 0 || hasRelaunchTipInLogs)
-                {
-                    SetDiagItem("ide_check", DiagItemState.Warn, "нужен рестарт IDE",
-                        "Antigravity.exe запущен до туннеля и не получил AG_LS_PROXY. Нажмите «Рестарт IDE» в главном окне.",
-                        false, "");
-                }
-                else if (staleLsCount > 0 || (!agEnvHealthy && _isConnected && _optAntigravity) || ideSanctionIssue)
-                {
-                    SetDiagItem("ide_check", DiagItemState.Warn,
-                        staleLsCount > 0 ? "устарел LS" : "требуется настройка",
-                        "Нажмите «Починить автоматически» для обновления AG_LS_PROXY и перезапуска language_server.",
-                        true, "ide");
-                }
-                else
-                {
-                    SetDiagItem("ide_check", DiagItemState.Ok,
-                        diagLsPatched ? "патч + proxy OK" : "готов",
-                        "", false, "");
-                }
-
-                if (PixelCoreService.UsingGoEngine && PixelCoreService.IsRunning)
-                {
-                    try { PixelCoreService.SyncGoTelemetryAsync().GetAwaiter().GetResult(); } catch { }
-                    _lastDiagPwp5 = PixelCoreService.GetLatestPwp5DiagSnapshot();
-                }
-                else if (_lastDiagPwp5 == null)
-                {
-                    _lastDiagPwp5 = PixelCoreService.GetLatestPwp5DiagSnapshot();
-                }
-
-                report.AppendLine(FormatXRayAndPwp5ReportSection(_lastDiagMatrix, _lastDiagPwp5));
-
-                report.AppendLine("\r\n=== 📌 РЕКОМЕНДАЦИИ ===");
-                int recNum = 1;
-                if (diagForeignKey)
-                {
-                    report.AppendLine(string.Format("  {0}. Вставлен ключ от другого VPN. Переключитесь на FREE через «Ключ» или вставьте действующий ключ PixelTunnel.", recNum++));
-                }
-                if (!string.IsNullOrEmpty(diagLicErrSummary))
-                {
-                    report.AppendLine(string.Format("  {0}. Проверьте ключ ({1}) или переключитесь на FREE через «Ключ».", recNum++, diagLicErrSummary));
-                }
-                if (!string.IsNullOrEmpty(diagThirdPartyTun))
-                {
-                    report.AppendLine(string.Format("  {0}. Отключите сторонний VPN/TUN ({1}) при использовании TUN-режима.", recNum++, diagThirdPartyTun));
-                }
-                if (staleAgCount > 0)
-                {
-                    report.AppendLine(string.Format("  {0}. Нажмите «Рестарт IDE» в главном окне PixelTunnel, чтобы Antigravity IDE перечитала AG_LS_PROXY.", recNum++));
-                }
-                if (_lastDiagMatrix != null && _lastDiagMatrix.Available &&
-                    !string.IsNullOrEmpty(_lastDiagMatrix.SummaryRu) &&
-                    !string.Equals(_lastDiagMatrix.Classification, "HEALTHY", StringComparison.OrdinalIgnoreCase))
-                {
-                    report.AppendLine(string.Format("  {0}. [X-Ray {1}] {2}", recNum++, _lastDiagMatrix.Classification, _lastDiagMatrix.SummaryRu));
-                }
-                if (!channelsOk && string.IsNullOrEmpty(diagLicErrSummary) && !diagForeignKey)
-                {
-                    report.AppendLine(string.Format("  {0}. Провайдер ограничивает канал к Cloudflare (ТСПУ 16 КБ фриз). Попробуйте другую сеть (Wi-Fi / мобильный интернет) или отправьте отчёт диагностики в канал проекта {1}.", recNum++, GetCommunityChannelHandle()));
-                }
-                if (recNum == 1)
-                {
-                    report.AppendLine("  1. Все ключевые проверки завершены — локальные конфиги и шлюз в актуальном состоянии.");
-                }
-
-                _lastSupportPassport = BuildCompactSupportPassport(
-                    diagPoisonedHosts, diagHostsHealed, diagSslMitm,
-                    diagNodeMatrix, diagAgCode, diagGemCode, diagOAuthCode, diagYaCode,
-                    diagThirdPartyTun, diagLsPatched,
-                    _optAntigravity, _optCursorAi, _optSocialWeb, _optDiscordYt);
-
-                sw.Stop();
-                report.AppendLine(string.Format("\r\n╚══ Диагностика завершена за {0} мс | Найдено: {1} | Исправлено: {2} ══╝", sw.ElapsedMilliseconds, issuesFound, issuesFixed));
+                    sw.Stop();
+                    report.AppendLine(string.Format("\r\n╚══ Диагностика завершена за {0} мс | Найдено: {1} | Исправлено: {2} ══╝", sw.ElapsedMilliseconds, ctx.IssuesFound, ctx.IssuesFixed));
                 });
             }
             catch (Exception diagEx)
             {
-                issuesFound++;
+                ctx.IssuesFound++;
                 report.AppendLine("  ✗ [ОШИБКА ДИАГНОСТИКИ] " + diagEx.Message);
             }
             finally
@@ -11831,24 +14852,24 @@ namespace PixelTunnel
 
             try
             {
-                string finalReport = report.ToString();
-                _lastDiagReport = finalReport;
+                _lastDiagReport = report.ToString();
 
                 if (autoFix && !isAutoDiagCli)
                 {
-                    _diagFixActionNotice = issuesFixed > 0
-                        ? string.Format("Выполнено исправлений: {0}. Проверки перепроверены.", issuesFixed)
-                        : "Восстановление выполнено — все каналы проверены.";
+                    int remain = CountRemainingManualOrFailedChecks(_lastDiagRootReport);
+                    _diagFixActionNotice = ctx.IssuesFixed > 0
+                        ? string.Format("Готово: исправлено {0} · Осталось вручную: {1}", ctx.IssuesFixed, remain)
+                        : (remain > 0
+                            ? string.Format("Автоматический ремонт не потребовался · Осталось вручную: {0}", remain)
+                            : "Восстановление выполнено — все каналы проверены.");
+                    _diagFixSummaryPill = _diagFixActionNotice;
                 }
 
                 RunOnUiThread(delegate
                 {
                     RefreshAiTelemetryBanner();
                     CheckAntigravityPreTunnelState();
-                    if (_activeModalKind == "diag")
-                    {
-                        BuildDiagModalContent(false);
-                    }
+                    RefreshDiagModalIfOpen();
                 });
 
                 if (isAutoDiagCli)
@@ -12064,6 +15085,45 @@ namespace PixelTunnel
                 {
                     RunOnUiThread(delegate { RefreshAiTelemetryBanner(); });
                 }
+                if (_idleMonitorTickCounter % 6 == 1 && Interlocked.CompareExchange(ref _watchdogCheckRunning, 1, 0) == 0)
+                {
+                    Task.Run(() =>
+                    {
+                        try
+                        {
+                            string thirdTun;
+                            CheckOtherThirdPartyTunAdapters(out thirdTun);
+                            string extDesync = PixelCoreService.DetectExternalDesyncProcess();
+                            bool shouldToast;
+                            string toastTitle;
+                            string toastBody;
+                            _watchdogState.EvaluateTick(
+                                DateTime.UtcNow,
+                                PixelCoreService.IsRunning,
+                                _isConnected,
+                                thirdTun,
+                                extDesync,
+                                _wasManualStop,
+                                out shouldToast,
+                                out toastTitle,
+                                out toastBody);
+                            RunOnUiThread(delegate
+                            {
+                                UpdateWatchdogBannerUi();
+                                UpdateSmartTrayVisuals();
+                                if (shouldToast && _trayIcon != null)
+                                {
+                                    try { _trayIcon.ShowBalloonTip(4500, toastTitle, toastBody, System.Windows.Forms.ToolTipIcon.Warning); } catch { }
+                                }
+                            });
+                        }
+                        catch { }
+                        finally
+                        {
+                            Interlocked.Exchange(ref _watchdogCheckRunning, 0);
+                        }
+                    });
+                }
                 if (!_isConnected || _isBusy || _isDiagRunning) return;
 
                 string licErr = PixelCoreService.LastLicenseError;
@@ -12270,6 +15330,12 @@ namespace PixelTunnel
                     {
                         try { await PixelCoreService.SyncGoTelemetryAsync(); } catch { }
                     }
+                    _speedHistory.PushCounters(PixelCoreService.BytesDown, PixelCoreService.BytesUp, DateTime.UtcNow);
+                    RunOnUiThread(delegate
+                    {
+                        UpdateLiveSparklineUi();
+                        UpdateSmartTrayVisuals();
+                    });
 
                     int ms = PixelCoreService.LivePingMs;
                     if (ms <= 0) ms = PixelCoreService.ActiveNodeLatencyMs;
@@ -12644,6 +15710,8 @@ namespace PixelTunnel
                 { "proxy_all", false },
                 { "tun_mode", _optTunMode },
                 { "wsl_bridge", _optWslBridge },
+                { "lan_sharing", _optLanSharing },
+                { "lan_proxy_all", _optLanProxyAll },
                 { "instant_wake", _optInstantWake }
             };
             return MiniJson.Serialize(payload);
@@ -13236,11 +16304,13 @@ namespace PixelTunnel
             ReadCustomRulesConfig(out prxCsv, out dirCsv, out edsCsv);
             string dummyTun;
             bool nodeIsPro = !string.IsNullOrWhiteSpace(uuid) && !IsLegacyOrFreeKey(uuid);
-            bool effectiveTun = _optTunMode && nodeIsPro && !CheckOtherThirdPartyTunAdapters(out dummyTun);
+            bool effectiveTun = ComputeEffectiveTunMode(nodeIsPro, CheckOtherThirdPartyTunAdapters(out dummyTun), routeMedia, routeWeb, _optTunMode);
             string v2Json = string.Format(@"{{
     ""smart_pac"": {0},
     ""pac_rev"": {1},
     ""wsl_bridge"": {2},
+    ""lan_sharing"": {12},
+    ""lan_proxy_all"": {13},
     ""tun_mode"": {10},
     ""instant_wake"": {11},
     ""proxy_all"": false,
@@ -13268,7 +16338,9 @@ namespace PixelTunnel
                 JoinJsonStrings(ParseDomainCsv(prxCsv)),
                 JoinJsonStrings(ParseDomainCsv(dirCsv)),
                 effectiveTun ? "true" : "false",
-                _optInstantWake ? "true" : "false");
+                _optInstantWake ? "true" : "false",
+                _optLanSharing ? "true" : "false",
+                _optLanProxyAll ? "true" : "false");
 
             return string.Format(@"{{
   ""preferredRegion"": ""{15}"",
