@@ -2,7 +2,7 @@
   <img src="docs/avatar.png" alt="PixelTunnel" width="68" />
 </p>
 
-# PixelTunnel v3.0.4 — Open-Source AI & IDE Unlocker (Antigravity, Cursor, Claude Code, Windsurf)
+# PixelTunnel v3.0.5 — Open-Source AI & IDE Unlocker (Antigravity, Cursor, Claude Code, Windsurf)
 
 [![Release](https://img.shields.io/github/v/release/keenfolk1-lgtm/antigravity-unlocker?label=release&color=2ea44f)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-blue)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
@@ -17,10 +17,10 @@
 - 📢 **Telegram-канал по обходу (обновления, гайды и помощь)**: [t.me/pixel_antigravity_fix](https://t.me/pixel_antigravity_fix)
 - 🌐 **Официальный сайт / Статус проекта**: [pixelstore.space](https://pixelstore.space/)
 - 💖 **Поддержать бесплатные серверы (Донат)**: [ai.pixelstore.space/donate](https://ai.pixelstore.space/donate)
-- 📦 **Скачать готовый билд**: [GitHub Releases (v3.0.4)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
+- 📦 **Скачать готовый билд**: [GitHub Releases (v3.0.5)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
 
 <p align="center">
-  <img src="docs/ui.png" alt="PixelTunnel v3.0.4 UI — Obsidian Precision + PRISM ASCII" width="760" />
+  <img src="docs/ui.png" alt="PixelTunnel v3.0.5 UI — Obsidian Precision + PRISM ASCII" width="760" />
   <br />
   <sub>Интерфейс PixelTunnel (Obsidian Precision · PRISM ASCII · Windows WPF + встроенное Go uTLS ядро)</sub>
 </p>
@@ -33,6 +33,11 @@
 </table>
 
 ![Схема маршрутизации PixelTunnel](docs/architecture.png)
+
+## Что нового в v3.0.5
+- **Новый чистый NL-сервер (`46.8.112.107`) и авто-маршрутизация `v5_transports`**: по умолчанию включены проверенные каналы `Phantom-TLS` (`www.svt.se`, `www.heise.de`) и обновлённая `Hydra-16 v2` без 16 КБ ТСПУ-фризов.
+- **Anti-16KB `Hydra-16 v2` + `Phantom-TLS` с проверкой `36KB`-гейтом**: размер чанка снижен с `3584` до `2400 Б`, разделены сессии AI/Telegram и bulk-трафика, добавлен 12-секундный watchdog зависшего кадра (`firstSentAt` / `OutOfOrderGapAge`) и ротация Cloudflare Anycast `/16`.
+- **X-Ray Диагностика 2.0**: кнопка диагностики и `GET /__pixelcore/v4/diag-matrix` автоматически строят матрицу проходимости провайдера (`Phantom-TLS`, `Hydra-16`, Direct) и формируют расширенный профиль ТСПУ в отчёте.
 
 ## Что нового в v3.0.4
 - **Совместимость с серверным анти-16KB фиксом `Hydra-16` + QoS-приоритет для `AI Studio` и `Gemini`**: домены `aistudio.google.com`, `ai.studio`, `gemini.google.com`, `makersuite.google.com`, `accounts.google.com` и `cloudcode-pa.googleapis.com` переведены в приоритетную real-time AI-сессию (`3` параллельных воркера вместо `2`), что устраняет голодание OAuth2 / AI Studio на фоне загруженных потоков IDE.

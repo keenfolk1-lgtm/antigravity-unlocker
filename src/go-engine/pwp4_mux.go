@@ -571,6 +571,10 @@ type MuxManager struct {
 	pwp5BulkLabel        string
 	pwp5BulkMigrating    atomic.Bool
 	pwp5BulkLastUsedNano atomic.Int64
+	pwp5StreamPingGrace  time.Duration
+	pwp5UpgradeRunning   atomic.Bool
+	phantomNegMu         sync.Mutex
+	phantomNegCache      map[string]time.Time
 }
 
 // NodeProbeStatus reports cached status for /__pixelcore/telemetry and X-Ray.
@@ -599,6 +603,7 @@ func NewMuxManager(cfg *EngineConfig, resolver *DohResolver) *MuxManager {
 		nodeStatuses:     make(map[string]NodeProbeStatus),
 		wsVerifiedIPs:    make(map[string]wsCleanEndpoint),
 		cf16KBClamped:    make(map[string]time.Time),
+		phantomNegCache:  make(map[string]time.Time),
 		selector:         sel,
 		mediaPool:        NewMediaSessionPool(),
 		activeProto:      "PWP-4",
@@ -723,6 +728,27 @@ func (m *MuxManager) UpdateConfig(cfg *EngineConfig) {
 	m.mu.Unlock()
 }
 
+func (m *MuxManager) hasDirectNonCFNode() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	cfg := m.cfg
+	m.mu.Unlock()
+	if cfg == nil {
+		return false
+	}
+	if strings.TrimSpace(cfg.ActiveNode.Host) != "" && !isWSHost(cfg.ActiveNode) {
+		return true
+	}
+	for _, n := range cfg.Nodes {
+		if strings.TrimSpace(n.Host) != "" && !isWSHost(n) {
+			return true
+		}
+	}
+	return false
+}
+
 // WarmConnect initializes the primary session and pre-warms standby.
 // On dual-capable nodes (full-duplex WS/PWP-4 + Hydra-16), full-duplex WS/PWP-4 is preferred first
 // so unclamped ISPs get full line speed and low ping; Hydra-16 activates automatically on 16KB TSPU clamping.
@@ -732,12 +758,12 @@ func (m *MuxManager) WarmConnect(ctx context.Context) error {
 	override := m.dialNodeOverride
 	m.mu.Unlock()
 
+	clamped16 := m.isNetwork16KBClamped(m.currentNetFingerprint())
 	if override == nil && m.shouldPreferPWP5Primary(cfg) {
-		clamped16 := m.isNetwork16KBClamped(m.currentNetFingerprint())
 		allowHydra := clamped16 || !hasLegacyMuxConfigured(cfg)
 		if _, _, p5Err := m.getOrConnectPWP5SessionWithMode(ctx, "ai", allowHydra); p5Err == nil {
 			return nil
-		} else if allowHydra && clamped16 {
+		} else if allowHydra && clamped16 && !m.hasDirectNonCFNode() {
 			return p5Err
 		}
 	}
@@ -745,8 +771,8 @@ func (m *MuxManager) WarmConnect(ctx context.Context) error {
 	wsCtx := ctx
 	var wsCancel context.CancelFunc
 	if override == nil && hasPWP5Configured(cfg) {
-		if dl, ok := ctx.Deadline(); !ok || time.Until(dl) > 10*time.Second {
-			wsCtx, wsCancel = context.WithTimeout(ctx, 10*time.Second)
+		if dl, ok := ctx.Deadline(); !ok || time.Until(dl) > 16*time.Second {
+			wsCtx, wsCancel = context.WithTimeout(ctx, 16*time.Second)
 		}
 	}
 	_, err := m.getOrConnectRole(wsCtx, "ai")
@@ -760,7 +786,7 @@ func (m *MuxManager) WarmConnect(ctx context.Context) error {
 		return nil
 	}
 
-	if override == nil && hasPWP5Configured(cfg) && !errors.Is(err, ErrLicenseRejected) && !errors.Is(ctx.Err(), context.Canceled) {
+	if override == nil && hasPWP5Configured(cfg) && !clamped16 && !errors.Is(err, ErrLicenseRejected) && !errors.Is(ctx.Err(), context.Canceled) {
 		m.markNetwork16KBClamped(m.currentNetFingerprint(), err.Error())
 		fbCtx, fbCancel := m.deriveHydraFallbackContext(ctx)
 		defer fbCancel()
@@ -829,6 +855,7 @@ func (m *MuxManager) OpenStreamWithPayload(ctx context.Context, role, targetHost
 	pwp5Override := m.pwp5FallbackOverride
 	m.mu.Unlock()
 
+	clamped16 := m.isNetwork16KBClamped(m.currentNetFingerprint())
 	preferPWP5 := m.shouldPreferPWP5Primary(cfg)
 	if preferPWP5 {
 		if pwp5Override != nil {
@@ -836,11 +863,10 @@ func (m *MuxManager) OpenStreamWithPayload(ctx context.Context, role, targetHost
 				return conn, nodeUsed, nil
 			}
 		} else if override == nil {
-			clamped16 := m.isNetwork16KBClamped(m.currentNetFingerprint())
 			allowHydra := m.ActivePWP5SessionOnlyCheck() || clamped16 || !hasLegacyMuxConfigured(cfg)
 			if conn, nodeUsed, p5Err, handled := m.openPWP5StreamIfEnabled(ctx, role, targetHost, targetPort, initialData, allowHydra); handled && conn != nil {
 				return conn, nodeUsed, nil
-			} else if clamped16 {
+			} else if clamped16 && !m.hasDirectNonCFNode() {
 				if p5Err == nil {
 					p5Err = errors.New("hydra-16 stream unavailable on 16kb-clamped network")
 				}
@@ -853,8 +879,8 @@ func (m *MuxManager) OpenStreamWithPayload(ctx context.Context, role, targetHost
 	wsCtx := ctx
 	var wsCancel context.CancelFunc
 	if canFallbackHydra && !m.hasLiveAISession() {
-		if dl, ok := ctx.Deadline(); !ok || time.Until(dl) > 10*time.Second {
-			wsCtx, wsCancel = context.WithTimeout(ctx, 10*time.Second)
+		if dl, ok := ctx.Deadline(); !ok || time.Until(dl) > 16*time.Second {
+			wsCtx, wsCancel = context.WithTimeout(ctx, 16*time.Second)
 		}
 	}
 	st, nodeUsed, err := m.openMuxClientStream(wsCtx, role, targetHost, targetPort, initialData)
@@ -866,6 +892,7 @@ func (m *MuxManager) OpenStreamWithPayload(ctx context.Context, role, targetHost
 	}
 
 	if canFallbackHydra &&
+		!clamped16 &&
 		!errors.Is(err, ErrLicenseRejected) &&
 		!errors.Is(err, ErrMuxStreamReset) &&
 		!errors.Is(ctx.Err(), context.Canceled) {
@@ -1245,6 +1272,10 @@ func (m *MuxManager) TriggerInstantWake(reason string) (failoverMs int64, err er
 	m.connectGen.Add(1)
 	m.instantWakeCount.Add(1)
 	m.closePWP5Session()
+	ResetUTLSSessionCache("")
+	if reason == "key_activated" {
+		m.clearPhantomNegCache()
+	}
 	m.PublishXRayEvent(XRayEvent{
 		Kind:   "wake",
 		Detail: fmt.Sprintf("Instant Wake triggered (%s); refreshing carriers", reason),
@@ -1624,6 +1655,17 @@ func (m *MuxManager) getOrConnectRole(ctx context.Context, role string) (*Client
 	}
 	pwp5Conf := hasPWP5Configured(m.cfg)
 	candidates = m.selectCandidateNodesLocked(role)
+	if m.isNetwork16KBClampedLocked(m.currentNetFingerprint()) {
+		var nonWS []NodeConfig
+		for _, cn := range candidates {
+			if !isWSHost(cn) {
+				nonWS = append(nonWS, cn)
+			}
+		}
+		if len(nonWS) > 0 {
+			candidates = nonWS
+		}
+	}
 	gen = m.connectGen.Load()
 	m.mu.Unlock()
 
@@ -1642,9 +1684,9 @@ func (m *MuxManager) getOrConnectRole(ctx context.Context, role string) (*Client
 		if baseCtx == nil {
 			baseCtx = context.Background()
 		}
-		dialTimeout := 15 * time.Second
+		dialTimeout := 16 * time.Second
 		if pwp5Conf {
-			dialTimeout = 10 * time.Second
+			dialTimeout = 16 * time.Second
 		}
 		dialCtx, dialCancel := context.WithTimeout(baseCtx, dialTimeout)
 		go func(c *roleDialCall, cands []NodeConfig, g uint64) {
@@ -2493,6 +2535,7 @@ func (m *MuxManager) dialPWPOnEndpoint(
 			RootCAs:            rootCAs,
 			ForceHTTP1ALPN:     true,
 			InsecureTestOnly:   insecure,
+			StepTimeout:        2200 * time.Millisecond,
 			NetFingerprint:     netFP,
 			DialControl:        m.getDialControl(),
 		})
@@ -3023,6 +3066,51 @@ func shouldClosePrimaryAfterPingFailure(sess *ClientMuxSession, activeRxGrace ti
 	return sess.TimeSinceLastRx() >= activeRxGrace
 }
 
+func (m *MuxManager) checkPWP5SessionWatchdog(sess *PWP5Session, role string, isBulk bool, now time.Time) {
+	if m == nil || sess == nil || sess.Closed() || sess.ActiveStreamCount() == 0 {
+		return
+	}
+	unackedAge := sess.OldestUnackedAge(now)
+	gapAge := sess.OutOfOrderGapAge(now)
+	if unackedAge > 12*time.Second || gapAge > 10*time.Second {
+		go m.migratePWP5SessionForSlot(sess, nil, role, isBulk, fmt.Errorf("proactive stall watchdog: unacked=%v gap=%v", unackedAge.Round(time.Second), gapAge.Round(time.Second)))
+		return
+	}
+	if sess.IsReliableStream() {
+		_, _, lastRx, _ := sess.Stats()
+		if !lastRx.IsZero() && now.Sub(lastRx) > 20*time.Second {
+			if sess.TryBeginPingWatchdog() {
+				_ = sess.SendPing()
+				grace := m.pwp5StreamPingGrace
+				if grace <= 0 {
+					grace = 6 * time.Second
+				}
+				go func(s *PWP5Session, baselineRx time.Time, wait time.Duration) {
+					defer s.EndPingWatchdog()
+					timer := time.NewTimer(wait)
+					defer timer.Stop()
+					select {
+					case <-m.stopCh:
+						return
+					case <-s.Done():
+						return
+					case <-timer.C:
+					}
+					if s.Closed() || s.ActiveStreamCount() == 0 || m.isStopped() {
+						return
+					}
+					_, _, curRx, _ := s.Stats()
+					if !curRx.After(baselineRx) {
+						m.migratePWP5SessionForSlot(s, nil, role, isBulk, errors.New("stream carrier ping watchdog: no rx within 6s"))
+					}
+				}(sess, lastRx, grace)
+			}
+			return
+		}
+	}
+	_ = sess.SendPing()
+}
+
 func (m *MuxManager) standbyMaintenanceLoop() {
 	// Keep standby session warm and probe health periodically via FramePing
 	ticker := time.NewTicker(15 * time.Second)
@@ -3036,23 +3124,11 @@ func (m *MuxManager) standbyMaintenanceLoop() {
 			bulkSess, _ := m.ActivePWP5BulkSession()
 			if aiSess != nil || bulkSess != nil {
 				now := time.Now()
-				if aiSess != nil && aiSess.ActiveStreamCount() > 0 {
-					_, _, lastRx, _ := aiSess.Stats()
-					if !lastRx.IsZero() && now.Sub(lastRx) > 25*time.Second && aiSess.OldestUnackedAge(now) > 15*time.Second {
-						go m.migratePWP5SessionForSlot(aiSess, nil, "ai", false, errors.New("proactive stall watchdog: rx>25s unacked>15s"))
-					} else {
-						_ = aiSess.SendPing()
-					}
-				}
+				m.checkPWP5SessionWatchdog(aiSess, "ai", false, now)
 				if bulkSess != nil {
 					if bulkSess.ActiveStreamCount() > 0 {
 						m.pwp5BulkLastUsedNano.Store(now.UnixNano())
-						_, _, lastRx, _ := bulkSess.Stats()
-						if !lastRx.IsZero() && now.Sub(lastRx) > 25*time.Second && bulkSess.OldestUnackedAge(now) > 15*time.Second {
-							go m.migratePWP5SessionForSlot(bulkSess, nil, "media", true, errors.New("proactive bulk stall watchdog"))
-						} else {
-							_ = bulkSess.SendPing()
-						}
+						m.checkPWP5SessionWatchdog(bulkSess, "media", true, now)
 					} else if lastUsed := m.pwp5BulkLastUsedNano.Load(); lastUsed > 0 && now.Sub(time.Unix(0, lastUsed)) > 3*time.Minute {
 						m.closePWP5BulkSession()
 					}

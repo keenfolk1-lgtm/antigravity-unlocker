@@ -61,6 +61,7 @@ type LocalProxyServer struct {
 	tempExpiryTimer *time.Timer
 
 	onRulesReloaded func(cfg *EngineConfig, pacRev uint64)
+	diagMatrixHook  func(ctx context.Context) DiagMatrixReport
 	stopOnce        sync.Once
 	stopCh          chan struct{}
 }
@@ -510,16 +511,23 @@ func (s *LocalProxyServer) UpdateManifestDoc(doc *ManifestDocument, src string) 
 	var cb func(*EngineConfig, uint64)
 	var rev uint64
 	var updated *EngineConfig
+	var shouldUpgradeV5 bool
 
 	s.mu.Lock()
 	s.manifestVer = doc.Ver
 	s.manifestSrc = src
 	if s.cfg != nil {
+		hadPhantom := hasPhantomTLSConfigured(s.cfg)
 		updated = s.cfg.Clone()
 		ApplyManifestToConfig(updated, doc)
 		s.cfg = updated
 		if s.mux != nil {
 			s.mux.UpdateConfig(updated)
+			if !hadPhantom && hasPhantomTLSConfigured(updated) {
+				if aiSess, _ := s.mux.ActivePWP5Session(); aiSess != nil && aiSess.ActiveCarrierName() == "hydra-16" {
+					shouldUpgradeV5 = true
+				}
+			}
 		}
 		s.matcher.UpdateFromConfig(updated)
 		rev = s.pacRev.Add(1)
@@ -527,6 +535,9 @@ func (s *LocalProxyServer) UpdateManifestDoc(doc *ManifestDocument, src string) 
 	}
 	s.mu.Unlock()
 
+	if shouldUpgradeV5 && s.mux != nil {
+		go s.mux.TryUpgradeFromHydra16ToPhantomTLS()
+	}
 	if cb != nil && updated != nil {
 		cb(updated, rev)
 	}
@@ -730,6 +741,10 @@ func (s *LocalProxyServer) handleLegacyTelemetry(w http.ResponseWriter) {
 	totalDown := s.bytesDown.Load() + snap.BytesDown
 	manifestVer, manifestSrc := s.manifestInfo()
 	tunSnap := s.tunStatusSnapshot()
+	pwp5Diag := PWP5DiagSnapshot{DPITrace: []string{}, PhantomNegCached: []string{}}
+	if s.mux != nil {
+		pwp5Diag = s.mux.DiagSnapshot()
+	}
 
 	payload := map[string]any{
 		"engine":                EngineName,
@@ -779,6 +794,7 @@ func (s *LocalProxyServer) handleLegacyTelemetry(w http.ResponseWriter) {
 		"tun_status":         tunSnap.Status,
 		"fakeip_entries":     tunSnap.FakeIPEntries,
 		"instant_wake":       cfg.IsInstantWakeEnabled(),
+		"pwp5_diag":          pwp5Diag,
 	}
 	writeJSON(w, http.StatusOK, payload)
 }
@@ -840,6 +856,13 @@ func (s *LocalProxyServer) handleV4API(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 		defer cancel()
 		writeJSON(w, http.StatusOK, s.xray.RunXRay(ctx))
+
+	case "/__pixelcore/v4/diag-matrix":
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		s.handleDiagMatrix(w, r)
 
 	case "/__pixelcore/v4/activate":
 		if r.Method != http.MethodPost {
@@ -914,6 +937,10 @@ func (s *LocalProxyServer) writeV4Status(w http.ResponseWriter) {
 	}
 	manifestVer, manifestSrc := s.manifestInfo()
 	tunSnap := s.tunStatusSnapshot()
+	pwp5Diag := PWP5DiagSnapshot{DPITrace: []string{}, PhantomNegCached: []string{}}
+	if s.mux != nil {
+		pwp5Diag = s.mux.DiagSnapshot()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                    true,
 		"engine":                EngineName,
@@ -971,7 +998,27 @@ func (s *LocalProxyServer) writeV4Status(w http.ResponseWriter) {
 		"fakeip_entries":          tunSnap.FakeIPEntries,
 		"instant_wake":            cfg.IsInstantWakeEnabled(),
 		"temporary_proxy_domains": cfg.ActiveTemporaryProxy(time.Now()),
+		"pwp5_diag":               pwp5Diag,
 	})
+}
+
+func (s *LocalProxyServer) handleDiagMatrix(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 3500*time.Millisecond)
+	defer cancel()
+
+	s.mu.RLock()
+	hook := s.diagMatrixHook
+	s.mu.RUnlock()
+	if hook != nil {
+		writeJSON(w, http.StatusOK, hook(ctx))
+		return
+	}
+	cfg := s.getConfig()
+	if s.mux != nil {
+		writeJSON(w, http.StatusOK, s.mux.RunDiagMatrix(ctx, cfg, s.resolver, s.currentDialControl()))
+		return
+	}
+	writeJSON(w, http.StatusOK, runDiagMatrixStandalone(ctx, cfg, s.resolver, nil, false, s.currentDialControl()))
 }
 
 func (s *LocalProxyServer) scheduleTempExpiryLocked(expiresAt time.Time) {
@@ -1685,6 +1732,9 @@ func (s *LocalProxyServer) handleSOCKS5UDPAssociate(tcpCtrl net.Conn, isWSL bool
 func (s *LocalProxyServer) bridgeTCPConnection(ctx context.Context, client net.Conn, host string, port int, protoLabel string, isWSL bool) {
 	decision := s.matcher.Classify(host)
 	pid, proc := LookupProcessForConnection(client.RemoteAddr(), s.HTTPPort(), s.SOCKSPort())
+	if strings.EqualFold(decision.Action, "PROXY") && IsAIProcessName(proc) && !IsMediaOnlyDomain(host) {
+		decision.Role = "ai"
+	}
 	t0 := time.Now()
 	dialCtx := ctx
 	if _, hasDL := ctx.Deadline(); !hasDL {

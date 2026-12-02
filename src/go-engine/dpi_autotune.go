@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"hash/fnv"
 	"net"
 	"os"
@@ -79,6 +80,8 @@ type DPIAutoTuner struct {
 	promotions     atomic.Int64
 	activeStrategy atomic.Value
 	clockNow       func() time.Time
+	traceMu        sync.Mutex
+	recentTrace    []string
 }
 
 // NewDPIAutoTuner constructs a DPIAutoTuner backed by cachePath (or default state path outside sandbox tests).
@@ -119,6 +122,33 @@ func (t *DPIAutoTuner) ActiveStrategy() string {
 		return v
 	}
 	return ""
+}
+
+// Trace returns a copy of the most recent DPIAutoTuner escalation steps.
+func (t *DPIAutoTuner) Trace() []string {
+	if t == nil {
+		return []string{}
+	}
+	t.traceMu.Lock()
+	defer t.traceMu.Unlock()
+	if len(t.recentTrace) == 0 {
+		return []string{}
+	}
+	out := make([]string, len(t.recentTrace))
+	copy(out, t.recentTrace)
+	return out
+}
+
+func (t *DPIAutoTuner) setTrace(steps []string) {
+	if t == nil {
+		return
+	}
+	t.traceMu.Lock()
+	if len(steps) > 24 {
+		steps = steps[len(steps)-24:]
+	}
+	t.recentTrace = append([]string(nil), steps...)
+	t.traceMu.Unlock()
 }
 
 // Promotions returns how many connections succeeded via fallback escalation.
@@ -505,9 +535,11 @@ func (t *DPIAutoTuner) DialAdaptiveTLS(ctx context.Context, opts AdaptiveDialOpt
 	var firstSubstantiveErr error
 	var lastErr error
 	skipRemainingDecoys := false
+	traceSteps := make([]string, 0, len(ladder))
 
 	for idx, cand := range ladder {
 		if ctx.Err() != nil {
+			t.setTrace(traceSteps)
 			return nil, DPIStrategy{}, ctx.Err()
 		}
 		if cand.UseDecoySNI && skipRemainingDecoys {
@@ -525,6 +557,7 @@ func (t *DPIAutoTuner) DialAdaptiveTLS(ctx context.Context, opts AdaptiveDialOpt
 
 		enableSplit := !cand.DisableSplit && (opts.EnableSplit || idx > 0 || cand.UseDecoySNI || cand.DPIProfile != DPIProfileStandardSplit || cand.ForceTLS12)
 
+		stepStart := time.Now()
 		stepCtx, stepCancel := context.WithTimeout(ctx, stepTimeout)
 		res, err := dialUTLSOnce(stepCtx, UTLSDialOptions{
 			Address:          opts.Address,
@@ -545,13 +578,18 @@ func (t *DPIAutoTuner) DialAdaptiveTLS(ctx context.Context, opts AdaptiveDialOpt
 			DialControl:      opts.DialControl,
 		}, cand.UTLSProfile, stepTimeout)
 		stepCancel()
+		stepMs := time.Since(stepStart).Milliseconds()
 
 		if err == nil {
+			traceSteps = append(traceSteps, fmt.Sprintf("%s:ok(%dms)", cand.Label(), stepMs))
+			t.setTrace(traceSteps)
 			if t != nil {
 				t.RecordSuccess(opts.NetFingerprint, opts.Address, cand, idx > 0)
 			}
 			return res, cand, nil
 		}
+		traceSteps = append(traceSteps, fmt.Sprintf("%s:fail(%dms)", cand.Label(), stepMs))
+		t.setTrace(traceSteps)
 
 		if ctx.Err() != nil {
 			return nil, DPIStrategy{}, ctx.Err()

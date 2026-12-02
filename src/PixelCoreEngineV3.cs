@@ -1049,6 +1049,7 @@ namespace PixelTunnel
 
         private const double NODE_HEALTH_TTL_SEC = 120.0;
         private static readonly List<PixelServerNode> _nodes = new List<PixelServerNode>();
+        private static readonly List<Dictionary<string, object>> _v5Transports = new List<Dictionary<string, object>>();
         private static readonly Dictionary<string, NodeHealthSnapshot> _nodeHealthSnapshots = new Dictionary<string, NodeHealthSnapshot>(StringComparer.OrdinalIgnoreCase);
         private static readonly object _nodesLock = new object();
 
@@ -1229,6 +1230,93 @@ namespace PixelTunnel
             public long BytesUp;
             public long BytesDown;
             public string Error;
+        }
+
+        public sealed class Pwp5DiagSnapshot
+        {
+            public bool HasData;
+            public string Carrier = "";
+            public string Node = "";
+            public string HydraActiveIp = "";
+            public long HydraReqs;
+            public long HydraBodyStalls;
+            public long HydraDecoyHtml;
+            public long HydraTlsHandshakes;
+            public long HydraTlsResumptions;
+            public long HydraBudget;
+            public long HydraTxQueueBytes;
+            public long RxOooLen;
+            public long RxOooGapMs;
+            public long OldestUnackedMs;
+            public long Retransmits;
+            public long AiStreams;
+            public long BulkStreams;
+            public List<string> DpiTrace = new List<string>();
+            public List<string> PhantomNegCached = new List<string>();
+        }
+
+        public sealed class DiagMatrixProbe
+        {
+            public string Target = "";
+            public long TcpMs;
+            public bool HasTlsOk;
+            public bool TlsOk;
+            public bool HasPhantomOk;
+            public bool PhantomOk;
+            public string Probe36kb = "";
+            public long Hydra4kbMs;
+            public string Detail = "";
+        }
+
+        public sealed class DiagMatrixResult
+        {
+            public bool Available;
+            public long DurationMs;
+            public string Classification = "UNKNOWN";
+            public string SummaryRu = "";
+            public string ErrorNote = "";
+            public List<DiagMatrixProbe> Probes = new List<DiagMatrixProbe>();
+        }
+
+        private static readonly object _pwp5DiagLock = new object();
+        private static Pwp5DiagSnapshot _latestPwp5Diag = new Pwp5DiagSnapshot();
+
+        public static Pwp5DiagSnapshot GetLatestPwp5DiagSnapshot()
+        {
+            lock (_pwp5DiagLock)
+            {
+                Pwp5DiagSnapshot src = _latestPwp5Diag ?? new Pwp5DiagSnapshot();
+                return new Pwp5DiagSnapshot
+                {
+                    HasData = src.HasData,
+                    Carrier = src.Carrier ?? "",
+                    Node = src.Node ?? "",
+                    HydraActiveIp = src.HydraActiveIp ?? "",
+                    HydraReqs = src.HydraReqs,
+                    HydraBodyStalls = src.HydraBodyStalls,
+                    HydraDecoyHtml = src.HydraDecoyHtml,
+                    HydraTlsHandshakes = src.HydraTlsHandshakes,
+                    HydraTlsResumptions = src.HydraTlsResumptions,
+                    HydraBudget = src.HydraBudget,
+                    HydraTxQueueBytes = src.HydraTxQueueBytes,
+                    RxOooLen = src.RxOooLen,
+                    RxOooGapMs = src.RxOooGapMs,
+                    OldestUnackedMs = src.OldestUnackedMs,
+                    Retransmits = src.Retransmits,
+                    AiStreams = src.AiStreams,
+                    BulkStreams = src.BulkStreams,
+                    DpiTrace = src.DpiTrace != null ? new List<string>(src.DpiTrace) : new List<string>(),
+                    PhantomNegCached = src.PhantomNegCached != null ? new List<string>(src.PhantomNegCached) : new List<string>()
+                };
+            }
+        }
+
+        private static void ResetPwp5DiagSnapshot()
+        {
+            lock (_pwp5DiagLock)
+            {
+                _latestPwp5Diag = new Pwp5DiagSnapshot();
+            }
         }
 
         private static string _lastUsedEngineLabel = "Не запускался";
@@ -1739,8 +1827,7 @@ namespace PixelTunnel
                 if (_persistedManifestVersion <= 0)
                     _persistedManifestVersion = LoadPersistedManifestVersion();
                 TryLoadCachedManifest();
-                if (_csharpAppliedManifestVersion <= 0)
-                    EnsureEmbeddedManifestLoaded();
+                EnsureEmbeddedManifestLoaded();
                 if (!forceRemoteRefresh && _csharpAppliedManifestVersion > 0 && HasAnyNodeWithSecret()) return;
                 if (!_enableRemoteManifestFetch) return;
 
@@ -1767,8 +1854,7 @@ namespace PixelTunnel
                     _persistedManifestVersion = LoadPersistedManifestVersion();
 
                 TryLoadCachedManifest();
-                if (_csharpAppliedManifestVersion <= 0)
-                    EnsureEmbeddedManifestLoaded();
+                EnsureEmbeddedManifestLoaded();
                 if (_csharpAppliedManifestVersion <= 0)
                 {
                     string[] localCandidates = new[]
@@ -1802,8 +1888,15 @@ namespace PixelTunnel
 
         internal static void ExportManifestFieldsForConfig(int maxWaitMs, out string pwpSecret, out List<Dictionary<string, object>> nodes)
         {
+            List<Dictionary<string, object>> unusedV5Transports;
+            ExportManifestFieldsForConfig(maxWaitMs, out pwpSecret, out nodes, out unusedV5Transports);
+        }
+
+        internal static void ExportManifestFieldsForConfig(int maxWaitMs, out string pwpSecret, out List<Dictionary<string, object>> nodes, out List<Dictionary<string, object>> v5Transports)
+        {
             pwpSecret = "";
             nodes = new List<Dictionary<string, object>>();
+            v5Transports = new List<Dictionary<string, object>>();
             try
             {
                 EnsureManifestLoadedForConfig(maxWaitMs);
@@ -1841,6 +1934,18 @@ namespace PixelTunnel
                         if (n.SupportsPwp5) nodeDict["pwp5"] = true;
                         if (!string.IsNullOrEmpty(n.Hydra16Path)) nodeDict["hydra16"] = n.Hydra16Path.Trim();
                         nodes.Add(nodeDict);
+                    }
+
+                    for (int i = 0; i < _v5Transports.Count; i++)
+                    {
+                        Dictionary<string, object> src = _v5Transports[i];
+                        if (src == null) continue;
+                        var copy = new Dictionary<string, object>();
+                        foreach (var kv in src)
+                        {
+                            copy[kv.Key] = kv.Value;
+                        }
+                        v5Transports.Add(copy);
                     }
                 }
             }
@@ -1924,6 +2029,7 @@ namespace PixelTunnel
                 StandbyNodeName = "";
                 StandbyReady = false;
                 FailoverCount = 0;
+                ResetPwp5DiagSnapshot();
                 UsingGoEngine = false;
                 GoEngineFallbackReason = "";
                 GoEngineUnexpectedExitReason = "";
@@ -1950,8 +2056,7 @@ namespace PixelTunnel
                 }
                 BuildDefaultNodesIfEmpty();
                 TryLoadCachedManifest();
-                if (_csharpAppliedManifestVersion <= 0)
-                    EnsureEmbeddedManifestLoaded();
+                EnsureEmbeddedManifestLoaded();
                 EnsurePowerModeHook();
 
                 CancellationToken token = _cts.Token;
@@ -2022,6 +2127,7 @@ namespace PixelTunnel
                 ActiveNodeLatencyMs = 0;
                 LivePingMs = 0;
                 ActiveWslBridgeIp = "";
+                ResetPwp5DiagSnapshot();
                 if (_cts != null)
                 {
                     try { _cts.Cancel(); } catch { }
@@ -2069,6 +2175,7 @@ namespace PixelTunnel
             HashSet<string> hs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             hs.Add(DEFAULT_HOST);
             // B3/M3 fix: also bypass all known cluster hosts so bypass set is not locked to a single IP
+            hs.Add("46.8.112.107");
             hs.Add("45.88.183.168");
             hs.Add("82.148.253.233");
             hs.Add("ws.pixelstore.space");
@@ -2079,6 +2186,24 @@ namespace PixelTunnel
                 {
                     if (!string.IsNullOrEmpty(n.Host)) hs.Add(n.Host);
                     if (!string.IsNullOrEmpty(n.Sni)) hs.Add(n.Sni);
+                }
+                foreach (var vt in _v5Transports)
+                {
+                    if (vt == null) continue;
+                    string ep = (MiniJson.GetStr(vt, "endpoint") ?? "").Trim();
+                    if (string.IsNullOrEmpty(ep)) continue;
+                    string epHost = ep;
+                    if (epHost.StartsWith("[", StringComparison.Ordinal))
+                    {
+                        int rb = epHost.IndexOf(']');
+                        epHost = rb > 1 ? epHost.Substring(1, rb - 1) : epHost;
+                    }
+                    else
+                    {
+                        int col = epHost.LastIndexOf(':');
+                        if (col > 0) epHost = epHost.Substring(0, col);
+                    }
+                    if (!string.IsNullOrEmpty(epHost)) hs.Add(epHost);
                 }
             }
             _serverHostBypass = hs;
@@ -2235,6 +2360,7 @@ namespace PixelTunnel
 
                 bool isClusterAddr = (string.IsNullOrEmpty(serverAddr) ||
                      string.Equals(serverAddr, DEFAULT_HOST, StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(serverAddr, "46.8.112.107", StringComparison.OrdinalIgnoreCase) ||
                      string.Equals(serverAddr, "45.88.183.168", StringComparison.OrdinalIgnoreCase) ||
                      string.Equals(serverAddr, "82.148.253.233", StringComparison.OrdinalIgnoreCase) ||
                      string.Equals(serverAddr, "201.34.152.97", StringComparison.OrdinalIgnoreCase) ||
@@ -2474,7 +2600,7 @@ namespace PixelTunnel
                     }
                 }
 
-                string json = Encoding.UTF8.GetString(plainBytes);
+                string json = Encoding.UTF8.GetString(plainBytes).TrimStart('\uFEFF');
                 int ver = 0;
                 Match mVer = Regex.Match(json, "\"version\"\\s*:\\s*(\\d+)");
                 if (mVer.Success) int.TryParse(mVer.Groups[1].Value, out ver);
@@ -2613,11 +2739,15 @@ namespace PixelTunnel
                 string[] decoyArr = ExtractJsonStrArray(json, "decoy_snis");
                 if (decoyArr != null && decoyArr.Length > 0) _decoySnis = decoyArr;
 
+                List<Dictionary<string, object>> parsedV5Transports = ParseV5TransportsFromManifestJson(json);
+
                 lock (_nodesLock)
                 {
                     SnapshotMeasuredNodesLocked();
                     _nodes.Clear();
                     _nodes.AddRange(parsedNodes);
+                    _v5Transports.Clear();
+                    _v5Transports.AddRange(parsedV5Transports);
                     RestoreNodeHealthFromSnapshotsLocked();
                 }
                 RebuildServerBypassSet();
@@ -2640,6 +2770,46 @@ namespace PixelTunnel
             {
                 return false;
             }
+        }
+
+        private static List<Dictionary<string, object>> ParseV5TransportsFromManifestJson(string json)
+        {
+            var result = new List<Dictionary<string, object>>();
+            if (string.IsNullOrEmpty(json)) return result;
+            try
+            {
+                var rootObj = MiniJson.Deserialize(json) as Dictionary<string, object>;
+                var vtList = rootObj != null ? MiniJson.GetList(rootObj, "v5_transports") : null;
+                if (vtList == null) return result;
+                for (int i = 0; i < vtList.Count; i++)
+                {
+                    var vtDict = vtList[i] as Dictionary<string, object>;
+                    if (vtDict == null) continue;
+                    string carrier = (MiniJson.GetStr(vtDict, "carrier") ?? "").Trim();
+                    string endpoint = (MiniJson.GetStr(vtDict, "endpoint") ?? "").Trim();
+                    if (string.IsNullOrEmpty(carrier) || string.IsNullOrEmpty(endpoint)) continue;
+
+                    var cleanVt = new Dictionary<string, object>();
+                    foreach (var kv in vtDict)
+                    {
+                        if (kv.Value == null) continue;
+                        if (kv.Value is string)
+                        {
+                            string sv = ((string)kv.Value).Trim();
+                            if (!string.IsNullOrEmpty(sv)) cleanVt[kv.Key] = sv;
+                        }
+                        else
+                        {
+                            cleanVt[kv.Key] = kv.Value;
+                        }
+                    }
+                    cleanVt["carrier"] = carrier;
+                    cleanVt["endpoint"] = endpoint;
+                    result.Add(cleanVt);
+                }
+            }
+            catch { }
+            return result;
         }
 
         private static string[] ExtractJsonStrArray(string obj, string key)
@@ -2819,7 +2989,7 @@ namespace PixelTunnel
                     using (var dec = aes.CreateDecryptor())
                         plainBytes = dec.TransformFinalBlock(cipher, 0, cipher.Length);
                 }
-                string json = Encoding.UTF8.GetString(plainBytes);
+                string json = Encoding.UTF8.GetString(plainBytes).TrimStart('\uFEFF');
                 int ver = 0;
                 Match mVer = Regex.Match(json, "\"version\"\\s*:\\s*(\\d+)");
                 if (mVer.Success) int.TryParse(mVer.Groups[1].Value, out ver);
@@ -6514,6 +6684,37 @@ namespace PixelTunnel
                 double mbps = MiniJson.GetDouble(obj, "speed_mbps", -1.0);
                 if (mbps >= 0.0) LiveTotalMbps = mbps;
 
+                var p5Dict = MiniJson.GetDict(obj, "pwp5_diag");
+                if (p5Dict != null)
+                {
+                    var p5 = new Pwp5DiagSnapshot
+                    {
+                        HasData = true,
+                        Carrier = MiniJson.GetStr(p5Dict, "carrier") ?? "",
+                        Node = MiniJson.GetStr(p5Dict, "node") ?? "",
+                        HydraActiveIp = MiniJson.GetStr(p5Dict, "hydra_active_ip") ?? "",
+                        HydraReqs = MiniJson.GetLong(p5Dict, "hydra_reqs", 0),
+                        HydraBodyStalls = MiniJson.GetLong(p5Dict, "hydra_body_stalls", 0),
+                        HydraDecoyHtml = MiniJson.GetLong(p5Dict, "hydra_decoy_html", 0),
+                        HydraTlsHandshakes = MiniJson.GetLong(p5Dict, "hydra_tls_handshakes", 0),
+                        HydraTlsResumptions = MiniJson.GetLong(p5Dict, "hydra_tls_resumptions", 0),
+                        HydraBudget = MiniJson.GetLong(p5Dict, "hydra_budget", 0),
+                        HydraTxQueueBytes = MiniJson.GetLong(p5Dict, "hydra_tx_queue_bytes", 0),
+                        RxOooLen = MiniJson.GetLong(p5Dict, "rx_ooo_len", 0),
+                        RxOooGapMs = MiniJson.GetLong(p5Dict, "rx_ooo_gap_ms", 0),
+                        OldestUnackedMs = MiniJson.GetLong(p5Dict, "oldest_unacked_ms", 0),
+                        Retransmits = MiniJson.GetLong(p5Dict, "retransmits", 0),
+                        AiStreams = MiniJson.GetLong(p5Dict, "ai_streams", 0),
+                        BulkStreams = MiniJson.GetLong(p5Dict, "bulk_streams", 0),
+                        DpiTrace = MiniJson.GetStrList(p5Dict, "dpi_trace"),
+                        PhantomNegCached = MiniJson.GetStrList(p5Dict, "phantom_neg_cached")
+                    };
+                    lock (_pwp5DiagLock)
+                    {
+                        _latestPwp5Diag = p5;
+                    }
+                }
+
                 bool isConnected = MiniJson.GetBool(obj, "connected", false);
                 int pingMs = MiniJson.GetInt(obj, "ping_ms", 0);
                 if (pingMs <= 0)
@@ -6944,7 +7145,29 @@ namespace PixelTunnel
                 { "uptime_sec", uptimeSec },
                 { "bytes_up", Interlocked.Read(ref _totalBytesUp) },
                 { "bytes_down", Interlocked.Read(ref _totalBytesDown) },
-                { "active_connections", Interlocked.Read(ref _activeConns) }
+                { "active_connections", Interlocked.Read(ref _activeConns) },
+                { "pwp5_diag", new Dictionary<string, object>
+                    {
+                        { "carrier", "csharp-fallback" },
+                        { "node", ActiveNodeName ?? "Cloudflare-CDN-WS" },
+                        { "hydra_active_ip", "" },
+                        { "hydra_reqs", 0L },
+                        { "hydra_body_stalls", 0L },
+                        { "hydra_decoy_html", 0L },
+                        { "hydra_tls_handshakes", 0L },
+                        { "hydra_tls_resumptions", 0L },
+                        { "hydra_budget", 0L },
+                        { "hydra_tx_queue_bytes", 0L },
+                        { "rx_ooo_len", 0L },
+                        { "rx_ooo_gap_ms", 0L },
+                        { "oldest_unacked_ms", 0L },
+                        { "retransmits", 0L },
+                        { "ai_streams", 0L },
+                        { "bulk_streams", 0L },
+                        { "dpi_trace", new List<string> { AntiDpiProfileName } },
+                        { "phantom_neg_cached", new List<string>() }
+                    }
+                }
             };
             return MiniJson.Serialize(d);
         }
@@ -7649,6 +7872,100 @@ namespace PixelTunnel
         {
             if (UsingGoEngine) return QueryLocalEndpointAsync("POST", "/__pixelcore/v4/run-xray", "{}", 15000);
             return RunCSharpXrayAsync();
+        }
+
+        public static Task<string> QueryDiagMatrixV4JsonAsync()
+        {
+            if (UsingGoEngine) return QueryLocalEndpointAsync("GET", "/__pixelcore/v4/diag-matrix", null, 6000);
+            return Task.FromResult("");
+        }
+
+        public static DiagMatrixResult ParseDiagMatrixJson(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+            var obj = MiniJson.Deserialize(raw) as Dictionary<string, object>;
+            if (obj == null) return null;
+            bool hasProbesKey = obj.ContainsKey("probes");
+            bool hasClassKey = obj.ContainsKey("classification");
+            if (!hasProbesKey && !hasClassKey) return null;
+            if (obj.ContainsKey("ok") && !MiniJson.GetBool(obj, "ok", true) && !hasProbesKey) return null;
+
+            string cls = (MiniJson.GetStr(obj, "classification") ?? "").Trim().ToUpperInvariant();
+            if (string.IsNullOrEmpty(cls)) cls = "UNKNOWN";
+
+            var res = new DiagMatrixResult
+            {
+                Available = true,
+                DurationMs = MiniJson.GetLong(obj, "duration_ms", 0),
+                Classification = cls,
+                SummaryRu = (MiniJson.GetStr(obj, "summary_ru") ?? "").Trim(),
+                ErrorNote = ""
+            };
+
+            var probesRaw = MiniJson.GetList(obj, "probes");
+            if (probesRaw != null)
+            {
+                for (int i = 0; i < probesRaw.Count; i++)
+                {
+                    var pd = probesRaw[i] as Dictionary<string, object>;
+                    if (pd == null) continue;
+                    var p = new DiagMatrixProbe
+                    {
+                        Target = (MiniJson.GetStr(pd, "target") ?? "").Trim(),
+                        TcpMs = MiniJson.GetLong(pd, "tcp_ms", 0),
+                        Hydra4kbMs = MiniJson.GetLong(pd, "hydra4kb_ms", 0),
+                        Detail = (MiniJson.GetStr(pd, "detail") ?? "").Trim()
+                    };
+                    object rawVal;
+                    if (pd.TryGetValue("tls_ok", out rawVal) && rawVal != null)
+                    {
+                        p.HasTlsOk = true;
+                        p.TlsOk = MiniJson.GetBool(pd, "tls_ok", false);
+                    }
+                    if (pd.TryGetValue("phantom_ok", out rawVal) && rawVal != null)
+                    {
+                        p.HasPhantomOk = true;
+                        p.PhantomOk = MiniJson.GetBool(pd, "phantom_ok", false);
+                    }
+                    if (pd.TryGetValue("probe36kb", out rawVal) && rawVal != null)
+                    {
+                        if (rawVal is bool)
+                            p.Probe36kb = ((bool)rawVal) ? "OK" : "FAIL";
+                        else
+                            p.Probe36kb = rawVal.ToString().Trim();
+                    }
+                    res.Probes.Add(p);
+                }
+            }
+            return res;
+        }
+
+        public static async Task<DiagMatrixResult> QueryDiagMatrixAsync()
+        {
+            if (!UsingGoEngine || !IsRunning)
+            {
+                return new DiagMatrixResult
+                {
+                    Available = false,
+                    Classification = "UNKNOWN",
+                    ErrorNote = IsRunning
+                        ? "X-Ray матрица доступна только в режиме Go uTLS."
+                        : "Туннель остановлен — X-Ray зондирование не выполнялось."
+                };
+            }
+            try
+            {
+                string raw = await QueryDiagMatrixV4JsonAsync().ConfigureAwait(false);
+                DiagMatrixResult parsed = ParseDiagMatrixJson(raw);
+                if (parsed != null && parsed.Available) return parsed;
+            }
+            catch { }
+            return new DiagMatrixResult
+            {
+                Available = false,
+                Classification = "UNKNOWN",
+                ErrorNote = "Не удалось получить /__pixelcore/v4/diag-matrix (таймаут 6с или старая версия Go-ядра)."
+            };
         }
     }
 

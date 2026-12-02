@@ -575,10 +575,14 @@ func (c *TUNController) handleRelayTCPConn(clientConn net.Conn) {
 			}
 		}
 	}
-	if preIsAI && !isDirectIP && !strings.EqualFold(decision.Action, "PROXY") && !strings.EqualFold(decision.Action, "BLOCK") {
-		decision.Action = "PROXY"
-		decision.Role = "ai"
-		decision.Rule = "process_ai_tree"
+	if preIsAI && !isDirectIP && !strings.EqualFold(decision.Action, "BLOCK") {
+		if !strings.EqualFold(decision.Action, "PROXY") {
+			decision.Action = "PROXY"
+			decision.Role = "ai"
+			decision.Rule = "process_ai_tree"
+		} else if !IsMediaOnlyDomain(host) {
+			decision.Role = "ai"
+		}
 	}
 
 	dialCtx, cancel := context.WithTimeout(c.ctx, 15*time.Second)

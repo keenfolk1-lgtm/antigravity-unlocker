@@ -457,6 +457,22 @@ func GetOrCreateUTLSSessionCache(cacheKey string) utls.ClientSessionCache {
 	return c
 }
 
+// ResetUTLSSessionCache clears cached TLS session ticket caches matching prefix (or all caches if prefix is empty).
+func ResetUTLSSessionCache(prefix string) {
+	p := strings.TrimSpace(strings.ToLower(prefix))
+	utlsSessionCacheMu.Lock()
+	defer utlsSessionCacheMu.Unlock()
+	if p == "" {
+		utlsSessionCacheMap = make(map[string]utls.ClientSessionCache)
+		return
+	}
+	for k := range utlsSessionCacheMap {
+		if strings.HasPrefix(k, p) {
+			delete(utlsSessionCacheMap, k)
+		}
+	}
+}
+
 const defaultUTLSDialTimeout = 2500 * time.Millisecond
 
 // onUTLSDialAttempt is an optional test-only hook invoked once per dialUTLSOnce attempt.

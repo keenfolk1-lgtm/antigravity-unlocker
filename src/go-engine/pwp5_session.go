@@ -62,19 +62,44 @@ func IsPWP5AIDomain(hostPort string) bool {
 		"generativelanguage.googleapis.com",
 		"daily-cloudcode-pa.googleapis.com",
 		"aistudio.google.com",
+		"aistudio.google",
 		"ai.studio",
 		"gemini.google.com",
+		"gemini.google",
 		"makersuite.google.com",
 		"accounts.google.com",
+		"clients6.google.com",
+		"usercontent.goog",
+		"cloud.google",
+		"notebooklm.google.com",
 		"anthropic.com",
 		"openai.com",
 		"chatgpt.com",
+		"oaistatic.com",
+		"oaiusercontent.com",
 		"claude.ai",
+		"claude.com",
 		"cursor.sh",
 		"cursor.com",
+		"cursorapi.com",
+		"cursor-cdn.com",
 		"codeium.com",
 		"windsurf.com",
 		"antigravity.dev",
+		"antigravity.google",
+		"antigravity-unleash.goog",
+		"antigravity-unlocker.pages.dev",
+		"githubcopilot.com",
+		"copilot.microsoft.com",
+		"perplexity.ai",
+		"x.ai",
+		"grok.com",
+		"deepseek.com",
+		"mistral.ai",
+		"openrouter.ai",
+		"groq.com",
+		"together.ai",
+		"cohere.com",
 	}
 	for _, suf := range aiSuffixes {
 		if host == suf || strings.HasSuffix(host, "."+suf) {
@@ -470,6 +495,7 @@ func (ps *PWP5PriorityScheduler) Close() {
 type pwp5InflightEntry struct {
 	frame       PWP5Frame
 	wireBytes   int
+	firstSentAt time.Time
 	sentAt      time.Time
 	retransCnt  int
 	fastRetrans bool
@@ -477,13 +503,17 @@ type pwp5InflightEntry struct {
 
 // PWP5ReliabilityMetrics summarizes live ARQ timing and byte buffer usage.
 type PWP5ReliabilityMetrics struct {
-	LossRate       float64
-	SRTT           time.Duration
-	RTO            time.Duration
-	InFlightFrames int
-	InFlightBytes  int
-	DeliveredTotal uint64
-	RetransTotal   uint64
+	LossRate           float64
+	SRTT               time.Duration
+	RTO                time.Duration
+	InFlightFrames     int
+	InFlightBytes      int
+	DeliveredTotal     uint64
+	RetransTotal       uint64
+	RxOutOfOrderLen    int
+	OutOfOrderGapAgeMs int64
+	OldestUnackedAgeMs int64
+	Retransmits        uint64
 }
 
 // pwp5Reliability implements 64-bit SACK, out-of-order reassembly, RFC 6298 RTT/RTO,
@@ -617,9 +647,10 @@ func (re *pwp5Reliability) PrepareOutbound(f PWP5Frame, now time.Time) PWP5Frame
 		cp.Payload = slices.Clone(f.Payload)
 		wb := pwp5FrameWireFootprint(cp)
 		re.unacked[seq] = &pwp5InflightEntry{
-			frame:     cp,
-			wireBytes: wb,
-			sentAt:    now,
+			frame:       cp,
+			wireBytes:   wb,
+			firstSentAt: now,
+			sentAt:      now,
 		}
 		re.unackedBytes += wb
 	}
@@ -664,6 +695,12 @@ func (re *pwp5Reliability) OutOfOrderGapAge(now time.Time) time.Duration {
 		return 0
 	}
 	return now.Sub(re.rxGapSince)
+}
+
+func (re *pwp5Reliability) OutOfOrderLen() int {
+	re.mu.Lock()
+	defer re.mu.Unlock()
+	return len(re.rxOutOfOrder)
 }
 
 func (re *pwp5Reliability) RxContiguous() uint64 {
@@ -925,16 +962,18 @@ func (re *pwp5Reliability) SnapshotAllUnackedForMigration(now time.Time) []PWP5F
 	return out
 }
 
-func (re *pwp5Reliability) OldestUnackedAge(now time.Time) time.Duration {
-	re.mu.Lock()
-	defer re.mu.Unlock()
+func (re *pwp5Reliability) oldestUnackedAgeLocked(now time.Time) time.Duration {
 	if len(re.unacked) == 0 {
 		return 0
 	}
 	var oldest time.Time
 	for _, ent := range re.unacked {
-		if !ent.sentAt.IsZero() && (oldest.IsZero() || ent.sentAt.Before(oldest)) {
-			oldest = ent.sentAt
+		t := ent.firstSentAt
+		if t.IsZero() {
+			t = ent.sentAt
+		}
+		if !t.IsZero() && (oldest.IsZero() || t.Before(oldest)) {
+			oldest = t
 		}
 	}
 	if oldest.IsZero() || now.Before(oldest) {
@@ -943,17 +982,33 @@ func (re *pwp5Reliability) OldestUnackedAge(now time.Time) time.Duration {
 	return now.Sub(oldest)
 }
 
-func (re *pwp5Reliability) Metrics() PWP5ReliabilityMetrics {
+func (re *pwp5Reliability) OldestUnackedAge(now time.Time) time.Duration {
 	re.mu.Lock()
 	defer re.mu.Unlock()
+	return re.oldestUnackedAgeLocked(now)
+}
+
+func (re *pwp5Reliability) Metrics() PWP5ReliabilityMetrics {
+	now := time.Now()
+	re.mu.Lock()
+	defer re.mu.Unlock()
+	var gapAge time.Duration
+	if len(re.rxOutOfOrder) > 0 && !re.rxGapSince.IsZero() && now.After(re.rxGapSince) {
+		gapAge = now.Sub(re.rxGapSince)
+	}
+	oldestAge := re.oldestUnackedAgeLocked(now)
 	return PWP5ReliabilityMetrics{
-		LossRate:       pwp5Clamp01(re.lossEWMA),
-		SRTT:           re.srtt,
-		RTO:            re.rto,
-		InFlightFrames: len(re.unacked),
-		InFlightBytes:  re.unackedBytes,
-		DeliveredTotal: re.deliveredTotal,
-		RetransTotal:   re.retransTotal,
+		LossRate:           pwp5Clamp01(re.lossEWMA),
+		SRTT:               re.srtt,
+		RTO:                re.rto,
+		InFlightFrames:     len(re.unacked),
+		InFlightBytes:      re.unackedBytes,
+		DeliveredTotal:     re.deliveredTotal,
+		RetransTotal:       re.retransTotal,
+		RxOutOfOrderLen:    len(re.rxOutOfOrder),
+		OutOfOrderGapAgeMs: gapAge.Milliseconds(),
+		OldestUnackedAgeMs: oldestAge.Milliseconds(),
+		Retransmits:        re.retransTotal,
 	}
 }
 
@@ -1192,7 +1247,7 @@ func (s *PWP5Stream) Write(p []byte) (int, error) {
 	for len(rem) > 0 {
 		maxChunk := PWP5MaxFramePayload
 		if s.sess.ActiveCarrierName() == "hydra-16" {
-			maxChunk = 4096
+			maxChunk = 2400
 		}
 		chunkMax := min(len(rem), maxChunk)
 		stepBuf := rem[:chunkMax]
@@ -1424,10 +1479,11 @@ type PWP5Session struct {
 	nextStreamID atomic.Uint32
 	acceptCh     chan *PWP5Stream
 
-	lastRxNano atomic.Int64
-	txBytes    atomic.Uint64
-	rxBytes    atomic.Uint64
-	rttNanos   atomic.Int64
+	lastRxNano         atomic.Int64
+	txBytes            atomic.Uint64
+	rxBytes            atomic.Uint64
+	rttNanos           atomic.Int64
+	pingWatchdogActive atomic.Bool
 }
 
 func NewPWP5Session(parentCtx context.Context, initialCarrier PWP5Carrier, cfg PWP5SessionConfig) *PWP5Session {
@@ -1532,6 +1588,44 @@ func (s *PWP5Session) ReliabilityMetrics() PWP5ReliabilityMetrics {
 
 func (s *PWP5Session) OldestUnackedAge(now time.Time) time.Duration {
 	return s.reliability.OldestUnackedAge(now)
+}
+
+func (s *PWP5Session) OutOfOrderGapAge(now time.Time) time.Duration {
+	if s == nil {
+		return 0
+	}
+	return s.reliability.OutOfOrderGapAge(now)
+}
+
+func (s *PWP5Session) RxOutOfOrderLen() int {
+	if s == nil {
+		return 0
+	}
+	return s.reliability.OutOfOrderLen()
+}
+
+func (s *PWP5Session) IsReliableStream() bool {
+	if s == nil {
+		return false
+	}
+	s.carrierMu.RLock()
+	c := s.carrier
+	s.carrierMu.RUnlock()
+	return c != nil && c.IsReliableStream()
+}
+
+func (s *PWP5Session) TryBeginPingWatchdog() bool {
+	if s == nil {
+		return false
+	}
+	return s.pingWatchdogActive.CompareAndSwap(false, true)
+}
+
+func (s *PWP5Session) EndPingWatchdog() {
+	if s == nil {
+		return
+	}
+	s.pingWatchdogActive.Store(false)
 }
 
 func (s *PWP5Session) QueueStats() (frames int, queuedBytes int, controlFrames int) {

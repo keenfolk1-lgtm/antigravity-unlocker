@@ -14,6 +14,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -364,9 +365,21 @@ func dialPhantomTLSWithMode(
 	if cfg.PreservePQ != nil {
 		attempts = []bool{*cfg.PreservePQ}
 	}
+	attemptTimeout := 2500 * time.Millisecond
+	if cfg.ConnectTimeout > 0 && cfg.ConnectTimeout < attemptTimeout {
+		attemptTimeout = cfg.ConnectTimeout
+	}
 	var lastErr error
 	for _, pq := range attempts {
-		res, err := dialPhantomTLSOnce(ctx, cfg, pq, isResume, sessionID, peerAckBase, peerSackMask, resumeTicket)
+		if ctx.Err() != nil {
+			if lastErr == nil {
+				lastErr = ctx.Err()
+			}
+			break
+		}
+		attemptCtx, attemptCancel := context.WithTimeout(ctx, attemptTimeout)
+		res, err := dialPhantomTLSOnce(attemptCtx, cfg, pq, isResume, sessionID, peerAckBase, peerSackMask, resumeTicket)
+		attemptCancel()
 		if err == nil {
 			return res, nil
 		}
@@ -390,7 +403,7 @@ func dialPhantomTLSOnce(
 ) (*PhantomTLSHandshakeResult, error) {
 	timeout := cfg.ConnectTimeout
 	if timeout <= 0 {
-		timeout = 5 * time.Second
+		timeout = 2500 * time.Millisecond
 	}
 	d := &net.Dialer{Timeout: timeout, Control: cfg.DialControl}
 	rawConn, err := d.DialContext(ctx, "tcp", cfg.Address)
@@ -398,15 +411,15 @@ func dialPhantomTLSOnce(
 		return nil, &tcpConnectError{err: err}
 	}
 
-	succeeded := false
+	var succeeded atomic.Bool
 	defer func() {
-		if !succeeded {
+		if !succeeded.Load() {
 			_ = rawConn.Close()
 		}
 	}()
 
 	stopCancel := context.AfterFunc(ctx, func() {
-		if !succeeded {
+		if !succeeded.Load() {
 			_ = rawConn.Close()
 		}
 	})
@@ -563,7 +576,7 @@ func dialPhantomTLSOnce(
 	}
 
 	_ = rawConn.SetDeadline(time.Time{})
-	succeeded = true
+	succeeded.Store(true)
 
 	return &PhantomTLSHandshakeResult{
 		Carrier:       NewPWP5EncryptedStreamCarrier("phantom-tls", framer, rxCipher, txCipher),

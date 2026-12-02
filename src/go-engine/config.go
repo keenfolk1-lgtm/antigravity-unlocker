@@ -21,7 +21,7 @@ import (
 
 const (
 	EngineName    = "PixelCore_v4_Go"
-	EngineVersion = "3.0.4"
+	EngineVersion = "3.0.5"
 
 	DefaultHost              = "185.103.103.162"
 	DefaultSNI               = "ai.pixelstore.space"
@@ -756,8 +756,9 @@ type activeConfigRaw struct {
 	CustomDirect      []string        `json:"custom_direct_domains"`
 	CustomProxyShort  []string        `json:"custom_proxy"`
 	CustomDirectShort []string        `json:"custom_direct"`
-	PinnedSPKI        []string        `json:"pinned_spki"`
-	Nodes             []NodeConfig    `json:"nodes"`
+	PinnedSPKI        []string           `json:"pinned_spki"`
+	Nodes             []NodeConfig       `json:"nodes"`
+	V5Transports      []V5TransportEntry `json:"v5_transports"`
 }
 
 // LoadConfig loads active_config.json or standalone config JSON from path.
@@ -1043,6 +1044,16 @@ func LoadConfigBytes(raw []byte) (*EngineConfig, error) {
 		}
 	}
 
+	if len(doc.V5Transports) > 0 {
+		cfg.V5Transports = make([]V5TransportEntry, len(doc.V5Transports))
+		for i, vt := range doc.V5Transports {
+			cfg.V5Transports[i] = vt
+			if len(vt.Roles) > 0 {
+				cfg.V5Transports[i].Roles = append([]string(nil), vt.Roles...)
+			}
+		}
+	}
+
 	hasExplicitCats := (doc.V2 != nil && doc.V2.Categories != nil) || doc.Categories != nil
 	if hasExplicitCats {
 		cfg.Categories = make(map[string]bool)
@@ -1211,6 +1222,7 @@ func isClusterHost(host string) bool {
 		h == "185.103.103.162" ||
 		h == "82.148.253.233" ||
 		h == "45.88.183.168" ||
+		h == "46.8.112.107" ||
 		h == "201.34.152.97" ||
 		h == "147.45.135.71" ||
 		strings.HasSuffix(h, ".pixelstore.space")
@@ -1316,7 +1328,7 @@ func (cfg *EngineConfig) applyManifestFallback(hasExplicitEndpoint, hasExplicitP
 	if len(doc.DecoySNIs) > 0 {
 		cfg.DecoySNIs = append([]string(nil), doc.DecoySNIs...)
 	}
-	if len(doc.V5Transports) > 0 {
+	if len(cfg.V5Transports) == 0 && len(doc.V5Transports) > 0 {
 		cfg.V5Transports = make([]V5TransportEntry, len(doc.V5Transports))
 		for i, vt := range doc.V5Transports {
 			cfg.V5Transports[i] = vt
@@ -2190,16 +2202,44 @@ func (m *DomainRuleMatcher) Classify(host string) RuleAction {
 	return RuleAction{Action: "DIRECT", Rule: "default_direct", Role: role}
 }
 
+// IsMediaOnlyDomain reports whether host belongs to high-bandwidth media/streaming/social CDNs.
+func IsMediaOnlyDomain(host string) bool {
+	h := normalizeHostForMatch(host)
+	if h == "" || h == "accounts.youtube.com" || h == "payments.youtube.com" {
+		return false
+	}
+	mediaCDNs := []string{
+		"youtube.com", "youtu.be", "ytimg.com", "googlevideo.com", "youtube-nocookie.com",
+		"twitch.tv", "ttvnw.net", "jtvnw.net",
+		"netflix.com", "nflxvideo.net",
+		"tiktok.com", "instagram.com", "cdninstagram.com", "fbcdn.net",
+	}
+	for _, d := range mediaCDNs {
+		if h == d || strings.HasSuffix(h, "."+d) {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *DomainRuleMatcher) inferRole(h string) string {
 	if h == "accounts.youtube.com" || h == "payments.youtube.com" {
 		return "ai"
 	}
-	for _, d := range m.mediaSuffix {
+	if IsPWP5RealtimeTarget(h) {
+		return "ai"
+	}
+	for _, d := range m.aiSuffixes {
 		if h == d || strings.HasSuffix(h, "."+d) {
-			return "media"
+			return "ai"
 		}
 	}
-	return "ai"
+	for _, d := range []string{"smithery.ai", "context7.com", "modelcontextprotocol.io", "glama.ai"} {
+		if h == d || strings.HasSuffix(h, "."+d) {
+			return "ai"
+		}
+	}
+	return "media"
 }
 
 func normalizeHostForMatch(host string) string {

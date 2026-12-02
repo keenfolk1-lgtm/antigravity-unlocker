@@ -417,6 +417,7 @@ func TestIsClusterOnlyConfigAndStartupManifestOverride(t *testing.T) {
 			{Name: "Dead-SE", Host: "185.103.103.162", Port: 24443},
 			{Name: "Dead-AT", Host: "82.148.253.233", Port: 443},
 			{Name: "New-AT", Host: "45.88.183.168", Port: 443},
+			{Name: "New-NL", Host: "46.8.112.107", Port: 443},
 			{Name: "CDN-WS", Host: "ws.pixelstore.space", Port: 443},
 		},
 	}
@@ -450,8 +451,8 @@ func TestIsClusterOnlyConfigAndStartupManifestOverride(t *testing.T) {
 		if clusterCfg.ClientUUID != "33333333-3333-4333-8333-333333333333" {
 			t.Fatalf("ClientUUID mutated: got %q", clusterCfg.ClientUUID)
 		}
-		if len(clusterCfg.Nodes) == 0 || clusterCfg.ActiveNode.Host != "ws.pixelstore.space" {
-			t.Fatalf("expected stale dead nodes to be replaced by Cloudflare-CDN-WS (ws.pixelstore.space), got ActiveNode=%+v Nodes=%+v", clusterCfg.ActiveNode, clusterCfg.Nodes)
+		if len(clusterCfg.Nodes) == 0 || len(cachedDoc.Nodes) == 0 || clusterCfg.ActiveNode.Host != cachedDoc.Nodes[0].Host || clusterCfg.ActiveNode.Host == "185.103.103.162" || clusterCfg.ActiveNode.Host == "82.148.253.233" {
+			t.Fatalf("expected stale dead nodes to be replaced by %s, got ActiveNode=%+v Nodes=%+v", cachedDoc.Nodes[0].Host, clusterCfg.ActiveNode, clusterCfg.Nodes)
 		}
 	}
 }

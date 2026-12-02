@@ -36,8 +36,8 @@ using ShapePath = System.Windows.Shapes.Path;
 [assembly: AssemblyTrademark("")]
 [assembly: AssemblyCulture("")]
 [assembly: ComVisible(false)]
-[assembly: AssemblyVersion("3.0.4.0")]
-[assembly: AssemblyFileVersion("3.0.4.0")]
+[assembly: AssemblyVersion("3.0.5.0")]
+[assembly: AssemblyFileVersion("3.0.5.0")]
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8", FrameworkDisplayName = ".NET Framework 4.8")]
 
 namespace PixelTunnel
@@ -686,7 +686,7 @@ namespace PixelTunnel
         private static readonly Dictionary<string, string> _verifiedLsBinSignatures = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         private static readonly Dictionary<string, long> _agLogHighWaterOffsets = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
         private static readonly Dictionary<string, DateTime> _agLogHighWaterTimes = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
-        private const string PROXY_OVERRIDE = "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;<local>;*.ru;*.su;*.xn--p1ai;*.pixelstore.space;pixelstore.space;185.103.103.162;201.34.152.97;*.o3.ru;*.o3team.ru;*.o3t.ru;*.ozon.ru;*.ozon-dostavka.ru;*.ozonalco.ru;*.ozon.by;*.ozon.kz;*.ozone.ru;*.ozonru.me;*.ozonrucn.me;*.ozoncom.me;*.ozon.tech;*.ozonusercontent.com;*.ozon.com;*.ozonpartners.ru;*.ozondostavka.ru;*.ozon.travel;*.ozon.team;*.chatzone.ru;185.73.*;89.31.143.*";
+        private const string PROXY_OVERRIDE = "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;<local>;*.ru;*.su;*.xn--p1ai;*.pixelstore.space;pixelstore.space;185.103.103.162;46.8.112.107;201.34.152.97;*.o3.ru;*.o3team.ru;*.o3t.ru;*.ozon.ru;*.ozon-dostavka.ru;*.ozonalco.ru;*.ozon.by;*.ozon.kz;*.ozone.ru;*.ozonru.me;*.ozonrucn.me;*.ozoncom.me;*.ozon.tech;*.ozonusercontent.com;*.ozon.com;*.ozonpartners.ru;*.ozondostavka.ru;*.ozon.travel;*.ozon.team;*.chatzone.ru;185.73.*;89.31.143.*";
 
         private readonly string _baseDir;
         private readonly string _engineDir;
@@ -855,6 +855,8 @@ namespace PixelTunnel
         private readonly List<DiagCheckItem> _diagItems = new List<DiagCheckItem>();
         private bool _diagFixing = false;
         private string _diagFixActionNotice = "";
+        private PixelCoreService.DiagMatrixResult _lastDiagMatrix = null;
+        private PixelCoreService.Pwp5DiagSnapshot _lastDiagPwp5 = null;
 
         private string _licenseRightActionUrl = "";
         private const string ADMIN_HQ_URL = "https://ws.pixelstore.space/hq/";
@@ -5268,12 +5270,19 @@ namespace PixelTunnel
             _diagFixActionNotice = "";
             if (_diagItems.Count == 0 && !_isDiagRunning)
             {
+                _lastDiagMatrix = null;
+                _lastDiagPwp5 = null;
                 InitPendingDiagItems();
                 BuildDiagModalContent(true);
                 RunSmartDiagnosticsAsync(false, false);
             }
             else
             {
+                if (!_isDiagRunning)
+                {
+                    _lastDiagMatrix = null;
+                    _lastDiagPwp5 = null;
+                }
                 BuildDiagModalContent(true);
                 if (!_isDiagRunning)
                 {
@@ -5427,7 +5436,7 @@ namespace PixelTunnel
             _diagAsciiEngine.Render(_asciiTime, BuildDiagNodeStates(), _diagFixing, _isDark);
             _diagChamberBorder = new Border
             {
-                Height = 96,
+                Height = 82,
                 CornerRadius = new CornerRadius(9),
                 Background = new SolidColorBrush(_isDark ? Color.FromRgb(8, 9, 13) : Color.FromRgb(250, 251, 253)),
                 BorderBrush = new SolidColorBrush(_theme.Border),
@@ -5445,6 +5454,16 @@ namespace PixelTunnel
             _diagChamberBorder.Child = diagImg;
             root.Children.Add(_diagChamberBorder);
 
+            // Scrollable diagnostics body: per-check status cards + X-Ray & PWP-5 telemetry card
+            var bodyScroll = new ScrollViewer
+            {
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                MaxHeight = 350,
+                Margin = new Thickness(0, 0, 0, 10)
+            };
+            var bodyStack = new StackPanel();
+
             // Per-check status cards list
             var box = new Border
             {
@@ -5453,19 +5472,13 @@ namespace PixelTunnel
                 BorderBrush = new SolidColorBrush(_theme.Border),
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(10, 8, 10, 8),
-                Margin = new Thickness(0, 0, 0, 10),
-                MaxHeight = 240
-            };
-            var listScroll = new ScrollViewer
-            {
-                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
+                Margin = new Thickness(0, 0, 0, 8)
             };
             var list = new StackPanel();
             for (int i = 0; i < _diagItems.Count; i++)
             {
                 DiagCheckItem item = _diagItems[i];
-                var row = new Grid { Margin = new Thickness(0, i == 0 ? 0 : 7, 0, 0) };
+                var row = new Grid { Margin = new Thickness(0, i == 0 ? 0 : 6, 0, 0) };
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -5540,9 +5553,11 @@ namespace PixelTunnel
                 row.Children.Add(detTb);
                 list.Children.Add(row);
             }
-            listScroll.Content = list;
-            box.Child = listScroll;
-            root.Children.Add(box);
+            box.Child = list;
+            bodyStack.Children.Add(box);
+            bodyStack.Children.Add(BuildXRayAndPwp5UiCard());
+            bodyScroll.Content = bodyStack;
+            root.Children.Add(bodyScroll);
 
             // Recommendations + 1-click Auto-Fix card once checks complete
             if (!_isDiagRunning && completedCount >= _diagItems.Count && _diagItems.Count > 0)
@@ -5716,6 +5731,8 @@ namespace PixelTunnel
                 if (!_isDiagRunning)
                 {
                     _diagFixActionNotice = "";
+                    _lastDiagMatrix = null;
+                    _lastDiagPwp5 = null;
                     InitPendingDiagItems();
                     BuildDiagModalContent(false);
                     RunSmartDiagnosticsAsync(false, false);
@@ -5729,7 +5746,421 @@ namespace PixelTunnel
             btnRow.Children.Add(doneBtn);
 
             root.Children.Add(btnRow);
-            OpenModal("diag", 506, root, animate);
+            OpenModal("diag", 624, root, animate);
+        }
+
+        private static bool IsProbe36kbOk(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return false;
+            string s = raw.Trim();
+            return string.Equals(s, "ok", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(s, "pass", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(s, "true", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(s, "200", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsProbe36kbNeutral(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return true;
+            string s = raw.Trim();
+            return s == "-" ||
+                   string.Equals(s, "skip", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(s, "skipped", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(s, "n/a", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(s, "na", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsDiagMatrixProbeHealthy(PixelCoreService.DiagMatrixProbe p)
+        {
+            if (p == null) return false;
+            return p.TlsOk || p.PhantomOk || IsProbe36kbOk(p.Probe36kb) || p.Hydra4kbMs > 0;
+        }
+
+        private static string FormatDiagMsText(long ms)
+        {
+            if (ms <= 0) return "—";
+            return string.Format(System.Globalization.CultureInfo.InvariantCulture, "{0}ms", ms);
+        }
+
+        private static void FormatDiagBoolState(bool hasVal, bool val, bool neutralWhenFalse, out string text, out int stateKind)
+        {
+            if (!hasVal)
+            {
+                text = "—";
+                stateKind = 0;
+            }
+            else if (val)
+            {
+                text = "OK";
+                stateKind = 1;
+            }
+            else if (neutralWhenFalse)
+            {
+                text = "—";
+                stateKind = 0;
+            }
+            else
+            {
+                text = "FAIL";
+                stateKind = -1;
+            }
+        }
+
+        private static void FormatProbe36kbState(string raw, out string text, out int stateKind)
+        {
+            if (IsProbe36kbNeutral(raw))
+            {
+                text = "—";
+                stateKind = 0;
+            }
+            else if (IsProbe36kbOk(raw))
+            {
+                text = "OK";
+                stateKind = 1;
+            }
+            else
+            {
+                string s = raw.Trim();
+                text = (string.Equals(s, "false", StringComparison.OrdinalIgnoreCase) || string.Equals(s, "fail", StringComparison.OrdinalIgnoreCase)) ? "FAIL" : s;
+                stateKind = -1;
+            }
+        }
+
+        private Color ResolveDiagStateColor(int stateKind)
+        {
+            if (stateKind > 0) return _theme.Ok;
+            if (stateKind < 0) return _theme.Err;
+            return _theme.Muted;
+        }
+
+        private void ResolveClassificationColors(string classification, out Color fg, out Color bg, out Color border)
+        {
+            string cls = (classification ?? "UNKNOWN").Trim().ToUpperInvariant();
+            if (cls == "HEALTHY")
+            {
+                fg = _theme.Ok; bg = _theme.OkSoft; border = _theme.OkBorder;
+            }
+            else if (cls == "CF_ONLY_16KB" || cls == "SNI_ONLY_BLOCK")
+            {
+                fg = _theme.Warn; bg = _theme.WarnSoft; border = _theme.WarnBorder;
+            }
+            else if (cls == "FOREIGN_ASN_16KB" || cls == "HYDRA_STALL")
+            {
+                fg = _theme.Err; bg = _theme.ErrSoft; border = _theme.ErrBorder;
+            }
+            else
+            {
+                fg = _theme.Muted; bg = _theme.Well; border = _theme.Border;
+            }
+        }
+
+        private static Grid CreateXRayProbeGrid()
+        {
+            var g = new Grid();
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(94) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(46) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(36) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(54) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(46) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(54) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            return g;
+        }
+
+        private Border BuildXRayAndPwp5UiCard()
+        {
+            PixelCoreService.DiagMatrixResult matrix = _lastDiagMatrix;
+            PixelCoreService.Pwp5DiagSnapshot p5 = _lastDiagPwp5 ?? PixelCoreService.GetLatestPwp5DiagSnapshot();
+
+            var card = new Border
+            {
+                CornerRadius = new CornerRadius(9),
+                Background = new SolidColorBrush(_theme.StatusCardBg),
+                BorderBrush = new SolidColorBrush(_theme.Border),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(10, 8, 10, 8)
+            };
+            var stack = new StackPanel();
+
+            string cls = (matrix != null && !string.IsNullOrEmpty(matrix.Classification)) ? matrix.Classification : "UNKNOWN";
+            Color clsFg, clsBg, clsBrd;
+            ResolveClassificationColors(cls, out clsFg, out clsBg, out clsBrd);
+
+            var hdr = new Grid { Margin = new Thickness(0, 0, 0, 5) };
+            hdr.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            hdr.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            hdr.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            hdr.Children.Add(new TextBlock
+            {
+                Text = "[X-Ray Профиль ТСПУ & Телеметрия PWP-5]",
+                Foreground = new SolidColorBrush(_theme.Ink),
+                FontFamily = UiFont,
+                FontSize = 10.8,
+                FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+
+            if (matrix != null && matrix.Available && matrix.DurationMs > 0)
+            {
+                var durTb = new TextBlock
+                {
+                    Text = string.Format(System.Globalization.CultureInfo.InvariantCulture, "{0} мс", matrix.DurationMs),
+                    Foreground = new SolidColorBrush(_theme.Faint),
+                    FontFamily = MonoFont,
+                    FontSize = 9.2,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(0, 0, 6, 0)
+                };
+                ApplyTabularNums(durTb);
+                Grid.SetColumn(durTb, 1);
+                hdr.Children.Add(durTb);
+            }
+
+            var badge = new Border
+            {
+                CornerRadius = new CornerRadius(5),
+                Background = new SolidColorBrush(clsBg),
+                BorderBrush = new SolidColorBrush(clsBrd),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(6, 1.5, 6, 1.5),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new TextBlock
+                {
+                    Text = cls,
+                    Foreground = new SolidColorBrush(clsFg),
+                    FontFamily = MonoFont,
+                    FontSize = 9.0,
+                    FontWeight = FontWeights.SemiBold
+                }
+            };
+            Grid.SetColumn(badge, 2);
+            hdr.Children.Add(badge);
+            stack.Children.Add(hdr);
+
+            string summaryText;
+            if (matrix != null && matrix.Available && !string.IsNullOrEmpty(matrix.SummaryRu))
+                summaryText = matrix.SummaryRu;
+            else if (matrix != null && !string.IsNullOrEmpty(matrix.ErrorNote))
+                summaryText = matrix.ErrorNote;
+            else if (_isDiagRunning)
+                summaryText = "Выполняется параллельное X-Ray зондирование (Direct-AT / Standby-SE / Cloudflare)...";
+            else
+                summaryText = "X-Ray профиль будет обновлён при запущенном Go-ядре.";
+
+            stack.Children.Add(new TextBlock
+            {
+                Text = summaryText,
+                Foreground = new SolidColorBrush((matrix != null && matrix.Available && cls != "HEALTHY") ? clsFg : _theme.Muted),
+                FontFamily = UiFont,
+                FontSize = 10.0,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 6)
+            });
+
+            if (matrix != null && matrix.Available && matrix.Probes != null && matrix.Probes.Count > 0)
+            {
+                var th = CreateXRayProbeGrid();
+                th.Margin = new Thickness(0, 0, 0, 3);
+                string[] cols = new string[] { "Цель", "TCP", "TLS", "Phantom", "36KB", "Hydra4K", "Детали" };
+                for (int c = 0; c < cols.Length; c++)
+                {
+                    var hTb = new TextBlock
+                    {
+                        Text = cols[c],
+                        Foreground = new SolidColorBrush(_theme.Faint),
+                        FontFamily = MonoFont,
+                        FontSize = 8.9,
+                        FontWeight = FontWeights.SemiBold
+                    };
+                    Grid.SetColumn(hTb, c);
+                    th.Children.Add(hTb);
+                }
+                stack.Children.Add(th);
+
+                for (int pi = 0; pi < matrix.Probes.Count; pi++)
+                {
+                    PixelCoreService.DiagMatrixProbe p = matrix.Probes[pi];
+                    var tr = CreateXRayProbeGrid();
+                    tr.Margin = new Thickness(0, 2, 0, 0);
+
+                    bool isCfTarget = !string.IsNullOrEmpty(p.Target) && p.Target.IndexOf("Cloudflare", StringComparison.OrdinalIgnoreCase) >= 0;
+                    string tlsTxt, phTxt, p36Txt;
+                    int tlsState, phState, p36State;
+                    FormatDiagBoolState(p.HasTlsOk, p.TlsOk, false, out tlsTxt, out tlsState);
+                    FormatDiagBoolState(p.HasPhantomOk, p.PhantomOk, isCfTarget, out phTxt, out phState);
+                    FormatProbe36kbState(p.Probe36kb, out p36Txt, out p36State);
+
+                    var c0 = new TextBlock { Text = string.IsNullOrEmpty(p.Target) ? "—" : p.Target, Foreground = new SolidColorBrush(_theme.Ink), FontFamily = MonoFont, FontSize = 9.2, TextTrimming = TextTrimming.CharacterEllipsis };
+                    var c1 = new TextBlock { Text = FormatDiagMsText(p.TcpMs), Foreground = new SolidColorBrush(_theme.Muted), FontFamily = MonoFont, FontSize = 9.2 };
+                    var c2 = new TextBlock { Text = tlsTxt, Foreground = new SolidColorBrush(ResolveDiagStateColor(tlsState)), FontFamily = MonoFont, FontSize = 9.2 };
+                    var c3 = new TextBlock { Text = phTxt, Foreground = new SolidColorBrush(ResolveDiagStateColor(phState)), FontFamily = MonoFont, FontSize = 9.2 };
+                    var c4 = new TextBlock { Text = p36Txt, Foreground = new SolidColorBrush(ResolveDiagStateColor(p36State)), FontFamily = MonoFont, FontSize = 9.2 };
+                    var c5 = new TextBlock { Text = FormatDiagMsText(p.Hydra4kbMs), Foreground = new SolidColorBrush(_theme.Muted), FontFamily = MonoFont, FontSize = 9.2 };
+                    var c6 = new TextBlock { Text = string.IsNullOrEmpty(p.Detail) ? "—" : p.Detail, Foreground = new SolidColorBrush(_theme.Muted), FontFamily = MonoFont, FontSize = 9.0, TextTrimming = TextTrimming.CharacterEllipsis, ToolTip = string.IsNullOrEmpty(p.Detail) ? null : p.Detail };
+                    ApplyTabularNums(c1);
+                    ApplyTabularNums(c5);
+
+                    Grid.SetColumn(c0, 0); Grid.SetColumn(c1, 1); Grid.SetColumn(c2, 2);
+                    Grid.SetColumn(c3, 3); Grid.SetColumn(c4, 4); Grid.SetColumn(c5, 5); Grid.SetColumn(c6, 6);
+                    tr.Children.Add(c0); tr.Children.Add(c1); tr.Children.Add(c2);
+                    tr.Children.Add(c3); tr.Children.Add(c4); tr.Children.Add(c5); tr.Children.Add(c6);
+                    stack.Children.Add(tr);
+                }
+            }
+
+            stack.Children.Add(new Border
+            {
+                Height = 1,
+                Background = new SolidColorBrush(_theme.Border),
+                Margin = new Thickness(0, 6, 0, 5)
+            });
+
+            if (p5 != null && p5.HasData)
+            {
+                string carrierStr = string.IsNullOrEmpty(p5.Carrier) ? "—" : p5.Carrier;
+                string nodeStr = string.IsNullOrEmpty(p5.Node) ? "—" : p5.Node;
+                string activeIpStr = string.IsNullOrEmpty(p5.HydraActiveIp) ? "—" : p5.HydraActiveIp;
+                string dpiTraceStr = (p5.DpiTrace != null && p5.DpiTrace.Count > 0) ? string.Join(" -> ", p5.DpiTrace.ToArray()) : "—";
+                string negCacheStr = (p5.PhantomNegCached != null && p5.PhantomNegCached.Count > 0) ? string.Join(", ", p5.PhantomNegCached.ToArray()) : "пусто";
+
+                var l1 = new TextBlock
+                {
+                    Text = string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                        "Carrier={0} · Node={1} · ActiveIP={2}", carrierStr, nodeStr, activeIpStr),
+                    Foreground = new SolidColorBrush(_theme.Ink),
+                    FontFamily = MonoFont,
+                    FontSize = 9.2,
+                    TextWrapping = TextWrapping.Wrap
+                };
+                var l2 = new TextBlock
+                {
+                    Text = string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                        "Reqs={0} · BodyStalls={1} · DecoyHTML={2} · Resumptions/HS={3}/{4} · Budget={5}B · TxQueue={6}B",
+                        p5.HydraReqs, p5.HydraBodyStalls, p5.HydraDecoyHtml,
+                        p5.HydraTlsResumptions, p5.HydraTlsHandshakes,
+                        p5.HydraBudget, p5.HydraTxQueueBytes),
+                    Foreground = new SolidColorBrush(_theme.Muted),
+                    FontFamily = MonoFont,
+                    FontSize = 9.0,
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(0, 2, 0, 0)
+                };
+                var l3 = new TextBlock
+                {
+                    Text = string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                        "RxOOO={0} · GapMs={1} · OldestUnackedMs={2} · Retrans={3} · AI/Bulk={4}/{5}",
+                        p5.RxOooLen, p5.RxOooGapMs, p5.OldestUnackedMs, p5.Retransmits, p5.AiStreams, p5.BulkStreams),
+                    Foreground = new SolidColorBrush(_theme.Muted),
+                    FontFamily = MonoFont,
+                    FontSize = 9.0,
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(0, 2, 0, 0)
+                };
+                var l4 = new TextBlock
+                {
+                    Text = string.Format("DPIAutoTuner: {0} | phantom_neg_cached: {1}", dpiTraceStr, negCacheStr),
+                    Foreground = new SolidColorBrush(_theme.Faint),
+                    FontFamily = MonoFont,
+                    FontSize = 8.9,
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(0, 2, 0, 0)
+                };
+                ApplyTabularNums(l2);
+                ApplyTabularNums(l3);
+                stack.Children.Add(l1);
+                stack.Children.Add(l2);
+                stack.Children.Add(l3);
+                stack.Children.Add(l4);
+            }
+            else
+            {
+                stack.Children.Add(new TextBlock
+                {
+                    Text = "Телеметрия PWP-5 / Hydra-16 недоступна (нет активной сессии Go-ядра).",
+                    Foreground = new SolidColorBrush(_theme.Faint),
+                    FontFamily = MonoFont,
+                    FontSize = 9.2,
+                    TextWrapping = TextWrapping.Wrap
+                });
+            }
+
+            card.Child = stack;
+            return card;
+        }
+
+        private static string FormatXRayAndPwp5ReportSection(PixelCoreService.DiagMatrixResult matrix, PixelCoreService.Pwp5DiagSnapshot p5)
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine("\r\n[X-Ray Профиль ТСПУ & Телеметрия PWP-5]");
+            if (matrix != null && matrix.Available)
+            {
+                sb.AppendLine(string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                    "  • Классификация: [{0}] ({1} мс)",
+                    string.IsNullOrEmpty(matrix.Classification) ? "UNKNOWN" : matrix.Classification,
+                    matrix.DurationMs));
+                if (!string.IsNullOrEmpty(matrix.SummaryRu))
+                    sb.AppendLine("  • Диагноз (summary_ru): " + matrix.SummaryRu);
+                if (matrix.Probes != null && matrix.Probes.Count > 0)
+                {
+                    sb.AppendLine("  • Матрица зондов (Direct-AT / Standby-SE / Cloudflare):");
+                    for (int i = 0; i < matrix.Probes.Count; i++)
+                    {
+                        PixelCoreService.DiagMatrixProbe p = matrix.Probes[i];
+                        bool isCf = !string.IsNullOrEmpty(p.Target) && p.Target.IndexOf("Cloudflare", StringComparison.OrdinalIgnoreCase) >= 0;
+                        string tlsTxt, phTxt, p36Txt;
+                        int dummyState;
+                        FormatDiagBoolState(p.HasTlsOk, p.TlsOk, false, out tlsTxt, out dummyState);
+                        FormatDiagBoolState(p.HasPhantomOk, p.PhantomOk, isCf, out phTxt, out dummyState);
+                        FormatProbe36kbState(p.Probe36kb, out p36Txt, out dummyState);
+                        sb.AppendLine(string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                            "    - {0}: TCP={1} | TLS={2} | Phantom-TLS={3} | 36KB={4} | Hydra4KB={5}{6}",
+                            string.IsNullOrEmpty(p.Target) ? "Unknown" : p.Target,
+                            FormatDiagMsText(p.TcpMs),
+                            tlsTxt,
+                            phTxt,
+                            p36Txt,
+                            FormatDiagMsText(p.Hydra4kbMs),
+                            string.IsNullOrEmpty(p.Detail) ? "" : (" | " + p.Detail)));
+                    }
+                }
+            }
+            else
+            {
+                string note = (matrix != null && !string.IsNullOrEmpty(matrix.ErrorNote))
+                    ? matrix.ErrorNote
+                    : "X-Ray матрица недоступна.";
+                sb.AppendLine("  • Классификация: [UNKNOWN] — " + note);
+            }
+
+            if (p5 != null && p5.HasData)
+            {
+                string carrierStr = string.IsNullOrEmpty(p5.Carrier) ? "-" : p5.Carrier;
+                string nodeStr = string.IsNullOrEmpty(p5.Node) ? "-" : p5.Node;
+                string activeIpStr = string.IsNullOrEmpty(p5.HydraActiveIp) ? "-" : p5.HydraActiveIp;
+                string dpiTraceStr = (p5.DpiTrace != null && p5.DpiTrace.Count > 0) ? string.Join(" -> ", p5.DpiTrace.ToArray()) : "-";
+                string negCacheStr = (p5.PhantomNegCached != null && p5.PhantomNegCached.Count > 0) ? string.Join(", ", p5.PhantomNegCached.ToArray()) : "none";
+
+                sb.AppendLine("  • Телеметрия PWP-5 / Hydra-16:");
+                sb.AppendLine(string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                    "    - Carrier={0} | Node={1} | ActiveIP={2}",
+                    carrierStr, nodeStr, activeIpStr));
+                sb.AppendLine(string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                    "    - Reqs={0} | BodyStalls={1} | DecoyHTML={2} | Resumptions/Handshakes={3}/{4} | Budget={5}B | TxQueue={6}B",
+                    p5.HydraReqs, p5.HydraBodyStalls, p5.HydraDecoyHtml,
+                    p5.HydraTlsResumptions, p5.HydraTlsHandshakes,
+                    p5.HydraBudget, p5.HydraTxQueueBytes));
+                sb.AppendLine(string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                    "    - RxOOO={0} | GapMs={1} | OldestUnackedMs={2} | Retrans={3} | AI/Bulk={4}/{5}",
+                    p5.RxOooLen, p5.RxOooGapMs, p5.OldestUnackedMs, p5.Retransmits, p5.AiStreams, p5.BulkStreams));
+                sb.AppendLine("    - DPIAutoTuner: " + dpiTraceStr);
+                sb.AppendLine("    - phantom_neg_cached: " + negCacheStr);
+            }
+            else
+            {
+                sb.AppendLine("  • Телеметрия PWP-5 / Hydra-16: недоступна (нет активной сессии Go-ядра)");
+            }
+            return sb.ToString();
         }
 
         // ---------------------------------------------------------------------
@@ -9269,10 +9700,17 @@ namespace PixelTunnel
                 int timeoutMs = Math.Max(2000, timeoutSec * 1000);
                 req.Timeout = timeoutMs;
                 req.ReadWriteTimeout = timeoutMs;
+                try
+                {
+                    if (req.ServicePoint != null && req.ServicePoint.ConnectionLimit < 24)
+                        req.ServicePoint.ConnectionLimit = 24;
+                }
+                catch { }
                 req.Proxy = string.IsNullOrEmpty(proxyUrl)
                     ? null
                     : new WebProxy(proxyUrl);
 
+                using (var abortTimer = new System.Threading.Timer(delegate { try { req.Abort(); } catch { } }, null, timeoutMs + 300, Timeout.Infinite))
                 using (var resp = (HttpWebResponse)req.GetResponse())
                 {
                     return ((int)resp.StatusCode).ToString(System.Globalization.CultureInfo.InvariantCulture);
@@ -10115,19 +10553,30 @@ namespace PixelTunnel
             string aiStudio = "000";
             string oauth = "000";
             string ya = "000";
-            int yaTimeout = Math.Min(5, timeoutSec);
-            Task.WaitAll(
-                Task.Run(() => { ag = RunHttpProbe("https://daily-cloudcode-pa.googleapis.com", proxyUrl, timeoutSec); }),
-                Task.Run(() => { gem = RunHttpProbe("https://gemini.google.com", proxyUrl, timeoutSec); }),
-                Task.Run(() => { aiStudio = RunHttpProbe("https://aistudio.google.com", proxyUrl, timeoutSec); }),
-                Task.Run(() => { oauth = RunHttpProbe("https://oauth2.googleapis.com/token", proxyUrl, timeoutSec); }),
+            int effTimeoutSec = Math.Max(2, timeoutSec);
+            int yaTimeout = Math.Min(5, effTimeoutSec);
+            try
+            {
+                if (ServicePointManager.DefaultConnectionLimit < 24)
+                    ServicePointManager.DefaultConnectionLimit = 24;
+            }
+            catch { }
+
+            Task[] tasks = new Task[]
+            {
+                Task.Run(() => { ag = RunHttpProbe("https://daily-cloudcode-pa.googleapis.com", proxyUrl, effTimeoutSec); }),
+                Task.Run(() => { gem = RunHttpProbe("https://gemini.google.com", proxyUrl, effTimeoutSec); }),
+                Task.Run(() => { aiStudio = RunHttpProbe("https://aistudio.google.com", proxyUrl, effTimeoutSec); }),
+                Task.Run(() => { oauth = RunHttpProbe("https://oauth2.googleapis.com/token", proxyUrl, effTimeoutSec); }),
                 Task.Run(() => { ya = RunHttpProbe("https://ya.ru", "", yaTimeout); })
-            );
-            agCode = ag;
-            gemCode = gem;
-            aiStudioCode = aiStudio;
-            oauthCode = oauth;
-            yaCode = ya;
+            };
+            try { Task.WaitAll(tasks, (effTimeoutSec + 2) * 1000); } catch { }
+
+            agCode = Volatile.Read(ref ag);
+            gemCode = Volatile.Read(ref gem);
+            aiStudioCode = Volatile.Read(ref aiStudio);
+            oauthCode = Volatile.Read(ref oauth);
+            yaCode = Volatile.Read(ref ya);
         }
 
         private static bool IsControlStatusConnected()
@@ -10146,11 +10595,22 @@ namespace PixelTunnel
             return false;
         }
 
+        private static bool IsModernGoPwp5Protocol(string proto)
+        {
+            if (string.IsNullOrEmpty(proto)) return false;
+            return proto.IndexOf("hydra-16", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   proto.IndexOf("phantom", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   proto.IndexOf("pwp-5", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   proto.IndexOf("pwp5", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
         private async void RunSmartDiagnosticsAsync(bool autoFix, bool isAutoDiagCli = false)
         {
             if (_isDiagRunning) return;
             _isDiagRunning = true;
             _diagFixing = autoFix;
+            _lastDiagMatrix = null;
+            _lastDiagPwp5 = null;
 
             int issuesFound = 0;
             int issuesFixed = 0;
@@ -10684,20 +11144,84 @@ namespace PixelTunnel
                     PixelCoreService.SyncProbeClientUuid(probeUuid);
                 }
 
-                bool skipLegacyBenchForHydra =
+                if (PixelCoreService.UsingGoEngine && PixelCoreService.IsRunning)
+                {
+                    try { PixelCoreService.SyncGoTelemetryAsync().GetAwaiter().GetResult(); } catch { }
+                    try { _lastDiagMatrix = PixelCoreService.QueryDiagMatrixAsync().GetAwaiter().GetResult(); } catch { }
+                    _lastDiagPwp5 = PixelCoreService.GetLatestPwp5DiagSnapshot();
+                }
+                else
+                {
+                    _lastDiagMatrix = new PixelCoreService.DiagMatrixResult
+                    {
+                        Available = false,
+                        Classification = "UNKNOWN",
+                        ErrorNote = PixelCoreService.IsRunning
+                            ? "X-Ray матрица доступна только в режиме Go uTLS."
+                            : "Туннель остановлен — X-Ray зондирование не выполнялось."
+                    };
+                    _lastDiagPwp5 = PixelCoreService.GetLatestPwp5DiagSnapshot();
+                }
+                if (!isAutoDiagCli) RefreshDiagModalIfOpen();
+
+                bool isModernGoProto =
                     PixelCoreService.UsingGoEngine &&
                     PixelCoreService.IsRunning &&
-                    !string.IsNullOrEmpty(PixelCoreService.ActiveProtocol) &&
-                    PixelCoreService.ActiveProtocol.IndexOf("hydra-16", StringComparison.OrdinalIgnoreCase) >= 0;
-                var benchResults = skipLegacyBenchForHydra
-                    ? new List<NodeBenchmarkResult>()
-                    : PixelCoreService.RunParallelNodeBenchmarkAsync(3200).GetAwaiter().GetResult();
+                    IsModernGoPwp5Protocol(PixelCoreService.ActiveProtocol);
+                bool hasDiagMatrixProbes =
+                    _lastDiagMatrix != null &&
+                    _lastDiagMatrix.Available &&
+                    _lastDiagMatrix.Probes != null &&
+                    _lastDiagMatrix.Probes.Count > 0;
+                bool skipLegacyBench = isModernGoProto || hasDiagMatrixProbes;
+
+                var benchResults = new List<NodeBenchmarkResult>();
+                if (!skipLegacyBench)
+                {
+                    try
+                    {
+                        var benchTask = PixelCoreService.RunParallelNodeBenchmarkAsync(3200);
+                        if (benchTask.Wait(8500))
+                        {
+                            benchResults = benchTask.Result ?? new List<NodeBenchmarkResult>();
+                        }
+                        else
+                        {
+                            report.AppendLine("  ⚠ [ТАЙМАУТ PWP-3] Бенчмарк узлов ограничен 8.5с для исключения зависаний.");
+                        }
+                    }
+                    catch { }
+                }
+
                 var matrixParts = new List<string>();
                 int healthyNodesCount = 0;
-                if (skipLegacyBenchForHydra)
+                if (skipLegacyBench)
                 {
-                    matrixParts.Add("PWP-5/hydra-16[ACTIVE]");
-                    report.AppendLine("  • [PWP-5/hydra-16] Активен анти-16KB режим (старый PWP-3 бенчмарк пропущен для ускорения диагностики).");
+                    if (hasDiagMatrixProbes)
+                    {
+                        for (int pi = 0; pi < _lastDiagMatrix.Probes.Count; pi++)
+                        {
+                            PixelCoreService.DiagMatrixProbe mp = _lastDiagMatrix.Probes[pi];
+                            string tName = string.IsNullOrEmpty(mp.Target) ? ("Target" + (pi + 1)) : mp.Target;
+                            if (IsDiagMatrixProbeHealthy(mp))
+                            {
+                                healthyNodesCount++;
+                                long msVal = mp.TcpMs > 0 ? mp.TcpMs : mp.Hydra4kbMs;
+                                matrixParts.Add(msVal > 0 ? string.Format("{0}={1}ms[OK]", tName, msVal) : (tName + "[OK]"));
+                            }
+                            else
+                            {
+                                matrixParts.Add(tName + "[FAIL]");
+                            }
+                        }
+                        report.AppendLine(string.Format("  • [X-Ray Go] Матрица зондов выполнена ({0}/{1} целей доступны, классификация: {2}) — старый PWP-3 бенчмарк пропущен.",
+                            healthyNodesCount, _lastDiagMatrix.Probes.Count, _lastDiagMatrix.Classification));
+                    }
+                    else
+                    {
+                        matrixParts.Add((string.IsNullOrEmpty(PixelCoreService.ActiveProtocol) ? "PWP-5" : PixelCoreService.ActiveProtocol) + "[ACTIVE]");
+                        report.AppendLine("  • [PWP-5] Активен современный Go-транспорт (старый PWP-3 бенчмарк пропущен для ускорения диагностики).");
+                    }
                 }
                 foreach (var br in benchResults)
                 {
@@ -10724,7 +11248,7 @@ namespace PixelTunnel
                     diagLicErrSummary = PixelCoreService.LastLicenseError;
                     report.AppendLine("  ✗ [КЛЮЧ ОТКЛОНЁН] Статус лицензии на сервере: " + PixelCoreService.LastLicenseError);
                 }
-                else if (healthyNodesCount > 0)
+                else if (healthyNodesCount > 0 && benchResults.Count > 0)
                 {
                     report.AppendLine(string.Format("  ✓ [OK] Доступно рабочих маршрутов: {0}/{1} • Активный профиль Anti-DPI: {2}.",
                         healthyNodesCount, benchResults.Count, PixelCoreService.AntiDpiProfileName));
@@ -10784,7 +11308,14 @@ namespace PixelTunnel
                     }
                     else
                     {
-                        licDetail = string.Format("FREE · {0}/{1} узлов", healthyNodesCount, Math.Max(1, benchResults.Count));
+                        if (benchResults.Count > 0)
+                            licDetail = string.Format("FREE · {0}/{1} узлов", healthyNodesCount, benchResults.Count);
+                        else if (hasDiagMatrixProbes)
+                            licDetail = string.Format("FREE · {0}/{1} X-Ray", healthyNodesCount, _lastDiagMatrix.Probes.Count);
+                        else if (isModernGoProto)
+                            licDetail = "FREE · PWP-5 активен";
+                        else
+                            licDetail = "FREE";
                     }
                     SetDiagItem("license", DiagItemState.Ok, licDetail, "", false, "");
                 }
@@ -10809,9 +11340,7 @@ namespace PixelTunnel
                     string yaCode = "000";
                     if (portOpen)
                     {
-                        int diagProbeTimeoutSec =
-                            (!string.IsNullOrEmpty(PixelCoreService.ActiveProtocol) &&
-                             PixelCoreService.ActiveProtocol.IndexOf("hydra-16", StringComparison.OrdinalIgnoreCase) >= 0) ? 8 : 5;
+                        int diagProbeTimeoutSec = IsModernGoPwp5Protocol(PixelCoreService.ActiveProtocol) ? 8 : 5;
                         ProbeAllDiagChannels(proxyUrl, diagProbeTimeoutSec, out agCode, out gemCode, out aiStudioCode, out oauthCode, out yaCode);
                     }
                     else
@@ -10899,6 +11428,16 @@ namespace PixelTunnel
                         diagOAuthCode = oauthCode;
                         diagYaCode = yaCode;
 
+                        if (PixelCoreService.UsingGoEngine && PixelCoreService.IsRunning)
+                        {
+                            if (_lastDiagMatrix == null || !_lastDiagMatrix.Available)
+                            {
+                                try { _lastDiagMatrix = PixelCoreService.QueryDiagMatrixAsync().GetAwaiter().GetResult(); } catch { }
+                            }
+                            _lastDiagPwp5 = PixelCoreService.GetLatestPwp5DiagSnapshot();
+                            if (!isAutoDiagCli) RefreshDiagModalIfOpen();
+                        }
+
                         bool agHealthy = IsHttpCodeHealthy(agCode);
                         bool gemHealthy = IsHttpCodeHealthy(gemCode);
                         bool aiStudioHealthy = IsHttpCodeHealthy(aiStudioCode);
@@ -10950,7 +11489,9 @@ namespace PixelTunnel
                                 {
                                     bool isTspuFreeze = !PixelCoreService.LastAntiFreezeProbePassed ||
                                         (!string.IsNullOrEmpty(diagGoReason) && diagGoReason.IndexOf("16kb", StringComparison.OrdinalIgnoreCase) >= 0) ||
-                                        (!string.IsNullOrEmpty(diagNodeMatrix) && diagNodeMatrix.IndexOf("[FAIL]", StringComparison.OrdinalIgnoreCase) >= 0);
+                                        (!string.IsNullOrEmpty(diagNodeMatrix) && diagNodeMatrix.IndexOf("[FAIL]", StringComparison.OrdinalIgnoreCase) >= 0) ||
+                                        (_lastDiagMatrix != null && _lastDiagMatrix.Available &&
+                                         (_lastDiagMatrix.Classification == "CF_ONLY_16KB" || _lastDiagMatrix.Classification == "FOREIGN_ASN_16KB"));
                                     if (isTspuFreeze)
                                     {
                                         SetStatus(ColAmber, "Прямой интернет защищён (ТСПУ/DPI провайдера)", "Провайдер ограничивает канал после 16 КБ (ТСПУ). Попробуйте другую сеть или отправьте отчёт в поддержку.");
@@ -10969,6 +11510,16 @@ namespace PixelTunnel
                         diagGemCode = gemCode;
                         diagOAuthCode = oauthCode;
                         diagYaCode = yaCode;
+
+                        if (PixelCoreService.UsingGoEngine && PixelCoreService.IsRunning)
+                        {
+                            if (_lastDiagMatrix == null || !_lastDiagMatrix.Available)
+                            {
+                                try { _lastDiagMatrix = PixelCoreService.QueryDiagMatrixAsync().GetAwaiter().GetResult(); } catch { }
+                            }
+                            _lastDiagPwp5 = PixelCoreService.GetLatestPwp5DiagSnapshot();
+                            if (!isAutoDiagCli) RefreshDiagModalIfOpen();
+                        }
 
                         bool agHealthy = IsHttpCodeHealthy(agCode);
                         bool gemHealthy = IsHttpCodeHealthy(gemCode);
@@ -11212,6 +11763,18 @@ namespace PixelTunnel
                         "", false, "");
                 }
 
+                if (PixelCoreService.UsingGoEngine && PixelCoreService.IsRunning)
+                {
+                    try { PixelCoreService.SyncGoTelemetryAsync().GetAwaiter().GetResult(); } catch { }
+                    _lastDiagPwp5 = PixelCoreService.GetLatestPwp5DiagSnapshot();
+                }
+                else if (_lastDiagPwp5 == null)
+                {
+                    _lastDiagPwp5 = PixelCoreService.GetLatestPwp5DiagSnapshot();
+                }
+
+                report.AppendLine(FormatXRayAndPwp5ReportSection(_lastDiagMatrix, _lastDiagPwp5));
+
                 report.AppendLine("\r\n=== 📌 РЕКОМЕНДАЦИИ ===");
                 int recNum = 1;
                 if (diagForeignKey)
@@ -11229,6 +11792,12 @@ namespace PixelTunnel
                 if (staleAgCount > 0)
                 {
                     report.AppendLine(string.Format("  {0}. Нажмите «Рестарт IDE» в главном окне PixelTunnel, чтобы Antigravity IDE перечитала AG_LS_PROXY.", recNum++));
+                }
+                if (_lastDiagMatrix != null && _lastDiagMatrix.Available &&
+                    !string.IsNullOrEmpty(_lastDiagMatrix.SummaryRu) &&
+                    !string.Equals(_lastDiagMatrix.Classification, "HEALTHY", StringComparison.OrdinalIgnoreCase))
+                {
+                    report.AppendLine(string.Format("  {0}. [X-Ray {1}] {2}", recNum++, _lastDiagMatrix.Classification, _lastDiagMatrix.SummaryRu));
                 }
                 if (!channelsOk && string.IsNullOrEmpty(diagLicErrSummary) && !diagForeignKey)
                 {
@@ -12111,6 +12680,10 @@ namespace PixelTunnel
             }
             sb.AppendLine();
             sb.AppendLine(_lastDiagReport ?? "");
+            if ((_lastDiagReport ?? "").IndexOf("[X-Ray Профиль ТСПУ & Телеметрия PWP-5]", StringComparison.Ordinal) < 0)
+            {
+                sb.AppendLine(FormatXRayAndPwp5ReportSection(_lastDiagMatrix, _lastDiagPwp5 ?? PixelCoreService.GetLatestPwp5DiagSnapshot()));
+            }
 
             string agLog = FindLatestAntigravityLogFile();
             if (!string.IsNullOrEmpty(agLog))
@@ -12539,27 +13112,32 @@ namespace PixelTunnel
                 || string.Equals(h, "147.45.135.71", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(h, "185.103.103.162", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(h, "82.148.253.233", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(h, "45.88.183.168", StringComparison.OrdinalIgnoreCase))
+                || string.Equals(h, "45.88.183.168", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(h, "46.8.112.107", StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
             return PixelCoreService.IsKnownManifestHost(h);
         }
 
-        private static void BuildManifestFieldsForConfig(out string pwpSecret, out string nodesJson)
+        private static void BuildManifestFieldsForConfig(out string pwpSecret, out string nodesJson, out string v5TransportsJson)
         {
             pwpSecret = "";
             nodesJson = "[]";
+            v5TransportsJson = "[]";
             try
             {
                 List<Dictionary<string, object>> nodesList;
-                PixelCoreService.ExportManifestFieldsForConfig(3500, out pwpSecret, out nodesList);
+                List<Dictionary<string, object>> v5TransportsList;
+                PixelCoreService.ExportManifestFieldsForConfig(3500, out pwpSecret, out nodesList, out v5TransportsList);
                 if (pwpSecret == null) pwpSecret = "";
                 nodesJson = (nodesList != null) ? MiniJson.Serialize(nodesList) : "[]";
+                v5TransportsJson = (v5TransportsList != null) ? MiniJson.Serialize(v5TransportsList) : "[]";
             }
             catch
             {
                 if (nodesJson == null) nodesJson = "[]";
+                if (v5TransportsJson == null) v5TransportsJson = "[]";
                 if (pwpSecret == null) pwpSecret = "";
             }
         }
@@ -12598,8 +13176,8 @@ namespace PixelTunnel
                 flow = "";
             }
 
-            string manifestPwpSecret, manifestNodesJson;
-            BuildManifestFieldsForConfig(out manifestPwpSecret, out manifestNodesJson);
+            string manifestPwpSecret, manifestNodesJson, manifestV5TransportsJson;
+            BuildManifestFieldsForConfig(out manifestPwpSecret, out manifestNodesJson, out manifestV5TransportsJson);
 
             string grpcSettingsJson = "";
             if (string.Equals(net, "grpc", StringComparison.OrdinalIgnoreCase))
@@ -12698,6 +13276,7 @@ namespace PixelTunnel
   ""socks_port"": {18},
   ""pwpSecret"": ""{19}"",
   ""nodes"": {20},
+  ""v5_transports"": {21},
   ""v2"": {16},
   ""log"": {{
     ""loglevel"": ""warning""
@@ -12813,7 +13392,8 @@ namespace PixelTunnel
                 _activeHttpPort,
                 _activeSocksPort,
                 EscapeJson(manifestPwpSecret),
-                manifestNodesJson
+                manifestNodesJson,
+                manifestV5TransportsJson
             );
         }
 
