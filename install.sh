@@ -115,9 +115,9 @@ setup_macos_bundle() {
   <key>CFBundleIdentifier</key>
   <string>space.pixelstore.pixeltunnel</string>
   <key>CFBundleVersion</key>
-  <string>3.0.3</string>
+  <string>3.0.4</string>
   <key>CFBundleShortVersionString</key>
-  <string>3.0.3</string>
+  <string>3.0.4</string>
   <key>CFBundleExecutable</key>
   <string>PixelTunnel</string>
   <key>CFBundlePackageType</key>

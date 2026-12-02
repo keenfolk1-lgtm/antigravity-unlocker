@@ -729,10 +729,7 @@ func (m *MuxManager) getOrConnectPWP5SessionForSlot(ctx context.Context, role st
 		utlsProf = cfg.V2.UTLSProfile
 	}
 	dialCtrl := m.getDialControl()
-	workers := 2
-	if isBulk {
-		workers = 3
-	}
+	workers := 3
 	var sessRef atomic.Pointer[PWP5Session]
 	activeStreamsFn := func() int {
 		if s := sessRef.Load(); s != nil {
@@ -1038,10 +1035,7 @@ func (m *MuxManager) migratePWP5SessionForSlot(sess *PWP5Session, failed PWP5Car
 		utlsProf = cfg.V2.UTLSProfile
 	}
 	dialCtrl := m.getDialControl()
-	workers := 2
-	if isBulk {
-		workers = 3
-	}
+	workers := 3
 
 	for round := 0; round < 3; round++ {
 		if round > 0 {

@@ -36,8 +36,8 @@ using ShapePath = System.Windows.Shapes.Path;
 [assembly: AssemblyTrademark("")]
 [assembly: AssemblyCulture("")]
 [assembly: ComVisible(false)]
-[assembly: AssemblyVersion("3.0.3.0")]
-[assembly: AssemblyFileVersion("3.0.3.0")]
+[assembly: AssemblyVersion("3.0.4.0")]
+[assembly: AssemblyFileVersion("3.0.4.0")]
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8", FrameworkDisplayName = ".NET Framework 4.8")]
 
 namespace PixelTunnel
@@ -10110,11 +10110,24 @@ namespace PixelTunnel
 
         private static void ProbeAllDiagChannels(string proxyUrl, int timeoutSec, out string agCode, out string gemCode, out string aiStudioCode, out string oauthCode, out string yaCode)
         {
-            agCode = RunHttpProbe("https://daily-cloudcode-pa.googleapis.com", proxyUrl, timeoutSec);
-            gemCode = RunHttpProbe("https://gemini.google.com", proxyUrl, timeoutSec);
-            aiStudioCode = RunHttpProbe("https://aistudio.google.com", proxyUrl, timeoutSec);
-            oauthCode = RunHttpProbe("https://oauth2.googleapis.com/token", proxyUrl, timeoutSec);
-            yaCode = RunHttpProbe("https://ya.ru", "", Math.Min(5, timeoutSec));
+            string ag = "000";
+            string gem = "000";
+            string aiStudio = "000";
+            string oauth = "000";
+            string ya = "000";
+            int yaTimeout = Math.Min(5, timeoutSec);
+            Task.WaitAll(
+                Task.Run(() => { ag = RunHttpProbe("https://daily-cloudcode-pa.googleapis.com", proxyUrl, timeoutSec); }),
+                Task.Run(() => { gem = RunHttpProbe("https://gemini.google.com", proxyUrl, timeoutSec); }),
+                Task.Run(() => { aiStudio = RunHttpProbe("https://aistudio.google.com", proxyUrl, timeoutSec); }),
+                Task.Run(() => { oauth = RunHttpProbe("https://oauth2.googleapis.com/token", proxyUrl, timeoutSec); }),
+                Task.Run(() => { ya = RunHttpProbe("https://ya.ru", "", yaTimeout); })
+            );
+            agCode = ag;
+            gemCode = gem;
+            aiStudioCode = aiStudio;
+            oauthCode = oauth;
+            yaCode = ya;
         }
 
         private static bool IsControlStatusConnected()
@@ -10671,9 +10684,21 @@ namespace PixelTunnel
                     PixelCoreService.SyncProbeClientUuid(probeUuid);
                 }
 
-                var benchResults = PixelCoreService.RunParallelNodeBenchmarkAsync(3200).GetAwaiter().GetResult();
+                bool skipLegacyBenchForHydra =
+                    PixelCoreService.UsingGoEngine &&
+                    PixelCoreService.IsRunning &&
+                    !string.IsNullOrEmpty(PixelCoreService.ActiveProtocol) &&
+                    PixelCoreService.ActiveProtocol.IndexOf("hydra-16", StringComparison.OrdinalIgnoreCase) >= 0;
+                var benchResults = skipLegacyBenchForHydra
+                    ? new List<NodeBenchmarkResult>()
+                    : PixelCoreService.RunParallelNodeBenchmarkAsync(3200).GetAwaiter().GetResult();
                 var matrixParts = new List<string>();
                 int healthyNodesCount = 0;
+                if (skipLegacyBenchForHydra)
+                {
+                    matrixParts.Add("PWP-5/hydra-16[ACTIVE]");
+                    report.AppendLine("  • [PWP-5/hydra-16] Активен анти-16KB режим (старый PWP-3 бенчмарк пропущен для ускорения диагностики).");
+                }
                 foreach (var br in benchResults)
                 {
                     if (br.Ok)
@@ -10784,7 +10809,10 @@ namespace PixelTunnel
                     string yaCode = "000";
                     if (portOpen)
                     {
-                        ProbeAllDiagChannels(proxyUrl, 5, out agCode, out gemCode, out aiStudioCode, out oauthCode, out yaCode);
+                        int diagProbeTimeoutSec =
+                            (!string.IsNullOrEmpty(PixelCoreService.ActiveProtocol) &&
+                             PixelCoreService.ActiveProtocol.IndexOf("hydra-16", StringComparison.OrdinalIgnoreCase) >= 0) ? 8 : 5;
+                        ProbeAllDiagChannels(proxyUrl, diagProbeTimeoutSec, out agCode, out gemCode, out aiStudioCode, out oauthCode, out yaCode);
                     }
                     else
                     {

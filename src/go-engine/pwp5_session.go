@@ -58,6 +58,14 @@ func IsPWP5AIDomain(hostPort string) bool {
 	}
 	aiSuffixes := []string{
 		"googleapis.com",
+		"cloudcode-pa.googleapis.com",
+		"generativelanguage.googleapis.com",
+		"daily-cloudcode-pa.googleapis.com",
+		"aistudio.google.com",
+		"ai.studio",
+		"gemini.google.com",
+		"makersuite.google.com",
+		"accounts.google.com",
 		"anthropic.com",
 		"openai.com",
 		"chatgpt.com",
@@ -67,8 +75,6 @@ func IsPWP5AIDomain(hostPort string) bool {
 		"codeium.com",
 		"windsurf.com",
 		"antigravity.dev",
-		"generativelanguage.googleapis.com",
-		"daily-cloudcode-pa.googleapis.com",
 	}
 	for _, suf := range aiSuffixes {
 		if host == suf || strings.HasSuffix(host, "."+suf) {

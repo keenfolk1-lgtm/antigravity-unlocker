@@ -1771,3 +1771,28 @@ func TestV303DualIsolatedPWP5SessionsAndRoleSingleflight(t *testing.T) {
 	}
 	_ = mu
 }
+
+func TestV304AIDomainPriorityIncludesAIStudioAndGemini(t *testing.T) {
+	for _, tc := range []struct {
+		target string
+		wantAI bool
+		wantRT bool
+	}{
+		{"aistudio.google.com:443", true, true},
+		{"gemini.google.com:443", true, true},
+		{"ai.studio:443", true, true},
+		{"makersuite.google.com:443", true, true},
+		{"accounts.google.com:443", true, true},
+		{"oauth2.googleapis.com:443", true, true},
+		{"cloudcode-pa.googleapis.com:443", true, true},
+		{"api.telegram.org:443", false, true},
+		{"youtube.com:443", false, false},
+	} {
+		if gotAI := IsPWP5AIDomain(tc.target); gotAI != tc.wantAI {
+			t.Fatalf("IsPWP5AIDomain(%q) = %v, want %v", tc.target, gotAI, tc.wantAI)
+		}
+		if gotRT := IsPWP5RealtimeTarget(tc.target); gotRT != tc.wantRT {
+			t.Fatalf("IsPWP5RealtimeTarget(%q) = %v, want %v", tc.target, gotRT, tc.wantRT)
+		}
+	}
+}

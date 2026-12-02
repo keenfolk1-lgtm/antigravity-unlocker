@@ -2,7 +2,7 @@
   <img src="docs/avatar.png" alt="PixelTunnel" width="68" />
 </p>
 
-# PixelTunnel v3.0.3 — Open-Source AI & IDE Unlocker (Antigravity, Cursor, Claude Code, Windsurf)
+# PixelTunnel v3.0.4 — Open-Source AI & IDE Unlocker (Antigravity, Cursor, Claude Code, Windsurf)
 
 [![Release](https://img.shields.io/github/v/release/keenfolk1-lgtm/antigravity-unlocker?label=release&color=2ea44f)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-blue)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
@@ -17,10 +17,10 @@
 - 📢 **Telegram-канал по обходу (обновления, гайды и помощь)**: [t.me/pixel_antigravity_fix](https://t.me/pixel_antigravity_fix)
 - 🌐 **Официальный сайт / Статус проекта**: [pixelstore.space](https://pixelstore.space/)
 - 💖 **Поддержать бесплатные серверы (Донат)**: [ai.pixelstore.space/donate](https://ai.pixelstore.space/donate)
-- 📦 **Скачать готовый билд**: [GitHub Releases (v3.0.3)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
+- 📦 **Скачать готовый билд**: [GitHub Releases (v3.0.4)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
 
 <p align="center">
-  <img src="docs/ui.png" alt="PixelTunnel v3.0.3 UI — Obsidian Precision + PRISM ASCII" width="760" />
+  <img src="docs/ui.png" alt="PixelTunnel v3.0.4 UI — Obsidian Precision + PRISM ASCII" width="760" />
   <br />
   <sub>Интерфейс PixelTunnel (Obsidian Precision · PRISM ASCII · Windows WPF + встроенное Go uTLS ядро)</sub>
 </p>
@@ -33,6 +33,10 @@
 </table>
 
 ![Схема маршрутизации PixelTunnel](docs/architecture.png)
+
+## Что нового в v3.0.4
+- **Совместимость с серверным анти-16KB фиксом `Hydra-16` + QoS-приоритет для `AI Studio` и `Gemini`**: домены `aistudio.google.com`, `ai.studio`, `gemini.google.com`, `makersuite.google.com`, `accounts.google.com` и `cloudcode-pa.googleapis.com` переведены в приоритетную real-time AI-сессию (`3` параллельных воркера вместо `2`), что устраняет голодание OAuth2 / AI Studio на фоне загруженных потоков IDE.
+- **Мгновенная параллельная диагностика**: проверка 5 каналов (`CloudCode`, `Gemini`, `AI Studio`, `OAuth2`, `РФ`) теперь выполняется параллельно с адаптивным таймаутом (`8 с` на `Hydra-16`) и без лишнего 45-секундного PWP-3 бенчмарка при активном `PWP-5/hydra-16`.
 
 ## Что нового в v3.0.3
 - **Исправление зависаний `Hydra-16` на ТСПУ-провайдерах с лимитом 16 КБ**: общий кэш TLS 1.3 PSK-сессий по `SNI` (до 97% resumptions), уменьшенный стартовый бюджет холодных запросов (`5120 Б`), двустороннее ограничение размера тела (`C2S` до `4096 Б` + обратное сжатие `S2C`), детектор зависания тела за `2.2 с` с адаптивным понижением бюджета (`8192 -> 6144 -> 5120`) и 3 раунда автоматического восстановления PWP-5 (`30 с`) вместо мгновенного обрыва потоков.
