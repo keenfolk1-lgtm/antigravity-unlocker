@@ -1922,24 +1922,56 @@ func runDiagMatrixStandalone(
 	seTarget := resolveDiagDirectTarget(cfg, diagMatrixStandbySE, "Standby-SE (185.103.103.162:443)", "se", "sweden", "standby")
 	cfTarget := resolveDiagCFTarget(cfg)
 
-	probes := make([]DiagMatrixProbe, 3)
+	probes := []DiagMatrixProbe{
+		{Target: atTarget.label, Detail: "probe_timeout"},
+		{Target: seTarget.label, Detail: "probe_timeout"},
+		{Target: cfTarget.label, Detail: "probe_timeout"},
+	}
+	var probesMu sync.Mutex
 	var wg sync.WaitGroup
 	wg.Add(3)
 	go func() {
 		defer wg.Done()
-		probes[0] = probeDiagDirectTarget(ctx, cfg, atTarget, rootCAs, insecure, dialCtrl)
+		p := probeDiagDirectTarget(ctx, cfg, atTarget, rootCAs, insecure, dialCtrl)
+		probesMu.Lock()
+		probes[0] = p
+		probesMu.Unlock()
 	}()
 	go func() {
 		defer wg.Done()
-		probes[1] = probeDiagDirectTarget(ctx, cfg, seTarget, rootCAs, insecure, dialCtrl)
+		p := probeDiagDirectTarget(ctx, cfg, seTarget, rootCAs, insecure, dialCtrl)
+		probesMu.Lock()
+		probes[1] = p
+		probesMu.Unlock()
 	}()
 	go func() {
 		defer wg.Done()
-		probes[2] = probeDiagCFTarget(ctx, cfg, cfTarget, resolver, rootCAs, insecure, dialCtrl)
+		p := probeDiagCFTarget(ctx, cfg, cfTarget, resolver, rootCAs, insecure, dialCtrl)
+		probesMu.Lock()
+		probes[2] = p
+		probesMu.Unlock()
 	}()
-	wg.Wait()
 
-	class, summary := classifyDiagMatrix(probes)
+	doneCh := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(doneCh)
+	}()
+	select {
+	case <-doneCh:
+	case <-ctx.Done():
+		select {
+		case <-doneCh:
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
+
+	probesMu.Lock()
+	snapshot := make([]DiagMatrixProbe, len(probes))
+	copy(snapshot, probes)
+	probesMu.Unlock()
+
+	class, summary := classifyDiagMatrix(snapshot)
 	durMs := time.Since(start).Milliseconds()
 	if durMs < 0 {
 		durMs = 0
@@ -1948,7 +1980,7 @@ func runDiagMatrixStandalone(
 		DurationMs:     durMs,
 		Classification: class,
 		SummaryRU:      summary,
-		Probes:         probes,
+		Probes:         snapshot,
 	}
 }
 
@@ -2227,7 +2259,7 @@ func probeDiagDirectTarget(
 				MaxQueueBytes:  PWP5DefaultClientQueueBytes,
 			})
 			pErr := probePWP5Session36KB(ctx, sess, 1200*time.Millisecond)
-			_ = sess.Close()
+			go func(s *PWP5Session) { _ = s.Close() }(sess)
 			if pErr == nil {
 				res.Probe36KB = true
 				res.Detail = "phantom_36kb_ok"
@@ -2438,7 +2470,9 @@ func probeDiagCFTarget(
 				MaxReplayBytes: PWP5DefaultClientReplayBytes,
 				MaxQueueBytes:  PWP5DefaultClientQueueBytes,
 			})
-			defer sess.Close()
+			defer func(s *PWP5Session) {
+				go func() { _ = s.Close() }()
+			}(sess)
 			st, oErr := sess.OpenStream(hCtx, "probe.internal.pixel:4", nil)
 			if oErr != nil {
 				hydraDetail = "hydra_4kb_open_fail: " + oErr.Error()

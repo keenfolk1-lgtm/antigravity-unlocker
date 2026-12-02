@@ -530,6 +530,9 @@ type pwp5Reliability struct {
 	rxOutOfOrderByte int
 	rxGapSince       time.Time
 	rto              time.Duration
+	minRTO           time.Duration
+	maxRTO           time.Duration
+	fastRetransMinAge time.Duration
 	srtt             time.Duration
 	rttvar           time.Duration
 	lossEWMA         float64
@@ -553,11 +556,31 @@ func newPWP5Reliability(isServer bool, maxReplayBytes int) *pwp5Reliability {
 		isServer:       isServer,
 		maxReplayBytes: maxReplayBytes,
 		nextTxSeq:      1,
-		unacked:        make(map[uint64]*pwp5InflightEntry),
-		rxOutOfOrder:   make(map[uint64]PWP5Frame),
-		rto:            PWP5DefaultInitialRTO,
-		notFull:        make(chan struct{}, 1),
+		unacked:           make(map[uint64]*pwp5InflightEntry),
+		rxOutOfOrder:      make(map[uint64]PWP5Frame),
+		rto:               PWP5DefaultInitialRTO,
+		minRTO:            250 * time.Millisecond,
+		maxRTO:            2500 * time.Millisecond,
+		fastRetransMinAge: 250 * time.Millisecond,
+		notFull:           make(chan struct{}, 1),
 	}
+}
+
+func (re *pwp5Reliability) SetUnreliableCarrier(unreliable bool) {
+	re.mu.Lock()
+	defer re.mu.Unlock()
+	if unreliable {
+		re.minRTO = 1200 * time.Millisecond
+		re.maxRTO = 4000 * time.Millisecond
+		re.fastRetransMinAge = 800 * time.Millisecond
+		if re.rto < 1500*time.Millisecond {
+			re.rto = 1500 * time.Millisecond
+		}
+		return
+	}
+	re.minRTO = 250 * time.Millisecond
+	re.maxRTO = 2500 * time.Millisecond
+	re.fastRetransMinAge = 250 * time.Millisecond
 }
 
 func (re *pwp5Reliability) UnackedBytes() int {
@@ -783,8 +806,12 @@ func (re *pwp5Reliability) ProcessPeerAckAt(peerAckBase, peerSackMask uint64, no
 			continue
 		}
 
+		fastMinAge := re.fastRetransMinAge
+		if fastMinAge <= 0 {
+			fastMinAge = 250 * time.Millisecond
+		}
 		if highestAcked > seq && highestAcked-seq >= 8 && !ent.fastRetrans &&
-			(now.IsZero() || ent.sentAt.IsZero() || now.Sub(ent.sentAt) >= 250*time.Millisecond) {
+			(now.IsZero() || ent.sentAt.IsZero() || now.Sub(ent.sentAt) >= fastMinAge) {
 			ent.fastRetrans = true
 			re.fastQueue = append(re.fastQueue, seq)
 		}
@@ -812,12 +839,20 @@ func (re *pwp5Reliability) updateRTTLocked(rtt time.Duration) {
 	if margin < 150*time.Millisecond {
 		margin = 150 * time.Millisecond
 	}
-	rto := re.srtt + margin
-	if rto < 250*time.Millisecond {
-		rto = 250 * time.Millisecond
+	minRTO := re.minRTO
+	if minRTO <= 0 {
+		minRTO = 250 * time.Millisecond
 	}
-	if rto > 2500*time.Millisecond {
-		rto = 2500 * time.Millisecond
+	maxRTO := re.maxRTO
+	if maxRTO < minRTO {
+		maxRTO = 2500 * time.Millisecond
+	}
+	rto := re.srtt + margin
+	if rto < minRTO {
+		rto = minRTO
+	}
+	if rto > maxRTO {
+		rto = maxRTO
 	}
 	re.rto = rto
 }
@@ -879,6 +914,10 @@ func (re *pwp5Reliability) OnReceiveAt(f PWP5Frame, now time.Time) (ready []PWP5
 }
 
 func (re *pwp5Reliability) CollectDueRetransmissions(now time.Time) []PWP5Frame {
+	return re.CollectDueRetransmissionsLimited(now, 0)
+}
+
+func (re *pwp5Reliability) CollectDueRetransmissionsLimited(now time.Time, maxCount int) []PWP5Frame {
 	re.mu.Lock()
 	defer re.mu.Unlock()
 
@@ -898,7 +937,6 @@ func (re *pwp5Reliability) CollectDueRetransmissions(now time.Time) []PWP5Frame 
 			seqs = append(seqs, seq)
 		}
 	}
-	re.fastQueue = re.fastQueue[:0]
 
 	for seq, ent := range re.unacked {
 		if _, already := seen[seq]; already {
@@ -911,9 +949,29 @@ func (re *pwp5Reliability) CollectDueRetransmissions(now time.Time) []PWP5Frame 
 		}
 	}
 	if len(seqs) == 0 {
+		re.fastQueue = re.fastQueue[:0]
 		return nil
 	}
 	slices.Sort(seqs)
+	if maxCount > 0 && len(seqs) > maxCount {
+		seqs = seqs[:maxCount]
+	}
+
+	emitted := make(map[uint64]struct{}, len(seqs))
+	for _, seq := range seqs {
+		emitted[seq] = struct{}{}
+	}
+	keptFast := re.fastQueue[:0]
+	for _, seq := range re.fastQueue {
+		if _, sent := emitted[seq]; sent {
+			continue
+		}
+		if _, ok := re.unacked[seq]; ok {
+			keptFast = append(keptFast, seq)
+		}
+	}
+	re.fastQueue = keptFast
+
 	ackBase := re.rxContiguous
 	sack := re.computeSackMaskLocked()
 
@@ -1540,6 +1598,7 @@ func NewPWP5Session(parentCtx context.Context, initialCarrier PWP5Carrier, cfg P
 		s.nextStreamID.Store(1)
 	}
 	s.lastRxNano.Store(time.Now().UnixNano())
+	s.reliability.SetUnreliableCarrier(initialCarrier != nil && !initialCarrier.IsReliableStream())
 
 	s.wg.Add(2)
 	go s.txLoop()
@@ -1667,6 +1726,7 @@ func (s *PWP5Session) SwitchCarrierWithPeerAck(newCarrier PWP5Carrier, peerAckBa
 	if s.shaper != nil {
 		s.shaper.SetPassthrough(newCarrier.Name() == "hydra-16")
 	}
+	s.reliability.SetUnreliableCarrier(!newCarrier.IsReliableStream())
 	go s.runCarrierReader(newCarrier, gen)
 
 	now := time.Now()
@@ -1852,12 +1912,15 @@ func (s *PWP5Session) maintenanceLoop() {
 			}
 			reliable := c.IsReliableStream()
 			if !reliable {
-				due := s.reliability.CollectDueRetransmissions(now)
-				if len(due) > 8 {
-					due = due[:8]
+				txBusy := false
+				if tq, ok := c.(interface{ TxQueueBytes() int }); ok && tq.TxQueueBytes() >= 4096 {
+					txBusy = true
 				}
-				for _, f := range due {
-					_, _ = s.scheduler.tryEnqueueNonBlocking(ClassifyPWP5Frame(f, true, false), f)
+				if !txBusy {
+					due := s.reliability.CollectDueRetransmissionsLimited(now, 4)
+					for _, f := range due {
+						_, _ = s.scheduler.tryEnqueueNonBlocking(ClassifyPWP5Frame(f, true, false), f)
+					}
 				}
 				// Self-heal missing S2C frames even against v3.0.0 servers without blocking or flooding:
 				// gate behind >=4.5s stalled gap, healthy TX queue, and exponential cooldown (5s->10s->20s->30s).

@@ -964,17 +964,17 @@ func TestV301Hydra16TightBackpressureAndMultiWorkerDownlink(t *testing.T) {
 	c := newHydra16CarrierBase(Hydra16ClientConfig{SNI: "ws.pixelstore.space", AnycastIPs: []string{"127.0.0.1:443"}}, zeroKeys)
 	defer c.closeTransportsOnly()
 
-	chunk := bytes.Repeat([]byte("B"), 8*1024)
-	for i := 0; i < 4; i++ {
+	chunk := bytes.Repeat([]byte("B"), 2*1024)
+	for i := 0; i < 3; i++ {
 		if err := c.SendFrameRecord(context.Background(), chunk); err != nil {
-			t.Fatalf("SendFrameRecord(%d) 8KB: %v", i, err)
+			t.Fatalf("SendFrameRecord(%d) 2KB: %v", i, err)
 		}
 	}
-	// Fifth 8KB frame exceeds 32KB Hydra16ClientMaxTxQueueBytes and MUST block (backpressure into PWP5PriorityScheduler).
+	// Fourth 2KB frame exceeds 6KB Hydra16ClientMaxTxQueueBytes and MUST block (backpressure into PWP5PriorityScheduler).
 	shortCtx, shortCancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
 	defer shortCancel()
 	if err := c.SendFrameRecord(shortCtx, chunk); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("expected tight 32KB Hydra-16 TX queue backpressure, got err=%v", err)
+		t.Fatalf("expected tight 6KB Hydra-16 TX queue backpressure, got err=%v", err)
 	}
 
 	// 2. Active multi-worker downlink striping: 4 workers pull downlink chunks concurrently when server has queued data.
@@ -2641,8 +2641,8 @@ func TestV305PhantomTLSGateNegCacheAndMigrationOrder(t *testing.T) {
 func TestV305ConfigV5TransportsUpgradeAndDiagMatrixAPI(t *testing.T) {
 	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "1")
 
-	if EngineVersion != "3.0.5" {
-		t.Fatalf("EngineVersion = %q, want 3.0.5", EngineVersion)
+	if EngineVersion != "3.0.6" {
+		t.Fatalf("EngineVersion = %q, want 3.0.6", EngineVersion)
 	}
 
 	// 1. active_config.json v5_transports parsing via LoadConfigBytes.
@@ -2884,5 +2884,73 @@ func TestV305ConfigV5TransportsUpgradeAndDiagMatrixAPI(t *testing.T) {
 	time.Sleep(80 * time.Millisecond)
 	if upSess.Closed() {
 		t.Fatal("expected working Hydra-16 session to stay open when offline Phantom-TLS upgrade probe fails")
+	}
+}
+
+func TestV306Hydra16AntiRetransmitStormAndDiagMatrixDeadline(t *testing.T) {
+	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "1")
+
+	if Hydra16ClientMaxTxQueueBytes != 6*1024 {
+		t.Fatalf("Hydra16ClientMaxTxQueueBytes = %d, want %d", Hydra16ClientMaxTxQueueBytes, 6*1024)
+	}
+
+	re := newPWP5Reliability(false, PWP5DefaultClientReplayBytes)
+	re.SetUnreliableCarrier(true)
+	t0 := time.Now()
+	for i := 0; i < 6; i++ {
+		_ = re.PrepareOutbound(PWP5Frame{Type: PWP5FrameData, StreamID: 1, Payload: []byte("h16")}, t0)
+	}
+
+	if due := re.CollectDueRetransmissionsLimited(t0.Add(600*time.Millisecond), 4); len(due) != 0 {
+		t.Fatalf("expected zero sub-second retransmits on unreliable carrier at 600ms, got %d", len(due))
+	}
+
+	re.mu.Lock()
+	re.updateRTTLocked(100 * time.Millisecond)
+	rtoAfterFastSample := re.rto
+	re.mu.Unlock()
+	if rtoAfterFastSample < 1200*time.Millisecond {
+		t.Fatalf("expected unreliable carrier minRTO >= 1200ms after fast RTT sample, got %v", rtoAfterFastSample)
+	}
+
+	// Simulate fast-retransmit guard: 500ms < 800ms must NOT mark frames for fast retransmit.
+	reFast := newPWP5Reliability(false, PWP5DefaultClientReplayBytes)
+	reFast.SetUnreliableCarrier(true)
+	var seqs []uint64
+	for i := 0; i < 10; i++ {
+		f := reFast.PrepareOutbound(PWP5Frame{Type: PWP5FrameData, StreamID: 1, Payload: []byte("f")}, t0)
+		seqs = append(seqs, f.ReliableSeq)
+	}
+	// ACK seq 10 via SACK (ackBase=0, bit 9=seq 10) at +500ms -> gap >= 8 but age < 800ms.
+	_, _, _ = reFast.ProcessPeerAckAt(0, uint64(1)<<(seqs[9]-1), t0.Add(500*time.Millisecond))
+	if dueFast500 := reFast.CollectDueRetransmissionsLimited(t0.Add(500*time.Millisecond), 4); len(dueFast500) != 0 {
+		t.Fatalf("expected fastRetransMinAge 800ms to block premature retransmit at 500ms, got %d", len(dueFast500))
+	}
+
+	// CollectDueRetransmissionsLimited caps at 4 and must NOT inflate retransCnt on unemitted frames.
+	due4 := re.CollectDueRetransmissionsLimited(t0.Add(1600*time.Millisecond), 4)
+	if len(due4) != 4 {
+		t.Fatalf("expected CollectDueRetransmissionsLimited(4) to return 4 frames, got %d", len(due4))
+	}
+	if m := re.Metrics(); m.Retransmits != 4 {
+		t.Fatalf("expected Retransmits == 4, got %d", m.Retransmits)
+	}
+	re.mu.Lock()
+	unemittedCnt := re.unacked[6].retransCnt
+	re.mu.Unlock()
+	if unemittedCnt != 0 {
+		t.Fatalf("expected unemitted frame #6 retransCnt == 0, got %d", unemittedCnt)
+	}
+
+	// Bounded RunDiagMatrix deadline returns promptly with 3 probes.
+	dCtx, dCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer dCancel()
+	tStart := time.Now()
+	rep := runDiagMatrixStandalone(dCtx, &EngineConfig{HTTPPort: 0, SOCKSPort: 0}, nil, nil, true, nil)
+	if elapsed := time.Since(tStart); elapsed > 600*time.Millisecond {
+		t.Fatalf("expected bounded RunDiagMatrix completion <= 600ms, took %v", elapsed)
+	}
+	if len(rep.Probes) != 3 {
+		t.Fatalf("expected 3 diag matrix probes, got %d", len(rep.Probes))
 	}
 }

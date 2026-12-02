@@ -38,7 +38,7 @@ const (
 	Hydra16ClampedMaxSyncWireBytes   = 5120
 	Hydra16MaxWorkers                = 4
 	Hydra16DefaultWorkers            = 3
-	Hydra16ClientMaxTxQueueBytes     = 32 * 1024
+	Hydra16ClientMaxTxQueueBytes     = 6 * 1024
 	Hydra16ClientMaxUnclampedTxBytes = 128 * 1024
 	Hydra16DefaultCanaryInterval     = 5 * time.Minute
 
@@ -1517,6 +1517,13 @@ func (c *Hydra16ClientCarrier) Stats() Hydra16Stats {
 		SyncBudget:       budget,
 		TXQueueBytes:     txQB,
 	}
+}
+
+func (c *Hydra16ClientCarrier) TxQueueBytes() int {
+	c.txMu.Lock()
+	n := c.txQueueBytes
+	c.txMu.Unlock()
+	return n
 }
 
 func (c *Hydra16ClientCarrier) SendFrameRecord(ctx context.Context, plainFrame []byte) error {
