@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark" data-winter="off">
+<head>
+  <meta charset="utf-8" />
+  <title>PixelTunnel Icon Renderer</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: transparent;
+      overflow: hidden;
+    }
+    #wrap {
+      display: inline-block;
+      line-height: 0;
+      background: transparent;
+    }
+    #logo {
+      display: block;
+      border-radius: 18%;
+      background: radial-gradient(circle at 50% 45%, #161d2e 0%, #0b0e16 70%, #07090e 100%);
+      filter: brightness(1.42) saturate(1.5) contrast(1.14);
+      box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.14);
+    }
+  </style>
+</head>
+<body>
+  <div id="wrap">
+    <canvas id="logo"></canvas>
+  </div>
+  <script src="../prototypes/winter_v1/shared/engines.js"></script>
+  <script>
+    (function () {
+      var params = new URLSearchParams(window.location.search);
+      var sz = parseInt(params.get("size") || "256", 10);
+      if (!Number.isFinite(sz) || sz < 16) sz = 256;
+      var canvas = document.getElementById("logo");
+      canvas.style.width = sz + "px";
+      canvas.style.height = sz + "px";
+      window.PT.AsciiLogo(canvas, {
+        variant: "prism",
+        state: "online",
+        conn: "connected",
+        winter: false,
+        size: sz
+      });
+      setTimeout(function () {
+        window.__ICON_READY = true;
+      }, 600);
+    })();
+  </script>
+</body>
+</html>

@@ -2,7 +2,7 @@
   <img src="docs/avatar.png" alt="PixelTunnel" width="68" />
 </p>
 
-# PixelTunnel v3.1.0 — Open-Source AI & IDE Unlocker (Antigravity, Cursor, Claude Code, Windsurf)
+# PixelTunnel v4.0 — Open-Source AI & IDE Unlocker (Antigravity, Cursor, Claude Code, Windsurf)
 
 [![Release](https://img.shields.io/github/v/release/keenfolk1-lgtm/antigravity-unlocker?label=release&color=2ea44f)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-blue)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
@@ -17,12 +17,12 @@
 - 📢 **Telegram-канал по обходу (обновления, гайды и помощь)**: [t.me/pixel_antigravity_fix](https://t.me/pixel_antigravity_fix)
 - 🌐 **Официальный сайт / Статус проекта**: [pixelstore.space](https://pixelstore.space/)
 - 💖 **Поддержать бесплатные серверы (Донат)**: [ai.pixelstore.space/donate](https://ai.pixelstore.space/donate)
-- 📦 **Скачать готовый билд**: [GitHub Releases (v3.1.0)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
+- 📦 **Скачать готовый билд**: [GitHub Releases (v4.0)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
 
 <p align="center">
-  <img src="docs/ui.png" alt="PixelTunnel v3.1.0 UI — Obsidian Precision + PRISM ASCII" width="760" />
+  <img src="docs/ui.png" alt="PixelTunnel v4.0 UI — Obsidian Precision + PRISM ASCII" width="760" />
   <br />
-  <sub>Интерфейс PixelTunnel (Obsidian Precision · PRISM ASCII · Windows WPF + встроенное Go uTLS ядро)</sub>
+  <sub>Интерфейс PixelTunnel v4.0 (Wails v2 + React 19 + встроенное Go uTLS / PWP-5 ядро)</sub>
 </p>
 
 <table>
@@ -33,6 +33,12 @@
 </table>
 
 ![Схема маршрутизации PixelTunnel](docs/architecture.png)
+
+## Что нового в v4.0
+- **Новая архитектура Wails v2 + React 19 + TypeScript (`src/frontend/`)**: единый компактный исполняемый файл `PixelTunnel_v4.exe` (`CGO_ENABLED=0` + системный WebView2) без зависимости от .NET Framework и без отдельного дочернего процесса ядра.
+- **Встроенный движок Go uTLS + PWP-4 AEAD + PWP-5 / Hydra-16 + Phantom-TLS (`src/internal/`)**: единое адресное пространство, Zero-DNS Smart PAC (`src/internal/pac`), граф причинности самодиагностики (`src/internal/diag`), управление сервисами и пользовательскими доменами (`src/internal/config`) и живой менеджер соединений (`src/internal/engine`).
+- **Тихая read-only миграция с v3.1.0**: автоматическое чтение пользовательских доменов и ранее активированного ключа из профиля v3.1.0 без изменения старых файлов.
+- **Автономная проверка `--selftest` и `--probe-live`**: встроенный headless self-test для CI и изолированная проверка живого апстрима PWP-5 без изменения системного прокси Windows.
 
 ## Что нового в v3.1.0
 - **Умная самовосстанавливающаяся диагностика 3.0**: граф причинности (`PixelDiagnostics3.cs`), 9-шаговый авторемонт (`--autodiag-fix`), интерактивный блок «Проверить сайт» (`/__pixelcore/v4/test-site`) с автопоиском CDN-зависимостей (`/__pixelcore/v4/discover-deps`) и добавлением в 1 клик, быстрый X-Ray (`?fast=1`) и неразрушающая проверка MCP/IDE.
@@ -121,9 +127,9 @@
 ## Быстрая установка
 
 ### Windows (x64)
-1. Скачайте **`PixelTunnel.exe`** со страницы [GitHub Releases](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest).
+1. Скачайте **`PixelTunnel_v4.exe`** со страницы [GitHub Releases](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest).
 2. Запустите файл и нажмите **«Запустить»** (установка не требуется — все основные сервисы уже работают бесплатно).
-3. Если у вас уже есть действующий PRO-ключ, вставьте его через кнопку **«Ключ»** в главном окне.
+3. Если у вас уже есть действующий PRO-ключ, он подхватится автоматически из профиля v3.1.0 или может быть введён в настройках.
 
 ### macOS (Apple Silicon M1–M4 / Intel) и Linux (x64 / ARM64)
 Установка одной командой (определяет архитектуру, проверяет `SHA256SUMS.txt` и регистрирует `pixeltunnel://`):
@@ -151,26 +157,23 @@ eval "$(pixeltunnel env)"    # экспорт прокси-переменных 
 
 ## Сборка из исходников
 
-### Windows (WPF + встроенный Go uTLS движок)
-Требуется **Go 1.26+** и встроенный в Windows **.NET Framework 4.x (`csc.exe`)**:
+### Windows (Wails v2 + React 19 + Go uTLS движок)
+Требуется **Go 1.26+** и **Node.js 20+**:
 
 ```powershell
-# Сборка PixelTunnel.exe со встроенным Go Chrome uTLS движком:
+# Сборка dist\PixelTunnel_v4.exe, генерация SHA256SUMS.txt и запуск --selftest:
 powershell -ExecutionPolicy Bypass -File .\build.ps1
-
-# Кросс-сборка для всех 5 платформ + dist\SHA256SUMS.txt:
-powershell -ExecutionPolicy Bypass -File .\build.ps1 -AllPlatforms
 ```
 
-На выходе появится готовый `PixelTunnel.exe` в корне репозитория (и кроссплатформенные бинарники в `dist/` при `-AllPlatforms`).
+На выходе появится готовый `dist\PixelTunnel_v4.exe` и файл контрольных сумм `dist\SHA256SUMS.txt`.
 
-### macOS / Linux (Go CLI + Web-UI)
+### Только тесты Go (без UI)
 ```sh
-cd src/go-engine
-CGO_ENABLED=0 go build -buildvcs=false -trimpath -ldflags="-s -w" -o pixeltunnel .
+cd src
+PIXEL_TEST_LOCAL_SANDBOX=1 go test -v ./...
 ```
 
 ## Безопасность и проверка
-- Весь исходный код открыт: Windows UI/хост в `src/` (`PixelTunnelNext.cs`, `PixelCoreEngineV3.cs`, `PixelTunnelAsciiRenderer.cs`) и кроссплатформенный Go uTLS движок в `src/go-engine/`.
-- Конфигурация узлов (`nodes_v3.enc`) и обновления проверяются по цифровой подписи **ECDSA P-256** и хэшу **SHA-256** с персистентной защитой от отката версии.
-- Установщик `install.sh` проверяет контрольные суммы по `SHA256SUMS.txt`, а все бинарники и `go test ./...` / `--genconfig` проверяются автоматически через [GitHub Actions](.github/workflows/build.yml).
+- Весь исходный код открыт: backend и Wails-хост в `src/` (`main.go`, `app.go`, `internal/core/`, `internal/engine/`, `internal/diag/`, `internal/pac/`, `internal/config/`) и интерфейс в `src/frontend/`.
+- Конфигурация узлов (`manifest/nodes_v3.enc` и встроенный `src/internal/core/embedded_nodes_v3.enc`) проверяются по цифровой подписи **ECDSA P-256** и хэшу **SHA-256** с персистентной защитой от отката версии (`manifest/nodes_v3.enc` сохранён без изменений для обратной совместимости с v3.1.0).
+- Все бинарники, `go test ./...` и `--selftest` проверяются автоматически через [GitHub Actions](.github/workflows/build.yml).

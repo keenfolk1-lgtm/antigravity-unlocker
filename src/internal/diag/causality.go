@@ -1,0 +1,224 @@
+package diag
+
+import (
+	"fmt"
+	"strings"
+	"time"
+)
+
+// NodeStatus represents one step in the 5-node diagnostic scanner.
+type NodeStatus struct {
+	ID        string `json:"id"`
+	Label     string `json:"label"`
+	State     string `json:"state"` // "idle" | "ok" | "warn" | "fail"
+	LatencyMs int64  `json:"latency_ms"`
+	Summary   string `json:"summary"`
+}
+
+// AdviceCard describes an actionable remediation card in Russian.
+type AdviceCard struct {
+	ID     string `json:"id"`
+	Title  string `json:"title"`
+	Detail string `json:"detail"`
+	Action string `json:"action,omitempty"`
+}
+
+// CausalReport is the Diagnostics 3.0 output.
+type CausalReport struct {
+	RootCauseID string       `json:"root_cause_id"`
+	Severity    string       `json:"severity"` // "ok" | "warn" | "critical"
+	Headline    string       `json:"headline"`
+	Explanation string       `json:"explanation"`
+	Actions     []AdviceCard `json:"actions"`
+	Nodes       []NodeStatus `json:"nodes"`
+	GeneratedAt string       `json:"generated_at"`
+	PlainReport string       `json:"plain_report"`
+}
+
+// SignalSnapshot captures raw probe observations for deterministic causal evaluation.
+type SignalSnapshot struct {
+	InternetReachable bool
+	NetLatencyMs      int64
+	ForeignTUNActive  bool
+	ForeignTUNName    string
+	PACReachable      bool
+	PACLatencyMs      int64
+	PACPort           int
+	EngineState       string // "disconnected" | "preview" | "connected" | "error"
+	ActiveTransport   string
+	ClockSkewWarning  bool
+	TSPU16KBSuspected bool
+	AIReachable       bool
+	AILatencyMs       int64
+	AIProbeSummary    string
+	IneligibleTiers   int
+}
+
+// EvaluateCausality computes the single primary root cause and 5-node scanner state.
+func EvaluateCausality(s SignalSnapshot) CausalReport {
+	nodes := []NodeStatus{
+		buildNetNode(s),
+		buildTransportNode(s),
+		buildPACNode(s),
+		buildAccountHygieneNode(s),
+		buildAINode(s),
+	}
+
+	rep := CausalReport{
+		Severity:    "ok",
+		Actions:     []AdviceCard{},
+		Nodes:       nodes,
+		GeneratedAt: time.Now().Format("2006-01-02 15:04:05"),
+	}
+
+	switch {
+	case !s.InternetReachable:
+		rep.RootCauseID = "CAUSE_NO_INTERNET"
+		rep.Severity = "critical"
+		rep.Headline = "Нет базового доступа в сеть"
+		rep.Explanation = "Локальный сетевой интерфейс не отвечает. Проверьте Wi-Fi/кабель или сторонние файрволы до запуска обхода."
+		rep.Actions = append(rep.Actions, AdviceCard{
+			ID:     "check_nic",
+			Title:  "Проверьте подключение к интернету",
+			Detail: "Убедитесь, что открываются локальные сайты (.ru) без прокси, затем повторите диагностику.",
+		})
+
+	case s.ForeignTUNActive:
+		rep.RootCauseID = "CAUSE_FOREIGN_TUN"
+		rep.Severity = "warn"
+		rep.Headline = fmt.Sprintf("Обнаружен сторонний TUN-адаптер (%s)", s.ForeignTUNName)
+		rep.Explanation = "Другой VPN или системный перехватчик маршрутизирует трафик в свой интерфейс и может конфликтовать с режимом TUN."
+		rep.Actions = append(rep.Actions, AdviceCard{
+			ID:     "disable_foreign_vpn",
+			Title:  "Отключите сторонний VPN на время работы",
+			Detail: "Либо используйте режим Smart PAC (без TUN), чтобы не создавать конфликт таблиц маршрутизации.",
+		})
+
+	case s.ClockSkewWarning:
+		rep.RootCauseID = "CAUSE_CLOCK_SKEW"
+		rep.Severity = "critical"
+		rep.Headline = "Возможен сбой системного времени"
+		rep.Explanation = "При расхождении часов более 3 минут TLS 1.3 и токены PWP-5 не проходят проверку подлинности."
+		rep.Actions = append(rep.Actions, AdviceCard{
+			ID:     "sync_clock",
+			Title:  "Синхронизируйте время Windows",
+			Detail: "Откройте Параметры -> Время и язык -> Синхронизировать.",
+		})
+
+	case !s.PACReachable && s.EngineState != "disconnected":
+		rep.RootCauseID = "CAUSE_PAC_UNREACHABLE"
+		rep.Severity = "critical"
+		rep.Headline = "Локальный Smart PAC сервер не отвечает"
+		rep.Explanation = fmt.Sprintf("Порт 127.0.0.1:%d недоступен. Перезапустите обход или проверьте, не занят ли порт.", s.PACPort)
+		rep.Actions = append(rep.Actions, AdviceCard{
+			ID:     "restart_pac",
+			Title:  "Перезапустите туннель",
+			Detail: "Остановите и заново включите обход на главном экране.",
+		})
+
+	case s.TSPU16KBSuspected:
+		rep.RootCauseID = "CAUSE_TSPU_16KB"
+		rep.Severity = "warn"
+		rep.Headline = "Подозрение на 16 КБ ТСПУ-ограничение провайдера"
+		rep.Explanation = "Прямой handshake к AI API обрывается или сильно тормозит. Переключите профиль на Hydra-16 v2 (Anti-16KB)."
+		rep.Actions = append(rep.Actions, AdviceCard{
+			ID:     "profile_stealth",
+			Title:  "Переключите профиль на «Макс. скрытность»",
+			Detail: "Откройте «Настройки» -> Профиль транспорта -> Hydra-16 v2 (Anti-16KB).",
+			Action: "set_stealth",
+		})
+
+	case s.IneligibleTiers > 0:
+		rep.RootCauseID = "CAUSE_INELIGIBLE_TIERS"
+		rep.Severity = "warn"
+		rep.Headline = fmt.Sprintf("В логе Antigravity замечен ineligible_tiers (%d)", s.IneligibleTiers)
+		rep.Explanation = "Аккаунт или регион мог зафиксироваться вне поддерживаемой страны. Включите Sticky Region и перейдите через «Чистый OAuth (3 мин)»."
+		rep.Actions = append(rep.Actions, AdviceCard{
+			ID:     "clean_oauth",
+			Title:  "Пройдите Чистый OAuth (3 мин)",
+			Detail: "На «Главной» запустите «Чистый OAuth 3 мин» и откройте чистое окно браузера (--disable-quic).",
+		})
+
+	case s.EngineState == "disconnected":
+		rep.RootCauseID = "CAUSE_IDLE"
+		rep.Severity = "ok"
+		rep.Headline = "Готов к запуску (туннель остановлен)"
+		rep.Explanation = "Базовая сеть и окружение в порядке. Нажмите «Подключить обход» на главном экране."
+
+	default:
+		rep.RootCauseID = "OK_HEALTHY"
+		rep.Severity = "ok"
+		rep.Headline = "Все ключевые узлы работают штатно"
+		rep.Explanation = "Smart PAC и PWP-5 активны, конфликтов маршрутизации нет, Sticky Region удерживает стабильный выход."
+	}
+
+	rep.PlainReport = formatPlainPassport(rep, s)
+	return rep
+}
+
+func buildNetNode(s SignalSnapshot) NodeStatus {
+	if !s.InternetReachable {
+		return NodeStatus{ID: "net", Label: "Сеть", State: "fail", Summary: "Офлайн"}
+	}
+	return NodeStatus{ID: "net", Label: "Сеть", State: "ok", LatencyMs: s.NetLatencyMs, Summary: fmt.Sprintf("%d мс", s.NetLatencyMs)}
+}
+
+func buildTransportNode(s SignalSnapshot) NodeStatus {
+	switch s.EngineState {
+	case "connected":
+		tr := s.ActiveTransport
+		if tr == "" {
+			tr = "PWP-5"
+		}
+		return NodeStatus{ID: "transport", Label: "PWP-5", State: "ok", Summary: tr}
+	case "preview":
+		return NodeStatus{ID: "transport", Label: "PWP-5", State: "warn", Summary: "PAC Preview"}
+	case "error":
+		return NodeStatus{ID: "transport", Label: "PWP-5", State: "fail", Summary: "Ошибка"}
+	default:
+		return NodeStatus{ID: "transport", Label: "PWP-5", State: "idle", Summary: "Ожидание"}
+	}
+}
+
+func buildPACNode(s SignalSnapshot) NodeStatus {
+	if s.PACReachable {
+		return NodeStatus{ID: "pac", Label: "PAC", State: "ok", LatencyMs: s.PACLatencyMs, Summary: fmt.Sprintf(":%d OK", s.PACPort)}
+	}
+	if s.EngineState == "disconnected" {
+		return NodeStatus{ID: "pac", Label: "PAC", State: "idle", Summary: "Выкл"}
+	}
+	return NodeStatus{ID: "pac", Label: "PAC", State: "fail", Summary: "Не отвечает"}
+}
+
+func buildAccountHygieneNode(s SignalSnapshot) NodeStatus {
+	if s.IneligibleTiers > 0 {
+		return NodeStatus{ID: "hygiene", Label: "Антибан / ОС", State: "warn", Summary: fmt.Sprintf("tiers:%d", s.IneligibleTiers)}
+	}
+	if s.ForeignTUNActive {
+		return NodeStatus{ID: "hygiene", Label: "Антибан / ОС", State: "warn", Summary: s.ForeignTUNName}
+	}
+	return NodeStatus{ID: "hygiene", Label: "Антибан / ОС", State: "ok", Summary: "Чисто"}
+}
+
+func buildAINode(s SignalSnapshot) NodeStatus {
+	if s.AIReachable {
+		return NodeStatus{ID: "ai", Label: "AI API", State: "ok", LatencyMs: s.AILatencyMs, Summary: fmt.Sprintf("%d мс", s.AILatencyMs)}
+	}
+	if s.TSPU16KBSuspected {
+		return NodeStatus{ID: "ai", Label: "AI API", State: "warn", Summary: "Блок/ТСПУ"}
+	}
+	return NodeStatus{ID: "ai", Label: "AI API", State: "idle", Summary: s.AIProbeSummary}
+}
+
+func formatPlainPassport(rep CausalReport, s SignalSnapshot) string {
+	var b strings.Builder
+	b.WriteString("=== PIXELTUNNEL v4 DIAGNOSTICS 3.0 (ZERO-TELEMETRY) ===\n")
+	b.WriteString(fmt.Sprintf("Time: %s\n", rep.GeneratedAt))
+	b.WriteString(fmt.Sprintf("State: %s | Transport: %s\n", s.EngineState, s.ActiveTransport))
+	b.WriteString(fmt.Sprintf("RootCause: %s (%s)\n", rep.RootCauseID, rep.Severity))
+	b.WriteString(fmt.Sprintf("Headline: %s\n", rep.Headline))
+	for _, n := range rep.Nodes {
+		b.WriteString(fmt.Sprintf("- [%s] %s: %s (%d ms)\n", strings.ToUpper(n.State), n.Label, n.Summary, n.LatencyMs))
+	}
+	return b.String()
+}
