@@ -44,11 +44,16 @@ type SiteDepsResult struct {
 
 // ProbeInputs passes live engine state into non-destructive diagnostics.
 type ProbeInputs struct {
-	PACPort         int
-	HTTPProxyPort   int
-	SOCKSPort       int
-	EngineState     string
-	ActiveTransport string
+	PACPort             int
+	HTTPProxyPort       int
+	SOCKSPort           int
+	EngineState         string
+	ActiveTransport     string
+	ApplySystemProxy    bool
+	Mode                string
+	ExternalDesyncTool  string
+	SystemAutoConfigURL string
+	AGLSProxyEnv        string
 }
 
 var knownCompanionDeps = map[string][]string{
@@ -160,10 +165,22 @@ func RunProbes(ctx context.Context, in ProbeInputs) CausalReport {
 	offline := os.Getenv("PIXEL_TEST_LOCAL_SANDBOX") == "1"
 
 	sig := SignalSnapshot{
-		EngineState:     in.EngineState,
-		ActiveTransport: in.ActiveTransport,
-		PACPort:         in.PACPort,
-		AIProbeSummary:  "Не проверено",
+		EngineState:         in.EngineState,
+		ActiveTransport:     in.ActiveTransport,
+		PACPort:             in.PACPort,
+		SOCKSPort:           in.SOCKSPort,
+		AIProbeSummary:      "Не проверено",
+		ApplySystemProxy:    in.ApplySystemProxy,
+		Mode:                in.Mode,
+		ExternalDesyncTool:  in.ExternalDesyncTool,
+		SystemAutoConfigURL: in.SystemAutoConfigURL,
+		AGLSProxyEnv:        in.AGLSProxyEnv,
+		TUNZapretConflict:   strings.EqualFold(in.Mode, "tun") && strings.TrimSpace(in.ExternalDesyncTool) != "",
+	}
+	if !offline && in.EngineState != "disconnected" && in.ApplySystemProxy && in.PACPort > 0 {
+		expected := fmt.Sprintf("127.0.0.1:%d", in.PACPort)
+		sig.PACMismatch = !strings.Contains(strings.ToLower(in.SystemAutoConfigURL), expected)
+		sig.AGEnvMissing = !strings.Contains(strings.ToLower(in.AGLSProxyEnv), expected)
 	}
 
 	var wg sync.WaitGroup
@@ -203,13 +220,19 @@ func RunProbes(ctx context.Context, in ProbeInputs) CausalReport {
 		}
 	}()
 
-	// 3. Network & AI endpoint probes (skipped in PIXEL_TEST_LOCAL_SANDBOX=1)
+	// 3. Network & AI/Service endpoint probes (skipped in PIXEL_TEST_LOCAL_SANDBOX=1)
 	if offline {
 		sig.InternetReachable = true
 		sig.NetLatencyMs = 12
 		sig.AIReachable = true
 		sig.AILatencyMs = 45
 		sig.AIProbeSummary = "Sandbox OK"
+		sig.Services = []ServiceCheck{
+			{Name: "Antigravity", Host: "cloudcode-pa.googleapis.com", OK: true, Status: 200, LatencyMs: 42, Detail: "HTTP 200 (sandbox)"},
+			{Name: "Gemini API", Host: "generativelanguage.googleapis.com", OK: true, Status: 200, LatencyMs: 45, Detail: "HTTP 200 (sandbox)"},
+			{Name: "Claude", Host: "claude.ai", OK: true, Status: 200, LatencyMs: 51, Detail: "HTTP 200 (sandbox)"},
+			{Name: "Telegram", Host: "telegram.org", OK: true, Status: 200, LatencyMs: 39, Detail: "HTTP 200 (sandbox)"},
+		}
 	} else {
 		wg.Add(2)
 		go func() {
@@ -225,15 +248,58 @@ func RunProbes(ctx context.Context, in ProbeInputs) CausalReport {
 		go func() {
 			defer wg.Done()
 			if in.HTTPProxyPort > 0 && in.EngineState != "disconnected" {
-				ms, status, err := HTTPGetViaProxy(ctx, in.HTTPProxyPort, "https://generativelanguage.googleapis.com/$discovery/rest?version=v1beta", 6000*time.Millisecond)
+				targets := []struct {
+					name string
+					host string
+					url  string
+				}{
+					{"Antigravity", "cloudcode-pa.googleapis.com", "https://cloudcode-pa.googleapis.com/"},
+					{"Gemini API", "generativelanguage.googleapis.com", "https://generativelanguage.googleapis.com/$discovery/rest?version=v1beta"},
+					{"Claude", "claude.ai", "https://claude.ai/"},
+					{"Telegram", "telegram.org", "https://telegram.org/"},
+				}
+				results := make([]ServiceCheck, len(targets))
+				var swg sync.WaitGroup
+				for i, tgt := range targets {
+					swg.Add(1)
+					go func(idx int, name, host, targetURL string) {
+						defer swg.Done()
+						ms, status, err := HTTPGetViaProxy(ctx, in.HTTPProxyPort, targetURL, 5000*time.Millisecond)
+						ok := err == nil && status > 0 && status < 500
+						detail := fmt.Sprintf("HTTP %d", status)
+						if err != nil {
+							detail = err.Error()
+							if len(detail) > 64 {
+								detail = detail[:64]
+							}
+						} else if status >= 500 {
+							detail = fmt.Sprintf("HTTP %d (ошибка сервера)", status)
+						}
+						results[idx] = ServiceCheck{
+							Name:      name,
+							Host:      host,
+							OK:        ok,
+							Status:    status,
+							LatencyMs: ms,
+							Detail:    detail,
+						}
+					}(i, tgt.name, tgt.host, tgt.url)
+				}
+				swg.Wait()
+
 				mu.Lock()
-				if err == nil && status > 0 {
+				sig.Services = results
+				agCheck := results[0]
+				gemCheck := results[1]
+				sig.AntigravityFailed = !agCheck.OK
+				if agCheck.OK && gemCheck.OK {
 					sig.AIReachable = true
-					sig.AILatencyMs = ms
-					sig.AIProbeSummary = fmt.Sprintf("Через обход (%d мс, HTTP %d)", ms, status)
+					sig.AILatencyMs = gemCheck.LatencyMs
+					sig.AIProbeSummary = fmt.Sprintf("Antigravity %d мс · Gemini %d мс", agCheck.LatencyMs, gemCheck.LatencyMs)
 				} else {
 					sig.TSPU16KBSuspected = true
-					sig.AIProbeSummary = "Через обход: таймаут"
+					sig.AILatencyMs = agCheck.LatencyMs
+					sig.AIProbeSummary = "Ошибка через прокси"
 				}
 				mu.Unlock()
 				return

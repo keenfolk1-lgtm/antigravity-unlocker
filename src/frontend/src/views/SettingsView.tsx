@@ -184,7 +184,7 @@ export function SettingsView({
             <div>
               <strong style={{ fontSize: 13 }}>Системный TUN-адаптер (бесплатно)</strong>
               <div className="muted" style={{ marginTop: 2 }}>
-                Перехватывает приложения, игнорирующие системный PAC (требует запуска от имени Администратора Windows).
+                Перехватывает весь трафик (требует прав Администратора). При включённом&nbsp;zapret может ломать YouTube&nbsp;&mdash; для&nbsp;Telegram используйте кнопку &laquo;Telegram (SOCKS5)&raquo; на&nbsp;Главной.
               </div>
             </div>
           </button>

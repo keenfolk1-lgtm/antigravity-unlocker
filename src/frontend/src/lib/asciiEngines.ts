@@ -6,6 +6,14 @@ const AG_SVG_PATH =
 const BODY_RAMP = " .,:;~-+*rvcxznuwqpbd0OQWD8%$#@";
 const SPARK_GLYPHS = ["·", ":", ";", "+", "*", "°", "^", "~"];
 const BRAILLE = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const MIN_FRAME_MS = 42;
+
+function isPageIdle() {
+  return (
+    typeof document !== "undefined" &&
+    (document.hidden || (typeof document.hasFocus === "function" && !document.hasFocus()))
+  );
+}
 
 const PRISM_STOPS_DARK = [
   [49, 134, 255],
@@ -416,10 +424,15 @@ function PrismEngine(canvas, opts) {
   rebuildAtlas();
   syncSize();
 
+  let lastDraw = 0;
   function loop(now) {
     if (destroyed) return;
-    if (!document.hidden) render(now);
-    else lastTs = now;
+    if (isPageIdle()) {
+      lastTs = now;
+    } else if (now - lastDraw >= MIN_FRAME_MS) {
+      lastDraw = now;
+      render(now);
+    }
     rafId = requestAnimationFrame(loop);
   }
   render(performance.now());
@@ -593,10 +606,15 @@ function AsciiLogo(canvas, opts) {
   });
   rebuildAtlas();
 
+  let lastLogoDraw = 0;
   function loop(now) {
     if (destroyed) return;
-    if (!document.hidden) render(now);
-    else lastTs = now;
+    if (isPageIdle()) {
+      lastTs = now;
+    } else if (now - lastLogoDraw >= MIN_FRAME_MS) {
+      lastLogoDraw = now;
+      render(now);
+    }
     rafId = requestAnimationFrame(loop);
   }
   render(performance.now());
@@ -952,10 +970,15 @@ function DiagScanner(canvas) {
   rebuildAtlas();
   syncSize();
 
+  let lastDiagDraw = 0;
   function loop(now) {
     if (destroyed) return;
-    if (!document.hidden) render(now);
-    else lastTs = now;
+    if (isPageIdle()) {
+      lastTs = now;
+    } else if (now - lastDiagDraw >= MIN_FRAME_MS) {
+      lastDiagDraw = now;
+      render(now);
+    }
     rafId = requestAnimationFrame(loop);
   }
   render(performance.now());

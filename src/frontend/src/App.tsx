@@ -297,6 +297,32 @@ export function App() {
     setStatus(next);
   };
 
+  useEffect(() => {
+    const syncIdle = () => {
+      const idle =
+        document.hidden || (typeof document.hasFocus === "function" && !document.hasFocus());
+      document.documentElement.dataset.idle = idle ? "true" : "false";
+    };
+    syncIdle();
+    document.addEventListener("visibilitychange", syncIdle);
+    window.addEventListener("focus", syncIdle);
+    window.addEventListener("blur", syncIdle);
+    return () => {
+      document.removeEventListener("visibilitychange", syncIdle);
+      window.removeEventListener("focus", syncIdle);
+      window.removeEventListener("blur", syncIdle);
+    };
+  }, []);
+
+  const handleOpenTelegram = async () => {
+    try {
+      await bridge.openTelegramProxy();
+      pushToast("Telegram Desktop открыт с настройкой SOCKS5", "ok");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), "warn");
+    }
+  };
+
   const handleModeChange = async (mode: "pac" | "tun", fullTUN: boolean) => {
     const next = await bridge.setMode(mode, fullTUN);
     setStatus(next);
@@ -309,6 +335,22 @@ export function App() {
     try {
       const rep = await bridge.runDiagnostics();
       setDiagReport(rep);
+    } finally {
+      setDiagBusy(false);
+    }
+  };
+
+  const handleAutoFix = async () => {
+    setDiagBusy(true);
+    try {
+      const rep = await bridge.autoFix();
+      setDiagReport(rep);
+      setStatus(await bridge.getStatus());
+      setConfig(await bridge.getConfig());
+      pushToast(
+        rep.severity === "ok" ? "Автопочинка выполнена" : rep.headline,
+        rep.severity === "ok" ? "ok" : "warn"
+      );
     } finally {
       setDiagBusy(false);
     }
@@ -334,6 +376,9 @@ export function App() {
     setConfig(next);
     const st = await bridge.getStatus();
     setStatus(st);
+    if (patch.profile && status?.state !== "disconnected") {
+      pushToast("Профиль PWP-5 обновлён — переподключение…");
+    }
   };
 
   if (!status || !config) {
@@ -369,6 +414,7 @@ export function App() {
                 onSetStickyRegion={(r) => void handleStickyRegion(r)}
                 onToggleOAuth={() => void handleToggleOAuth()}
                 onLaunchCleanBrowser={() => void handleLaunchCleanBrowser()}
+                onOpenTelegram={() => void handleOpenTelegram()}
               />
             )}
 
@@ -378,6 +424,7 @@ export function App() {
                 report={diagReport}
                 busy={diagBusy}
                 onRunDiagnostics={handleRunDiag}
+                onAutoFix={handleAutoFix}
                 onTestSite={(d) => bridge.testSite(d)}
                 onAddDomain={handleAddDomain}
               />

@@ -121,6 +121,44 @@ func TestDiagnostics3CausalityAndDiscoverDeps(t *testing.T) {
 		t.Fatalf("expected CAUSE_INELIGIBLE_TIERS, got %+v", repTiers)
 	}
 
+	repMismatch := diag.EvaluateCausality(diag.SignalSnapshot{
+		InternetReachable:   true,
+		PACReachable:        true,
+		PACPort:             17900,
+		EngineState:         "connected",
+		ApplySystemProxy:    true,
+		SystemAutoConfigURL: "http://127.0.0.1:17890/proxy.pac?r=2",
+		PACMismatch:         true,
+	})
+	if repMismatch.RootCauseID != "CAUSE_PAC_MISMATCH" || repMismatch.Severity != "critical" {
+		t.Fatalf("expected CAUSE_PAC_MISMATCH, got %+v", repMismatch)
+	}
+
+	repZapret := diag.EvaluateCausality(diag.SignalSnapshot{
+		InternetReachable:  true,
+		PACReachable:       true,
+		PACPort:            17900,
+		EngineState:        "connected",
+		Mode:               "tun",
+		ExternalDesyncTool: "zapret (winws)",
+		TUNZapretConflict:  true,
+	})
+	if repZapret.RootCauseID != "CAUSE_TUN_ZAPRET_CONFLICT" || repZapret.Severity != "warn" {
+		t.Fatalf("expected CAUSE_TUN_ZAPRET_CONFLICT, got %+v", repZapret)
+	}
+
+	repAGEnv := diag.EvaluateCausality(diag.SignalSnapshot{
+		InternetReachable: true,
+		PACReachable:      true,
+		PACPort:           17900,
+		EngineState:       "connected",
+		ApplySystemProxy:  true,
+		AGEnvMissing:      true,
+	})
+	if repAGEnv.RootCauseID != "CAUSE_AG_ENV_MISSING" || repAGEnv.Severity != "warn" {
+		t.Fatalf("expected CAUSE_AG_ENV_MISSING, got %+v", repAGEnv)
+	}
+
 	deps, err := diag.DiscoverSiteDeps(t.Context(), "https://perplexity.ai/search", []string{}, nil)
 	if err != nil {
 		t.Fatalf("DiscoverSiteDeps failed: %v", err)

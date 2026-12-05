@@ -371,3 +371,22 @@ func StopLanguageServerProcessesForPath(binPath string) {
 func IsProcessElevated() bool {
 	return os.Geteuid() == 0
 }
+
+// ReadSystemProxySettings returns empty WinINet settings on macOS.
+func ReadSystemProxySettings() (uint32, string, string, bool, error) {
+	return 0, "", "", false, nil
+}
+
+// SetAntigravityProxyEnv updates process AG_LS_PROXY on macOS.
+func SetAntigravityProxyEnv(proxyURL string) error {
+	trimmed := strings.TrimSpace(proxyURL)
+	if trimmed == "" {
+		return os.Unsetenv("AG_LS_PROXY")
+	}
+	return os.Setenv("AG_LS_PROXY", trimmed)
+}
+
+// ReadAntigravityProxyEnv reads AG_LS_PROXY on macOS.
+func ReadAntigravityProxyEnv() string {
+	return strings.TrimSpace(os.Getenv("AG_LS_PROXY"))
+}

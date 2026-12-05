@@ -30,6 +30,8 @@ var (
 	procQueryFullProcessImageW = modKernel32.NewProc("QueryFullProcessImageNameW")
 	modWininet                 = syscall.NewLazyDLL("wininet.dll")
 	procInternetSetOptionW     = modWininet.NewProc("InternetSetOptionW")
+	modUser32                  = syscall.NewLazyDLL("user32.dll")
+	procSendMessageTimeoutW    = modUser32.NewProc("SendMessageTimeoutW")
 )
 
 const (
@@ -520,6 +522,10 @@ func configureSystemProxyWithBackend(backend WininetBackend, pacURL string, http
 	st, rErr := readProxyRollbackState()
 	if rErr != nil || st == nil || !st.Managed || st.OS != "windows" {
 		prevEnable, prevServer, prevAuto, hasAuto, _ := backend.ReadSettings()
+		if isLocalPixelTunnelPAC(prevAuto) {
+			hasAuto = false
+			prevAuto = ""
+		}
 		st = &ProxyRollbackState{
 			Managed:         true,
 			OS:              "windows",
@@ -567,6 +573,78 @@ func rollbackSystemProxyWithBackend(backend WininetBackend) error {
 		return nil
 	}
 	return nil
+}
+
+func isLocalPixelTunnelPAC(raw string) bool {
+	u := strings.ToLower(strings.TrimSpace(raw))
+	return strings.HasPrefix(u, "http://127.0.0.1:") && strings.Contains(u, "/proxy.pac")
+}
+
+// ReadSystemProxySettings reads the live WinINet proxy settings from HKCU.
+func ReadSystemProxySettings() (uint32, string, string, bool, error) {
+	wininetMu.Lock()
+	b := activeWininet
+	wininetMu.Unlock()
+	if b == nil {
+		return 0, "", "", false, errors.New("wininet backend unavailable")
+	}
+	return b.ReadSettings()
+}
+
+// SetAntigravityProxyEnv writes or removes HKCU\Environment\AG_LS_PROXY so Antigravity language_server
+// routes AI traffic through PixelTunnel v4 even when WinINet PAC is ignored by Go HTTP clients.
+func SetAntigravityProxyEnv(proxyURL string) error {
+	trimmed := strings.TrimSpace(proxyURL)
+	if trimmed == "" {
+		_ = os.Unsetenv("AG_LS_PROXY")
+	} else {
+		_ = os.Setenv("AG_LS_PROXY", trimmed)
+	}
+	if os.Getenv("PIXEL_TEST_LOCAL_SANDBOX") == "1" {
+		return nil
+	}
+	k, _, err := registry.CreateKey(registry.CURRENT_USER, `Environment`, registry.SET_VALUE|registry.QUERY_VALUE)
+	if err != nil {
+		return err
+	}
+	defer k.Close()
+	if trimmed == "" {
+		_ = k.DeleteValue("AG_LS_PROXY")
+	} else {
+		if err := k.SetStringValue("AG_LS_PROXY", trimmed); err != nil {
+			return err
+		}
+	}
+	envPtr, _ := syscall.UTF16PtrFromString("Environment")
+	var result uintptr
+	_, _, _ = procSendMessageTimeoutW.Call(
+		0xFFFF, // HWND_BROADCAST
+		0x001A, // WM_SETTINGCHANGE
+		0,
+		uintptr(unsafe.Pointer(envPtr)),
+		0x0002, // SMTO_ABORTIFHUNG
+		500,
+		uintptr(unsafe.Pointer(&result)),
+	)
+	runtime.KeepAlive(envPtr)
+	return nil
+}
+
+// ReadAntigravityProxyEnv reads HKCU\Environment\AG_LS_PROXY (or process env in sandbox).
+func ReadAntigravityProxyEnv() string {
+	if os.Getenv("PIXEL_TEST_LOCAL_SANDBOX") == "1" {
+		return strings.TrimSpace(os.Getenv("AG_LS_PROXY"))
+	}
+	k, err := registry.OpenKey(registry.CURRENT_USER, `Environment`, registry.QUERY_VALUE)
+	if err != nil {
+		return strings.TrimSpace(os.Getenv("AG_LS_PROXY"))
+	}
+	defer k.Close()
+	val, _, err := k.GetStringValue("AG_LS_PROXY")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(val)
 }
 
 // HealIDEConfigurations is intentionally a no-op in PixelTunnel v4 to keep user IDE/MCP files untouched.

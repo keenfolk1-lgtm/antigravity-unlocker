@@ -8,7 +8,7 @@ src/frontend/dist/
 src/frontend/tsconfig.tsbuildinfo
 src/dist/
 logs/
-engine/
+/engine/
 saved_key.txt
 *.old_update
 *.new_verified

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Check, Copy, Globe, Plus, RefreshCw } from "lucide-react";
+import { Check, Copy, Globe, Plus, RefreshCw, Wrench } from "lucide-react";
 import { AsciiDiagCanvas } from "../components/AsciiDiagCanvas";
 import { BRAILLE } from "../lib/asciiEngines";
 import type { CausalReport, NodeStatus, SiteTestResult } from "../lib/bridge";
@@ -16,6 +16,7 @@ interface DiagnosticsViewProps {
   report: CausalReport | null;
   busy: boolean;
   onRunDiagnostics: () => Promise<void>;
+  onAutoFix: () => Promise<void>;
   onTestSite: (domain: string) => Promise<SiteTestResult>;
   onAddDomain: (domain: string) => Promise<void>;
 }
@@ -24,6 +25,7 @@ export function DiagnosticsView({
   report,
   busy,
   onRunDiagnostics,
+  onAutoFix,
   onTestSite,
   onAddDomain,
 }: DiagnosticsViewProps) {
@@ -82,7 +84,17 @@ export function DiagnosticsView({
             5-узловой сканер причинности (100% Zero-Telemetry) и&nbsp;проверка доступности доменов.
           </p>
         </div>
-        <div style={{ display: "flex", gap: 8 }}>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className="btn-secondary"
+            disabled={busy}
+            onClick={() => void onAutoFix()}
+            title="Переприменить Smart PAC, AG_LS_PROXY и убрать конфликт TUN + zapret"
+          >
+            <Wrench size={14} />
+            <span>Автопочинка</span>
+          </button>
           {report && (
             <button type="button" className="btn-secondary" onClick={() => void handleCopy()}>
               {copied ? <Check size={14} /> : <Copy size={14} />}
@@ -135,14 +147,75 @@ export function DiagnosticsView({
           </p>
           {(report.actions ?? []).map((act) => (
             <div key={act.id} className="notice-box" data-tone="warn">
-              <div className="row-between">
+              <div className="row-between" style={{ gap: 8 }}>
                 <div>
                   <strong>{act.title}</strong>
                   <div className="muted" style={{ marginTop: 2 }}>{act.detail}</div>
                 </div>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={busy}
+                  onClick={() => void onAutoFix()}
+                >
+                  <Wrench size={13} />
+                  <span>Починить</span>
+                </button>
               </div>
             </div>
           ))}
+
+          {report.services && report.services.length > 0 && (
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 8 }}>
+              {report.services.map((svc) => (
+                <div key={svc.name} className="kpi-cell" style={{ padding: "8px 10px" }}>
+                  <div className="row-between" style={{ marginBottom: 3 }}>
+                    <span style={{ fontSize: 12, fontWeight: 600 }}>{svc.name}</span>
+                    <span
+                      className="mono"
+                      style={{
+                        fontSize: 11,
+                        fontWeight: 600,
+                        color: svc.ok ? "var(--ok)" : "var(--bad)",
+                      }}
+                    >
+                      {svc.ok ? `${svc.latency_ms} мс` : "СБОЙ"}
+                    </span>
+                  </div>
+                  <div className="mono muted" style={{ fontSize: 10.5, overflow: "hidden", textOverflow: "ellipsis" }}>
+                    {svc.detail}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {report.system_info && (
+            <div className="spec-strip">
+              <div className="spec-cell">
+                <span className="muted">Реестр PAC</span>
+                <span className="mono" style={{ fontSize: 11, overflow: "hidden", textOverflow: "ellipsis" }}>
+                  {report.system_info.pac_registry}
+                </span>
+              </div>
+              <div className="spec-cell">
+                <span className="muted">AG_LS_PROXY</span>
+                <span className="mono" style={{ fontSize: 11, overflow: "hidden", textOverflow: "ellipsis" }}>
+                  {report.system_info.ag_ls_proxy}
+                </span>
+              </div>
+              <div className="spec-cell">
+                <span className="muted">Порты v4</span>
+                <span className="mono" style={{ fontSize: 11 }}>{report.system_info.ports}</span>
+              </div>
+              <div className="spec-cell">
+                <span className="muted">Zapret / режим</span>
+                <span className="mono" style={{ fontSize: 11 }}>
+                  {report.system_info.external_desync} · {report.system_info.mode}
+                </span>
+              </div>
+            </div>
+          )}
         </div>
       )}
 

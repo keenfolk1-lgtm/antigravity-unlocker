@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { AppWindow, ExternalLink, GlobeLock, Heart, Play, ShieldCheck, Square } from "lucide-react";
+import { AppWindow, ExternalLink, GlobeLock, Heart, Play, Send, ShieldCheck, Square } from "lucide-react";
 import { PrismAsciiCanvas } from "../components/PrismAsciiCanvas";
 import { BRAILLE } from "../lib/asciiEngines";
 import type { StatusDTO } from "../lib/bridge";
@@ -12,6 +12,7 @@ interface HomeViewProps {
   onSetStickyRegion: (region: string) => void;
   onToggleOAuth: () => void;
   onLaunchCleanBrowser: () => void;
+  onOpenTelegram: () => void;
 }
 
 function formatUptime(sec: number): string {
@@ -45,6 +46,7 @@ export function HomeView({
   onSetStickyRegion,
   onToggleOAuth,
   onLaunchCleanBrowser,
+  onOpenTelegram,
 }: HomeViewProps) {
   const [spinIdx, setSpinIdx] = useState(0);
   const pillsRef = useRef<HTMLDivElement>(null);
@@ -115,6 +117,8 @@ export function HomeView({
     : isActive
     ? "Подключение к узлам…"
     : `Нажмите «Подключить обход», Smart PAC :${(status.http_addr || "127.0.0.1:17900").split(":").pop()}`;
+
+  const socksPort = (/:(\d+)$/.exec(status.socks5_addr || "")?.[1]) || "17898";
 
   return (
     <div className="view-stack">
@@ -230,16 +234,23 @@ export function HomeView({
             </div>
           </div>
 
-          <div className="row-between">
-            <span className="muted" style={{ fontSize: 12 }}>
-              Поддержать проект
-            </span>
+          <div className="row-between" style={{ gap: 8, flexWrap: "wrap" }}>
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={onOpenTelegram}
+              title={`Подключить Telegram Desktop через SOCKS5 127.0.0.1:${socksPort} без конфликта с zapret`}
+            >
+              <Send size={13} />
+              <span>Telegram (SOCKS5)</span>
+            </button>
             <a
               href="https://ai.pixelstore.space/donate"
               target="_blank"
               rel="noreferrer"
               className="btn-secondary"
               style={{ textDecoration: "none" }}
+              title="Поддержать проект PixelTunnel"
             >
               <Heart size={13} />
               <span>Донат</span>

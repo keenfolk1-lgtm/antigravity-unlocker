@@ -630,6 +630,10 @@
     }
   }
 
+  html[data-idle="true"] .cta-btn::before {
+    animation-play-state: paused;
+  }
+
   .cta-btn svg {
     transition: transform 220ms var(--ease-spring);
   }

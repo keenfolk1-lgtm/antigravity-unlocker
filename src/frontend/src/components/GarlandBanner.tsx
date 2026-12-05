@@ -43,7 +43,38 @@ export function GarlandBanner({ state }: GarlandBannerProps) {
     let prevPointerX = -9999;
     let rafId = 0;
     let lastTs = performance.now();
+    let lastDraw = 0;
     let t = 0;
+
+    // Pre-render 5 radial glow sprites once per theme instead of allocating gradients per bulb every frame.
+    const spriteSize = 40;
+    const halfSprite = spriteSize / 2;
+    let spriteTheme = "";
+    const sprites: HTMLCanvasElement[] = PRISM_COLORS.map(() => document.createElement("canvas"));
+
+    const ensureSprites = (isDark: boolean) => {
+      const tag = isDark ? "dark" : "light";
+      if (spriteTheme === tag) return;
+      spriteTheme = tag;
+      const alphaBase = isDark ? 0.45 : 0.34;
+      PRISM_COLORS.forEach((pal, idx) => {
+        const sp = sprites[idx];
+        sp.width = spriteSize;
+        sp.height = spriteSize;
+        const sctx = sp.getContext("2d");
+        if (!sctx) return;
+        sctx.clearRect(0, 0, spriteSize, spriteSize);
+        const [r, g, bl] = pal.glow;
+        const grad = sctx.createRadialGradient(halfSprite, halfSprite, 0.5, halfSprite, halfSprite, halfSprite - 2);
+        grad.addColorStop(0, `rgba(${r}, ${g}, ${bl}, ${alphaBase})`);
+        grad.addColorStop(0.55, `rgba(${r}, ${g}, ${bl}, ${(alphaBase * 0.35).toFixed(3)})`);
+        grad.addColorStop(1, `rgba(${r}, ${g}, ${bl}, 0)`);
+        sctx.fillStyle = grad;
+        sctx.beginPath();
+        sctx.arc(halfSprite, halfSprite, halfSprite - 2, 0, Math.PI * 2);
+        sctx.fill();
+      });
+    };
 
     const buildBulbs = (w: number) => {
       const count = Math.max(10, Math.min(22, Math.floor(w / 58)));
@@ -117,6 +148,17 @@ export function GarlandBanner({ state }: GarlandBannerProps) {
     window.addEventListener("pointerleave", onPointerLeave);
 
     const frame = (now: number) => {
+      if (document.hidden || (typeof document.hasFocus === "function" && !document.hasFocus())) {
+        lastTs = now;
+        rafId = requestAnimationFrame(frame);
+        return;
+      }
+      if (lastDraw !== 0 && now - lastDraw < 42) {
+        rafId = requestAnimationFrame(frame);
+        return;
+      }
+      lastDraw = now;
+
       const dt = Math.min(0.05, Math.max(0.001, (now - lastTs) / 1000));
       lastTs = now;
       const st = stateRef.current;
@@ -124,6 +166,7 @@ export function GarlandBanner({ state }: GarlandBannerProps) {
       t += dt * speed;
 
       const isDark = document.documentElement.dataset.theme !== "light";
+      ensureSprites(isDark);
       ctx.clearRect(0, 0, width, height);
 
       // Draw scalloped dark wire across top
@@ -141,16 +184,14 @@ export function GarlandBanner({ state }: GarlandBannerProps) {
       ctx.lineWidth = 1.25;
       ctx.stroke();
 
-      // Update physics & draw each prism bulb
+      // Update physics & draw each prism bulb using pre-rendered glow sprite
       for (let i = 0; i < bulbs.length; i++) {
         const b = bulbs[i];
-        // Damped harmonic pendulum + gentle breeze
         const breeze = Math.sin(t * 0.55 + b.phase) * 0.035;
         const accel = -18 * (b.angle - breeze) - 3.6 * b.vel;
         b.vel += accel * dt;
         b.angle = Math.max(-0.55, Math.min(0.55, b.angle + b.vel * dt));
 
-        // Twinkle / prism wave
         const wave = 0.5 + 0.5 * Math.sin(t + b.phase);
         const proximity =
           pointerY >= -20 && pointerY <= height + 40
@@ -169,17 +210,11 @@ export function GarlandBanner({ state }: GarlandBannerProps) {
         ctx.fillStyle = isDark ? "#334155" : "#475569";
         ctx.fillRect(-2, 0, 4, 3.5);
 
-        // Glow halo
-        const glowRadius = 11 + intensity * 7;
-        const grad = ctx.createRadialGradient(0, 8, 0.5, 0, 8, glowRadius);
-        const alphaBase = isDark ? 0.45 : 0.34;
-        grad.addColorStop(0, `rgba(${r}, ${g}, ${bl}, ${(alphaBase * intensity).toFixed(3)})`);
-        grad.addColorStop(0.55, `rgba(${r}, ${g}, ${bl}, ${(alphaBase * 0.35 * intensity).toFixed(3)})`);
-        grad.addColorStop(1, `rgba(${r}, ${g}, ${bl}, 0)`);
-        ctx.fillStyle = grad;
-        ctx.beginPath();
-        ctx.arc(0, 8, glowRadius, 0, Math.PI * 2);
-        ctx.fill();
+        // Glow halo from cached sprite
+        const drawSize = (11 + intensity * 7) * 2;
+        ctx.globalAlpha = intensity;
+        ctx.drawImage(sprites[b.hueIndex], -drawSize * 0.5, 8 - drawSize * 0.5, drawSize, drawSize);
+        ctx.globalAlpha = 1;
 
         // Glass bulb body
         ctx.beginPath();

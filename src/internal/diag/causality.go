@@ -23,16 +23,28 @@ type AdviceCard struct {
 	Action string `json:"action,omitempty"`
 }
 
+// ServiceCheck describes a single upstream service reachability check through the proxy.
+type ServiceCheck struct {
+	Name      string `json:"name"`
+	Host      string `json:"host"`
+	OK        bool   `json:"ok"`
+	Status    int    `json:"status"`
+	LatencyMs int64  `json:"latency_ms"`
+	Detail    string `json:"detail"`
+}
+
 // CausalReport is the Diagnostics 3.0 output.
 type CausalReport struct {
-	RootCauseID string       `json:"root_cause_id"`
-	Severity    string       `json:"severity"` // "ok" | "warn" | "critical"
-	Headline    string       `json:"headline"`
-	Explanation string       `json:"explanation"`
-	Actions     []AdviceCard `json:"actions"`
-	Nodes       []NodeStatus `json:"nodes"`
-	GeneratedAt string       `json:"generated_at"`
-	PlainReport string       `json:"plain_report"`
+	RootCauseID string            `json:"root_cause_id"`
+	Severity    string            `json:"severity"` // "ok" | "warn" | "critical"
+	Headline    string            `json:"headline"`
+	Explanation string            `json:"explanation"`
+	Actions     []AdviceCard      `json:"actions"`
+	Nodes       []NodeStatus      `json:"nodes"`
+	Services    []ServiceCheck    `json:"services,omitempty"`
+	SystemInfo  map[string]string `json:"system_info,omitempty"`
+	GeneratedAt string            `json:"generated_at"`
+	PlainReport string            `json:"plain_report"`
 }
 
 // SignalSnapshot captures raw probe observations for deterministic causal evaluation.
@@ -41,17 +53,28 @@ type SignalSnapshot struct {
 	NetLatencyMs      int64
 	ForeignTUNActive  bool
 	ForeignTUNName    string
-	PACReachable      bool
-	PACLatencyMs      int64
-	PACPort           int
-	EngineState       string // "disconnected" | "preview" | "connected" | "error"
-	ActiveTransport   string
-	ClockSkewWarning  bool
-	TSPU16KBSuspected bool
-	AIReachable       bool
-	AILatencyMs       int64
-	AIProbeSummary    string
-	IneligibleTiers   int
+	PACReachable        bool
+	PACLatencyMs        int64
+	PACPort             int
+	SOCKSPort           int
+	EngineState         string // "disconnected" | "preview" | "connected" | "error"
+	ActiveTransport     string
+	ClockSkewWarning    bool
+	TSPU16KBSuspected   bool
+	AIReachable         bool
+	AILatencyMs         int64
+	AIProbeSummary      string
+	IneligibleTiers     int
+	ApplySystemProxy    bool
+	Mode                string
+	ExternalDesyncTool  string
+	SystemAutoConfigURL string
+	AGLSProxyEnv        string
+	PACMismatch         bool
+	AGEnvMissing        bool
+	TUNZapretConflict   bool
+	AntigravityFailed   bool
+	Services            []ServiceCheck
 }
 
 // EvaluateCausality computes the single primary root cause and 5-node scanner state.
@@ -64,10 +87,39 @@ func EvaluateCausality(s SignalSnapshot) CausalReport {
 		buildAINode(s),
 	}
 
+	pacReg := strings.TrimSpace(s.SystemAutoConfigURL)
+	if pacReg == "" {
+		pacReg = "не задан"
+	}
+	agEnv := strings.TrimSpace(s.AGLSProxyEnv)
+	if agEnv == "" {
+		agEnv = "не задан"
+	}
+	desync := strings.TrimSpace(s.ExternalDesyncTool)
+	if desync == "" {
+		desync = "нет"
+	}
+	modeStr := strings.TrimSpace(s.Mode)
+	if modeStr == "" {
+		modeStr = "pac"
+	}
+	portsStr := "не активны"
+	if s.PACPort > 0 || s.SOCKSPort > 0 {
+		portsStr = fmt.Sprintf("HTTP :%d / SOCKS5 :%d", s.PACPort, s.SOCKSPort)
+	}
+
 	rep := CausalReport{
-		Severity:    "ok",
-		Actions:     []AdviceCard{},
-		Nodes:       nodes,
+		Severity: "ok",
+		Actions:  []AdviceCard{},
+		Nodes:    nodes,
+		Services: append([]ServiceCheck(nil), s.Services...),
+		SystemInfo: map[string]string{
+			"pac_registry":    pacReg,
+			"ag_ls_proxy":     agEnv,
+			"ports":           portsStr,
+			"mode":            modeStr,
+			"external_desync": desync,
+		},
 		GeneratedAt: time.Now().Format("2006-01-02 15:04:05"),
 	}
 
@@ -114,6 +166,50 @@ func EvaluateCausality(s SignalSnapshot) CausalReport {
 			ID:     "restart_pac",
 			Title:  "Перезапустите туннель",
 			Detail: "Остановите и заново включите обход на главном экране.",
+		})
+
+	case s.PACMismatch:
+		rep.RootCauseID = "CAUSE_PAC_MISMATCH"
+		rep.Severity = "critical"
+		rep.Headline = "Системный прокси Windows смотрит не на порт v4"
+		rep.Explanation = fmt.Sprintf("В реестре прописано %q вместо 127.0.0.1:%d — браузеры и IDE идут мимо обхода. Перезапустите обход или отключите старую версию.", s.SystemAutoConfigURL, s.PACPort)
+		rep.Actions = append(rep.Actions, AdviceCard{
+			ID:     "fix_pac_reg",
+			Title:  "Перепримените системный Smart PAC",
+			Detail: "Остановите и заново включите обход на главном экране.",
+		})
+
+	case s.TUNZapretConflict:
+		rep.RootCauseID = "CAUSE_TUN_ZAPRET_CONFLICT"
+		rep.Severity = "warn"
+		rep.Headline = fmt.Sprintf("Конфликт режима TUN с %s", s.ExternalDesyncTool)
+		rep.Explanation = "Режим TUN перехватывает трафик в виртуальный адаптер мимо zapret — YouTube может перестать открываться. Переключитесь на Smart PAC, а Telegram подключите по SOCKS5 в 1 клик."
+		rep.Actions = append(rep.Actions, AdviceCard{
+			ID:     "disable_tun_zapret",
+			Title:  "Отключите системный TUN в Настройках",
+			Detail: "Переключитесь на Smart PAC и используйте кнопку «Telegram (SOCKS5)» на Главной.",
+		})
+
+	case s.AGEnvMissing:
+		rep.RootCauseID = "CAUSE_AG_ENV_MISSING"
+		rep.Severity = "warn"
+		rep.Headline = "Antigravity IDE не привязан к локальному прокси (AG_LS_PROXY)"
+		rep.Explanation = "Переменная AG_LS_PROXY не указывает на порт v4. Переподключите обход и перезапустите Antigravity IDE."
+		rep.Actions = append(rep.Actions, AdviceCard{
+			ID:     "restart_ag_proxy",
+			Title:  "Переподключите обход и перезапустите IDE",
+			Detail: "После включения обхода перезапустите Antigravity IDE, чтобы подхватить AG_LS_PROXY.",
+		})
+
+	case s.AntigravityFailed && s.EngineState != "disconnected":
+		rep.RootCauseID = "CAUSE_ANTIGRAVITY_BLOCKED"
+		rep.Severity = "critical"
+		rep.Headline = "Antigravity API не отвечает через обход"
+		rep.Explanation = "Проверка cloudcode-pa.googleapis.com через локальный прокси не прошла. Нажмите «Автопочинка» или смените регион-якорь."
+		rep.Actions = append(rep.Actions, AdviceCard{
+			ID:     "autofix_antigravity",
+			Title:  "Нажмите «Автопочинка»",
+			Detail: "Перенастроит локальный прокси (:17890/:17900), AG_LS_PROXY и проверит соединение.",
 		})
 
 	case s.TSPU16KBSuspected:
@@ -181,6 +277,9 @@ func buildTransportNode(s SignalSnapshot) NodeStatus {
 }
 
 func buildPACNode(s SignalSnapshot) NodeStatus {
+	if s.PACMismatch {
+		return NodeStatus{ID: "pac", Label: "PAC", State: "fail", Summary: "Реестр: другой порт"}
+	}
 	if s.PACReachable {
 		return NodeStatus{ID: "pac", Label: "PAC", State: "ok", LatencyMs: s.PACLatencyMs, Summary: fmt.Sprintf(":%d OK", s.PACPort)}
 	}
@@ -193,6 +292,12 @@ func buildPACNode(s SignalSnapshot) NodeStatus {
 func buildAccountHygieneNode(s SignalSnapshot) NodeStatus {
 	if s.IneligibleTiers > 0 {
 		return NodeStatus{ID: "hygiene", Label: "Антибан / ОС", State: "warn", Summary: fmt.Sprintf("tiers:%d", s.IneligibleTiers)}
+	}
+	if s.TUNZapretConflict {
+		return NodeStatus{ID: "hygiene", Label: "Антибан / ОС", State: "warn", Summary: "TUN + zapret"}
+	}
+	if s.AGEnvMissing {
+		return NodeStatus{ID: "hygiene", Label: "Антибан / ОС", State: "warn", Summary: "Нет AG_LS_PROXY"}
 	}
 	if s.ForeignTUNActive {
 		return NodeStatus{ID: "hygiene", Label: "Антибан / ОС", State: "warn", Summary: s.ForeignTUNName}
@@ -215,10 +320,23 @@ func formatPlainPassport(rep CausalReport, s SignalSnapshot) string {
 	b.WriteString("=== PIXELTUNNEL v4 DIAGNOSTICS 3.0 (ZERO-TELEMETRY) ===\n")
 	b.WriteString(fmt.Sprintf("Time: %s\n", rep.GeneratedAt))
 	b.WriteString(fmt.Sprintf("State: %s | Transport: %s\n", s.EngineState, s.ActiveTransport))
+	b.WriteString(fmt.Sprintf("Ports: %s | Mode: %s | Desync: %s\n", rep.SystemInfo["ports"], rep.SystemInfo["mode"], rep.SystemInfo["external_desync"]))
+	b.WriteString(fmt.Sprintf("Registry AutoConfigURL: %s\n", rep.SystemInfo["pac_registry"]))
+	b.WriteString(fmt.Sprintf("AG_LS_PROXY: %s\n", rep.SystemInfo["ag_ls_proxy"]))
 	b.WriteString(fmt.Sprintf("RootCause: %s (%s)\n", rep.RootCauseID, rep.Severity))
 	b.WriteString(fmt.Sprintf("Headline: %s\n", rep.Headline))
 	for _, n := range rep.Nodes {
 		b.WriteString(fmt.Sprintf("- [%s] %s: %s (%d ms)\n", strings.ToUpper(n.State), n.Label, n.Summary, n.LatencyMs))
+	}
+	if len(rep.Services) > 0 {
+		b.WriteString("Services (via proxy):\n")
+		for _, svc := range rep.Services {
+			tag := "OK"
+			if !svc.OK {
+				tag = "FAIL"
+			}
+			b.WriteString(fmt.Sprintf("  - [%s] %s (%s): %s (%d ms)\n", tag, svc.Name, svc.Host, svc.Detail, svc.LatencyMs))
+		}
 	}
 	return b.String()
 }

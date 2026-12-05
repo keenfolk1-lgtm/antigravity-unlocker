@@ -82,6 +82,15 @@ export interface AdviceCard {
   action?: string;
 }
 
+export interface ServiceCheck {
+  name: string;
+  host: string;
+  ok: boolean;
+  status: number;
+  latency_ms: number;
+  detail: string;
+}
+
 export interface CausalReport {
   root_cause_id: string;
   severity: "ok" | "warn" | "critical";
@@ -89,6 +98,8 @@ export interface CausalReport {
   explanation: string;
   actions: AdviceCard[];
   nodes: NodeStatus[];
+  services?: ServiceCheck[];
+  system_info?: Record<string, string>;
   generated_at: string;
   plain_report: string;
 }
@@ -149,6 +160,8 @@ interface WailsAppBindings {
   AddCustomDomainsBatch(domains: string[]): Promise<DomainsDTO>;
   RemoveCustomDomain(domain: string): Promise<DomainsDTO>;
   RunDiagnostics(): Promise<CausalReport>;
+  AutoFix(): Promise<CausalReport>;
+  OpenTelegramProxy(): Promise<void>;
   TestSite(target: string): Promise<SiteTestResult>;
   DiscoverSiteDeps(target: string): Promise<SiteDepsResult>;
   GetLegacyMigrationPreview(): Promise<LegacyMigrationPreview>;
@@ -417,9 +430,39 @@ export const bridge = {
         { id: "hygiene", label: "Антибан / ОС", state: "ok", latency_ms: 0, summary: "Чисто" },
         { id: "ai", label: "AI API", state: "ok", latency_ms: 42, summary: "42 мс" },
       ],
+      services: [
+        { name: "Antigravity", host: "cloudcode-pa.googleapis.com", ok: true, status: 200, latency_ms: 41, detail: "HTTP 200" },
+        { name: "Gemini API", host: "generativelanguage.googleapis.com", ok: true, status: 200, latency_ms: 42, detail: "HTTP 200" },
+        { name: "Claude", host: "claude.ai", ok: true, status: 200, latency_ms: 56, detail: "HTTP 200" },
+        { name: "Telegram", host: "telegram.org", ok: true, status: 200, latency_ms: 38, detail: "HTTP 200" },
+      ],
+      system_info: {
+        pac_registry: mockState.connected ? "http://127.0.0.1:17900/proxy.pac" : "не задан",
+        ag_ls_proxy: mockState.connected ? "http://127.0.0.1:17900" : "не задан",
+        ports: mockState.connected ? "HTTP :17900 / SOCKS5 :17898" : "не активны",
+        mode: mockState.mode,
+        external_desync: "нет",
+      },
       generated_at: new Date().toLocaleTimeString("ru-RU"),
       plain_report: "PIXELTUNNEL v4 DIAGNOSTICS 3.0 (ZERO-TELEMETRY) -> OK_HEALTHY",
     };
+  },
+  async autoFix(): Promise<CausalReport> {
+    const app = goApp();
+    if (app) return app.AutoFix();
+    mockState.connected = true;
+    mockState.mode = "pac";
+    mockState.applySystemProxy = true;
+    pushMockLog("INFO", "Автопочинка выполнена", "Smart PAC и системный прокси переприменены");
+    return this.runDiagnostics();
+  },
+  async openTelegramProxy(): Promise<void> {
+    const app = goApp();
+    if (app) {
+      await app.OpenTelegramProxy();
+      return;
+    }
+    pushMockLog("INFO", "Открыт профиль SOCKS5 для Telegram", "127.0.0.1:17898");
   },
   async testSite(target: string): Promise<SiteTestResult> {
     const app = goApp();

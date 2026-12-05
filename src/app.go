@@ -2,8 +2,12 @@ package main
 
 import (
 	"context"
+	"fmt"
+	"os/exec"
+	"runtime"
 
 	"pixeltunnel-v4/internal/config"
+	"pixeltunnel-v4/internal/core"
 	"pixeltunnel-v4/internal/diag"
 	"pixeltunnel-v4/internal/engine"
 )
@@ -73,7 +77,7 @@ func (a *App) SetProfile(profile string) (engine.StatusDTO, error) {
 	if _, err := a.store.SetProfile(profile); err != nil {
 		return a.manager.Status(), err
 	}
-	a.manager.ApplyLiveSettings()
+	_ = a.manager.ReconnectForProfile(a.workCtx(), profile)
 	return a.manager.Status(), nil
 }
 
@@ -110,7 +114,11 @@ func (a *App) GetConfig() config.PublicConfigDTO {
 func (a *App) UpdateSettings(patch config.SettingsPatch) (config.PublicConfigDTO, error) {
 	pub, err := a.store.UpdateSettings(patch)
 	if err == nil {
-		a.manager.ApplyLiveSettings()
+		if patch.Profile != nil {
+			_ = a.manager.ReconnectForProfile(a.workCtx(), *patch.Profile)
+		} else {
+			a.manager.ApplyLiveSettings()
+		}
 	}
 	return pub, err
 }
@@ -156,12 +164,20 @@ func (a *App) RunDiagnostics() (diag.CausalReport, error) {
 		pacPort = 0
 		httpPort = 0
 	}
+	cfg := a.store.Snapshot()
+	_, _, autoURL, _, _ := core.ReadSystemProxySettings()
+	agEnv := core.ReadAntigravityProxyEnv()
 	rep := diag.RunProbes(a.workCtx(), diag.ProbeInputs{
-		PACPort:         pacPort,
-		HTTPProxyPort:   httpPort,
-		SOCKSPort:       socksPort,
-		EngineState:     st.State,
-		ActiveTransport: st.ActiveTransport,
+		PACPort:             pacPort,
+		HTTPProxyPort:       httpPort,
+		SOCKSPort:           socksPort,
+		EngineState:         st.State,
+		ActiveTransport:     st.ActiveTransport,
+		ApplySystemProxy:    cfg.ApplySystemProxy,
+		Mode:                st.Mode,
+		ExternalDesyncTool:  st.ExternalDesyncTool,
+		SystemAutoConfigURL: autoURL,
+		AGLSProxyEnv:        agEnv,
 	})
 	return rep, nil
 }
@@ -191,4 +207,49 @@ func (a *App) GetLegacyMigrationPreview() config.LegacyMigrationPreview {
 // GetPACPreview returns the current Zero-DNS Smart PAC script.
 func (a *App) GetPACPreview() string {
 	return a.manager.BuildPACPreview()
+}
+
+// OpenTelegramProxy opens Telegram Desktop's native tg://socks setup dialog for the active SOCKS5 port.
+func (a *App) OpenTelegramProxy() error {
+	_, socksPort := a.manager.ActualPorts()
+	if socksPort <= 0 {
+		socksPort = config.DefaultSOCKSPort
+	}
+	tgURL := fmt.Sprintf("tg://socks?server=127.0.0.1&port=%d", socksPort)
+	switch runtime.GOOS {
+	case "windows":
+		return exec.Command("rundll32", "url.dll,FileProtocolHandler", tgURL).Start()
+	case "darwin":
+		return exec.Command("open", tgURL).Start()
+	default:
+		return exec.Command("xdg-open", tgURL).Start()
+	}
+}
+
+// AutoFix resolves common routing breaks (TUN+zapret conflict, dead AutoConfigURL/AG_LS_PROXY, unclaimed :17890).
+func (a *App) AutoFix() (diag.CausalReport, error) {
+	cfg := a.store.Snapshot()
+	if cfg.Mode == "tun" && core.DetectExternalPacketDesyncTool() != "" {
+		_, _ = a.store.SetMode("pac", false)
+		_ = a.manager.ApplyMode("pac", false)
+	}
+	if !cfg.ApplySystemProxy {
+		t := true
+		_, _ = a.store.UpdateSettings(config.SettingsPatch{ApplySystemProxy: &t})
+	}
+	st := a.manager.Status()
+	if st.State == "disconnected" {
+		if _, err := a.manager.Start(a.workCtx()); err != nil {
+			return a.RunDiagnostics()
+		}
+	} else {
+		httpPort, _ := a.manager.ActualPorts()
+		if httpPort != 17890 && engine.IsLocalPortFree(17890) {
+			_, _ = a.manager.Stop()
+			_, _ = a.manager.Start(a.workCtx())
+		} else {
+			_ = a.manager.ForceReapplySystemProxy()
+		}
+	}
+	return a.RunDiagnostics()
 }
