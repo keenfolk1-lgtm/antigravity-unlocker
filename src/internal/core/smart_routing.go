@@ -181,23 +181,50 @@ func (s *SmartNodeSelector) NodeEWMA(node NodeConfig) int64 {
 	return rtt
 }
 
+func regionTokenMatch(region, idOrName, pref string) bool {
+	p := strings.TrimSpace(pref)
+	if p == "" || strings.EqualFold(p, "auto") {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(region), p) {
+		return true
+	}
+	for _, tok := range strings.FieldsFunc(idOrName, func(r rune) bool {
+		return r == '-' || r == '_' || r == '.' || r == ':' || r == '/' || r == ' '
+	}) {
+		if strings.EqualFold(tok, p) {
+			return true
+		}
+	}
+	return false
+}
+
 // RankCandidates returns a newly allocated, ranked copy of candidates for role and preferredRegion.
 // The input slice is never mutated.
 func (s *SmartNodeSelector) RankCandidates(role, preferredRegion string, candidates []NodeConfig) []NodeConfig {
+	return s.RankCandidatesStrict(role, preferredRegion, false, candidates)
+}
+
+// RankCandidatesStrict ranks candidates for role/preferredRegion and, when failClosed is true,
+// strictly filters out candidates belonging to other regions.
+func (s *SmartNodeSelector) RankCandidatesStrict(role, preferredRegion string, failClosed bool, candidates []NodeConfig) []NodeConfig {
 	if len(candidates) == 0 {
 		return nil
 	}
-	out := make([]NodeConfig, len(candidates))
-	for i, c := range candidates {
-		out[i] = cloneNodeConfig(c)
+	pref := strings.TrimSpace(preferredRegion)
+	useRegion := pref != "" && !strings.EqualFold(pref, "auto")
+	out := make([]NodeConfig, 0, len(candidates))
+	for _, c := range candidates {
+		if failClosed && useRegion && !regionTokenMatch(c.Region, c.Name, pref) {
+			continue
+		}
+		out = append(out, cloneNodeConfig(c))
 	}
-	if s == nil {
+	if len(out) == 0 || s == nil {
 		return out
 	}
 
 	media := isMediaRole(role)
-	pref := strings.TrimSpace(preferredRegion)
-	useRegion := pref != "" && !strings.EqualFold(pref, "auto")
 
 	type rankEntry struct {
 		node          NodeConfig
@@ -226,7 +253,7 @@ func (s *SmartNodeSelector) RankCandidates(role, preferredRegion string, candida
 		if probedRTT {
 			ewma = st.ewmaRTTMs
 		}
-		regHit := useRegion && (strings.EqualFold(strings.TrimSpace(c.Region), pref) || strings.EqualFold(strings.TrimSpace(c.Name), pref))
+		regHit := useRegion && regionTokenMatch(c.Region, c.Name, pref)
 
 		healthTier := 0
 		if media {

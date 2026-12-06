@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"pixeltunnel-v4/internal/config"
+	"pixeltunnel-v4/internal/core"
 	"pixeltunnel-v4/internal/diag"
 	"pixeltunnel-v4/internal/pac"
 )
@@ -242,5 +243,142 @@ func TestEngineManagerLiveCoreLifecycleAndCleanOAuth(t *testing.T) {
 	}
 	if stStop.State != "disconnected" || stStop.OAuthActive {
 		t.Fatalf("expected disconnected and OAuth stopped, got %+v", stStop)
+	}
+}
+
+func TestAppHonestStatusDTOSetModeUACAndTUNL3Diagnostics(t *testing.T) {
+	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "1")
+
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	app, err := NewApp(cfgPath)
+	if err != nil {
+		t.Fatalf("NewApp: %v", err)
+	}
+	defer func() { _, _ = app.Disconnect() }()
+
+	st := app.GetStatus()
+	if st.TUNActive {
+		t.Fatalf("expected TUNActive=false when stopped, got %+v", st)
+	}
+	if st.IsElevated != core.IsProcessElevated() {
+		t.Fatalf("expected IsElevated=%v, got %v", core.IsProcessElevated(), st.IsElevated)
+	}
+	if st.TUNAdapterName != "PixelTunnel v4" {
+		t.Fatalf("expected TUNAdapterName=%q, got %q", "PixelTunnel v4", st.TUNAdapterName)
+	}
+
+	// Verify non-elevated SetMode("tun", true) refuses to persist "tun" into store.
+	if !core.IsProcessElevated() {
+		app.manager.SetSandboxMode(false)
+		stErr, mErr := app.SetMode("tun", true)
+		app.manager.SetSandboxMode(true)
+		if mErr == nil {
+			t.Fatalf("expected SetMode(tun) error when non-elevated")
+		}
+		if app.GetConfig().Mode != "pac" {
+			t.Fatalf("expected config mode to remain pac on non-elevated SetMode(tun), got %q", app.GetConfig().Mode)
+		}
+		if stErr.TUNActive || stErr.TUNState != "admin_required" || stErr.TUNLastError == "" {
+			t.Fatalf("expected honest admin_required status, got %+v", stErr)
+		}
+	}
+
+	t.Run("diagnostics L3 TUN healthy in sandbox", func(t *testing.T) {
+		rep := diag.RunProbes(t.Context(), diag.ProbeInputs{
+			PACPort:        0,
+			EngineState:    "connected",
+			Mode:           "tun",
+			TUNActive:      true,
+			TUNAdapterName: "PixelTunnel v4",
+			IsElevated:     true,
+		})
+		if len(rep.Nodes) < 3 || rep.Nodes[2].ID != "tun" || rep.Nodes[2].State != "ok" {
+			t.Fatalf("expected healthy TUN / L3 node at index 2, got %+v", rep.Nodes)
+		}
+		if !strings.Contains(rep.Nodes[2].Summary, "PixelTunnel v4") || !strings.Contains(rep.Nodes[2].Summary, "IP sandbox") {
+			t.Fatalf("expected TUN node summary to show adapter and direct IP, got %q", rep.Nodes[2].Summary)
+		}
+		if !strings.Contains(rep.PlainReport, "TUN: active=true | adapter=PixelTunnel v4") {
+			t.Fatalf("expected TUN details in PlainReport, got:\n%s", rep.PlainReport)
+		}
+	})
+
+	t.Run("diagnostics L3 TUN inactive without elevation flags CAUSE_TUN_ADMIN_REQUIRED", func(t *testing.T) {
+		rep := diag.RunProbes(t.Context(), diag.ProbeInputs{
+			PACPort:        0,
+			EngineState:    "connected",
+			Mode:           "tun",
+			TUNActive:      false,
+			TUNAdapterName: "PixelTunnel v4",
+			IsElevated:     false,
+		})
+		if len(rep.Nodes) < 3 || rep.Nodes[2].ID != "tun" || rep.Nodes[2].State != "fail" {
+			t.Fatalf("expected failed TUN / L3 node from RunProbes, got %+v", rep.Nodes)
+		}
+		cRep := diag.EvaluateCausality(diag.SignalSnapshot{
+			InternetReachable: true,
+			PACReachable:      true,
+			PACPort:           17900,
+			EngineState:       "connected",
+			Mode:              "tun",
+			TUNActive:         false,
+			TUNAdapterName:    "PixelTunnel v4",
+			IsElevated:        false,
+		})
+		if cRep.RootCauseID != "CAUSE_TUN_ADMIN_REQUIRED" || cRep.Severity != "critical" {
+			t.Fatalf("expected CAUSE_TUN_ADMIN_REQUIRED, got %+v", cRep)
+		}
+		if len(cRep.Nodes) < 3 || cRep.Nodes[2].ID != "tun" || cRep.Nodes[2].State != "fail" {
+			t.Fatalf("expected failed TUN / L3 node, got %+v", cRep.Nodes)
+		}
+	})
+}
+
+func TestAppSiteSymptomAutoPicksNonRuBlockedDomainFromRadar(t *testing.T) {
+	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "1")
+
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	rawCfg, _ := json.Marshal(map[string]any{
+		"mode":               "pac",
+		"pac_port":           0,
+		"http_proxy_port":    0,
+		"socks_port":         0,
+		"apply_system_proxy": false,
+	})
+	if err := os.WriteFile(cfgPath, rawCfg, 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	app, err := NewApp(cfgPath)
+	if err != nil {
+		t.Fatalf("NewApp: %v", err)
+	}
+	defer func() { _, _ = app.Disconnect() }()
+
+	if _, err := app.Connect(); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+
+	// Empty radar falls back to cursor.com.
+	repFallback, err := app.RunDiagnosticsForSymptom("site", "")
+	if err != nil || len(repFallback.Services) == 0 || repFallback.Services[0].Host != "cursor.com" {
+		t.Fatalf("expected fallback cursor.com, got err=%v services=%+v", err, repFallback.Services)
+	}
+
+	// Push older blocked non-.ru domain, newer non-.ru domain, then newest .ru / IP blocked entries;
+	// auto-pick must skip IP/.ru and pick the most recent non-.ru suspected-blocked domain (perplexity.ai).
+	app.manager.RecordRadarEvent(core.RouteRadarEntry{Domain: "older.example.org", Action: "DIRECT", SuspectedBlocked: true})
+	app.manager.RecordRadarEvent(core.RouteRadarEntry{Domain: "perplexity.ai", Action: "DIRECT", SuspectedBlocked: true})
+	app.manager.RecordRadarEvent(core.RouteRadarEntry{Domain: "gosuslugi.ru", Action: "DIRECT", SuspectedBlocked: true})
+	app.manager.RecordRadarEvent(core.RouteRadarEntry{Domain: "203.0.113.9", Action: "DIRECT", SuspectedBlocked: true})
+
+	repAuto, err := app.RunDiagnosticsForSymptom("site", "")
+	if err != nil || len(repAuto.Services) == 0 || repAuto.Services[0].Host != "perplexity.ai" {
+		t.Fatalf("expected auto-picked perplexity.ai from RadarStats, got err=%v services=%+v", err, repAuto.Services)
+	}
+
+	// Verify explicit customHost takes precedence over RadarStats.
+	repExplicit, err := app.RunDiagnosticsForSymptom("site", "https://claude.ai/chat")
+	if err != nil || len(repExplicit.Services) == 0 || repExplicit.Services[0].Host != "claude.ai" {
+		t.Fatalf("expected explicit claude.ai, got err=%v services=%+v", err, repExplicit.Services)
 	}
 }

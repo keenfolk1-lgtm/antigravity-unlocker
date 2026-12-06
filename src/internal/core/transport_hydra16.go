@@ -1620,7 +1620,10 @@ func (c *Hydra16ClientCarrier) prependTX(frames [][]byte) {
 	for _, f := range frames {
 		added += len(f)
 	}
-	c.txQueue = append(frames, c.txQueue...)
+	out := make([][]byte, 0, len(frames)+len(c.txQueue))
+	out = append(out, frames...)
+	out = append(out, c.txQueue...)
+	c.txQueue = out
 	c.txQueueBytes += added
 	c.txMu.Unlock()
 	c.wakeWorkers(1)
@@ -1739,7 +1742,7 @@ func (c *Hydra16ClientCarrier) workerLoop(workerID int) {
 				sinceAct := time.Since(time.Unix(0, c.lastActivityNano.Load()))
 				var sleepDur time.Duration
 				if activeStreams == 0 {
-					sleepDur = minDurationHydra(200*time.Millisecond+time.Duration(idleStreak-2)*350*time.Millisecond, 3*time.Second)
+					sleepDur = minDurationHydra(200*time.Millisecond+time.Duration(idleStreak-2)*1500*time.Millisecond, 18*time.Second)
 				} else if sinceAct < Hydra16WarmPollWindow {
 					sleepDur = minDurationHydra(60*time.Millisecond+time.Duration(idleStreak-2)*30*time.Millisecond, 250*time.Millisecond)
 				} else {
@@ -1871,62 +1874,62 @@ func (c *Hydra16ClientCarrier) sealAndBuildReq(
 	frames [][]byte,
 	txSealBudget int,
 ) (req *http.Request, nonce [12]byte, usedFrames [][]byte, err error) {
-	cookieVal, nonce, err := SealHydra16Cookie(c.keys, op, maxRespBytes, time.Now())
+	effectiveMaxResp := maxRespBytes
+	usedFrames = frames
+	if op == hydra16OpSync && len(frames) > 0 {
+		// Exact pre-calculation of sealed wire bytes before AEAD encryption eliminates double ChaCha20 sealing & double txSeq increments.
+		estWireBytes := 0
+		estCount := 0
+		for _, f := range frames {
+			recLen := 10 + len(f) + chacha20poly1305.Overhead
+			if txSealBudget > 0 && estCount > 0 && estWireBytes+recLen > txSealBudget {
+				break
+			}
+			estWireBytes += recLen
+			estCount++
+		}
+		if estCount < len(frames) {
+			rem := make([][]byte, len(frames)-estCount)
+			copy(rem, frames[estCount:])
+			c.prependTX(rem)
+			usedFrames = frames[:estCount:estCount]
+		}
+		if estWireBytes > 0 {
+			capped := int(effectiveMaxResp)
+			if estWireBytes > 3500 && capped > 1024 {
+				capped = 1024
+			} else if estWireBytes > 1536 && capped > 3072 {
+				capped = 3072
+			}
+			effectiveMaxResp = uint32(capped)
+		}
+	}
+
+	cookieVal, nonce, err := SealHydra16Cookie(c.keys, op, effectiveMaxResp, time.Now())
 	if err != nil {
-		return nil, nonce, frames, err
+		return nil, nonce, usedFrames, err
 	}
 
 	var reqBody []byte
-	usedFrames = frames
-	if len(frames) > 0 {
+	if len(usedFrames) > 0 {
 		wireBody, count, sErr := SealPWP5HTTPBody(
 			c.keys.C2SHeaderMaskKey,
 			c.keys.C2SDataKey,
 			nonce,
 			&c.txSeq,
-			frames,
+			usedFrames,
 			txSealBudget,
 		)
 		if sErr != nil {
-			return nil, nonce, frames, sErr
+			return nil, nonce, usedFrames, sErr
 		}
-		if count < len(frames) {
-			c.prependTX(frames[count:])
-			usedFrames = frames[:count]
+		if count < len(usedFrames) {
+			rem := make([][]byte, len(usedFrames)-count)
+			copy(rem, usedFrames[count:])
+			c.prependTX(rem)
+			usedFrames = usedFrames[:count:count]
 		}
 		reqBody = wireBody
-	}
-
-	// Bidirectional TSPU protection: when sending uplink data inside /sync, clamp S2C maxRespBytes on the same 4-tuple.
-	if op == hydra16OpSync && len(reqBody) > 0 {
-		capped := int(maxRespBytes)
-		if len(reqBody) > 3500 && capped > 1024 {
-			capped = 1024
-		} else if len(reqBody) > 1536 && capped > 3072 {
-			capped = 3072
-		}
-		if uint32(capped) != maxRespBytes {
-			if freshCookie, freshNonce, cErr := SealHydra16Cookie(c.keys, op, uint32(capped), time.Now()); cErr == nil {
-				cookieVal = freshCookie
-				nonce = freshNonce
-				if len(usedFrames) > 0 {
-					if wireBody2, count2, sErr2 := SealPWP5HTTPBody(
-						c.keys.C2SHeaderMaskKey,
-						c.keys.C2SDataKey,
-						nonce,
-						&c.txSeq,
-						usedFrames,
-						txSealBudget,
-					); sErr2 == nil {
-						if count2 < len(usedFrames) {
-							c.prependTX(usedFrames[count2:])
-							usedFrames = usedFrames[:count2]
-						}
-						reqBody = wireBody2
-					}
-				}
-			}
-		}
 	}
 
 	var bodyReader io.Reader
@@ -1987,6 +1990,9 @@ func (c *Hydra16ClientCarrier) exchangeOnce(workerID int, frames [][]byte, budge
 
 	resp, err := client.Do(req)
 	if err != nil && !unclamped && attemptMeta.usedPreDial.Load() && c.ctx.Err() == nil && reqCtx.Err() == nil {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
 		// Stale pre-dialed TLS socket: retry once with a BRAND-NEW cookie nonce and bypass pre-dial pool.
 		var retryMeta hydra16AttemptMeta
 		retryCtx := context.WithValue(reqCtx, hydra16BypassPreDialCtxKey, true)
@@ -1999,6 +2005,9 @@ func (c *Hydra16ClientCarrier) exchangeOnce(workerID int, frames [][]byte, budge
 		}
 	}
 	if err != nil && client == c.h2Client && c.h2ALPNUnsupported.Load() {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
 		// Origin negotiated http/1.1 instead of h2; retry with fresh cookie nonce over pooled H1 unclamped client.
 		if req2, nonce2, used2, rErr := c.sealAndBuildReq(reqCtx, urlStr, op, maxRespBytes, usedFrames, budget); rErr == nil {
 			nonce = nonce2
@@ -2007,6 +2016,9 @@ func (c *Hydra16ClientCarrier) exchangeOnce(workerID int, frames [][]byte, budge
 		}
 	}
 	if err != nil {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
 		return 0, 0, 0, usedFrames, err
 	}
 
@@ -2028,11 +2040,20 @@ func (c *Hydra16ClientCarrier) exchangeOnce(workerID int, frames [][]byte, budge
 			bodyStalled.Store(true)
 			cancel()
 		})
+	} else {
+		// Unclamped H2 body watchdog (3.5s) catches sudden mid-body 16KB TSPU stalls after headers arrive.
+		bodyWatchdog = time.AfterFunc(3500*time.Millisecond, func() {
+			bodyStalled.Store(true)
+			cancel()
+		})
 	}
+	defer func() {
+		if bodyWatchdog != nil {
+			bodyWatchdog.Stop()
+		}
+	}()
 	respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxRead))
-	if bodyWatchdog != nil {
-		bodyWatchdog.Stop()
-	}
+	bodyWatchdog.Stop()
 	_ = resp.Body.Close()
 	c.requestsSent.Add(1)
 

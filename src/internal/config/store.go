@@ -32,6 +32,7 @@ type AppConfig struct {
 	SOCKSPort        int      `json:"socks_port"`
 	ApplySystemProxy bool     `json:"apply_system_proxy"`
 	Autostart        bool     `json:"autostart"`
+	AlwaysTray       bool     `json:"always_tray"`
 	Theme            string   `json:"theme"` // "system" | "light" | "dark"
 	CustomDomains    []string `json:"custom_domains,omitempty"`
 	LegacyKeyRetired bool     `json:"legacy_key_retired,omitempty"`
@@ -50,6 +51,7 @@ type PublicConfigDTO struct {
 	SOCKSPort        int    `json:"socks_port"`
 	ApplySystemProxy bool   `json:"apply_system_proxy"`
 	Autostart        bool   `json:"autostart"`
+	AlwaysTray       bool   `json:"always_tray"`
 	Theme            string `json:"theme"`
 	ConfigPath       string `json:"config_path"`
 }
@@ -62,6 +64,7 @@ type SettingsPatch struct {
 	FailClosedRegion *bool   `json:"fail_closed_region,omitempty"`
 	ApplySystemProxy *bool   `json:"apply_system_proxy,omitempty"`
 	Autostart        *bool   `json:"autostart,omitempty"`
+	AlwaysTray       *bool   `json:"always_tray,omitempty"`
 }
 
 // DomainsDTO is returned to the Domains management screen.
@@ -100,6 +103,7 @@ func DefaultAppConfig() AppConfig {
 		SOCKSPort:        DefaultSOCKSPort,
 		ApplySystemProxy: true,
 		Autostart:        false,
+		AlwaysTray:       true,
 		Theme:            "system",
 		CustomDomains:    []string{},
 	}
@@ -253,6 +257,7 @@ func publicDTOFromConfig(cfg *AppConfig, path string) PublicConfigDTO {
 		SOCKSPort:        cfg.SOCKSPort,
 		ApplySystemProxy: cfg.ApplySystemProxy,
 		Autostart:        cfg.Autostart,
+		AlwaysTray:       cfg.AlwaysTray,
 		Theme:            cfg.Theme,
 		ConfigPath:       path,
 	}
@@ -333,6 +338,9 @@ func (s *Store) UpdateSettings(patch SettingsPatch) (PublicConfigDTO, error) {
 	}
 	if patch.Autostart != nil {
 		s.cfg.Autostart = *patch.Autostart
+	}
+	if patch.AlwaysTray != nil {
+		s.cfg.AlwaysTray = *patch.AlwaysTray
 	}
 	if err := s.saveLocked(); err != nil {
 		return PublicConfigDTO{}, err

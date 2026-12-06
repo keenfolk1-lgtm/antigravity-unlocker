@@ -1,10 +1,9 @@
 package core
 
 import (
-	"crypto/rand"
 	"errors"
 	"fmt"
-	"math/big"
+	"math/rand/v2"
 	"strconv"
 	"strings"
 	"sync"
@@ -136,12 +135,7 @@ func shaperPickUniformInt(minVal, maxVal int) int {
 	if maxVal <= minVal {
 		return minVal
 	}
-	span := int64(maxVal - minVal + 1)
-	nBig, err := rand.Int(rand.Reader, big.NewInt(span))
-	if err != nil {
-		return minVal
-	}
-	return minVal + int(nBig.Int64())
+	return minVal + rand.IntN(maxVal-minVal+1)
 }
 
 // ShapePacket splits and/or pads data according to pktIndex in ps.

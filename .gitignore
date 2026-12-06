@@ -3,9 +3,6 @@ PixelTunnel_v4.exe
 dist/
 *.gz
 !src/internal/core/wintun_amd64.dll.gz
-src/frontend/node_modules/
-src/frontend/dist/
-src/frontend/tsconfig.tsbuildinfo
 src/dist/
 logs/
 /engine/

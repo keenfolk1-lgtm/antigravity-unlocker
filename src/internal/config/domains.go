@@ -20,6 +20,12 @@ var AIAndIDEDomains = []string{
 	"aicode.googleapis.com",
 
 	// Google AI Studio, Gemini & Auth
+	"accounts.youtube.com",
+	"challenges.cloudflare.com",
+	"auth.openai.com",
+	"auth0.openai.com",
+	"clerk.com",
+	"workos.com",
 	"aistudio.google.com",
 	"ai.studio",
 	"aistudio.google",

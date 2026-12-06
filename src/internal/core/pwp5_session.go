@@ -546,6 +546,7 @@ type pwp5Reliability struct {
 	rxDirtyAck       bool
 	rxDirtySince     time.Time
 	notFullCh        chan struct{}
+	wakeCh           chan struct{}
 }
 
 func newPWP5Reliability(isServer bool, maxReplayBytes int) *pwp5Reliability {
@@ -567,7 +568,73 @@ func newPWP5Reliability(isServer bool, maxReplayBytes int) *pwp5Reliability {
 		maxRTO:            2500 * time.Millisecond,
 		fastRetransMinAge: 250 * time.Millisecond,
 		notFullCh:         make(chan struct{}),
+		wakeCh:            make(chan struct{}, 1),
 	}
+}
+
+func (re *pwp5Reliability) signalWake() {
+	if re != nil && re.wakeCh != nil {
+		signalPWP5NonBlocking(re.wakeCh)
+	}
+}
+
+func (re *pwp5Reliability) NextMaintenanceDelay(now time.Time, reliable bool) (time.Duration, bool) {
+	re.mu.Lock()
+	defer re.mu.Unlock()
+
+	if reliable {
+		if re.rxDirtyAck {
+			return 0, true
+		}
+		return 0, false
+	}
+
+	var minDelay time.Duration
+	hasWork := false
+	consider := func(d time.Duration) {
+		if d < 0 {
+			d = 0
+		}
+		if !hasWork || d < minDelay {
+			minDelay = d
+			hasWork = true
+		}
+	}
+
+	if re.rxDirtyAck {
+		if len(re.rxOutOfOrder) > 0 {
+			consider(0)
+		} else if re.rxDirtySince.IsZero() {
+			consider(120 * time.Millisecond)
+		} else {
+			rem := 120*time.Millisecond - now.Sub(re.rxDirtySince)
+			consider(rem)
+		}
+	}
+	if len(re.rxOutOfOrder) > 0 && !re.rxGapSince.IsZero() {
+		gapRem := 4500*time.Millisecond - now.Sub(re.rxGapSince)
+		if gapRem < 250*time.Millisecond {
+			gapRem = 250 * time.Millisecond
+		}
+		consider(gapRem)
+	}
+	if len(re.fastQueue) > 0 {
+		for _, seq := range re.fastQueue {
+			if _, ok := re.unacked[seq]; ok {
+				consider(20 * time.Millisecond)
+				break
+			}
+		}
+	}
+	for _, ent := range re.unacked {
+		backoff := re.rto * time.Duration(1<<min(ent.retransCnt, 4))
+		rem := backoff - now.Sub(ent.sentAt)
+		if rem < 20*time.Millisecond {
+			rem = 20 * time.Millisecond
+		}
+		consider(rem)
+	}
+	return minDelay, hasWork
 }
 
 func (re *pwp5Reliability) SetUnreliableCarrier(unreliable bool) {
@@ -681,6 +748,7 @@ func (re *pwp5Reliability) PrepareOutbound(f PWP5Frame, now time.Time) PWP5Frame
 			sentAt:      now,
 		}
 		re.unackedBytes += wb
+		re.signalWake()
 	}
 	return f
 }
@@ -828,6 +896,9 @@ func (re *pwp5Reliability) ProcessPeerAckAt(peerAckBase, peerSackMask uint64, no
 	if rttSample == 0 {
 		rttSample = re.srtt
 	}
+	if len(re.fastQueue) > 0 {
+		re.signalWake()
+	}
 	return ackedBytes, rttSample, pwp5Clamp01(re.lossEWMA)
 }
 
@@ -879,6 +950,7 @@ func (re *pwp5Reliability) OnReceiveAt(f PWP5Frame, now time.Time) (ready []PWP5
 		re.rxDirtySince = now
 	}
 	re.rxDirtyAck = true
+	re.signalWake()
 	if f.ReliableSeq <= re.rxContiguous {
 		return nil, ackedBytes, rttSample, lossRate
 	}
@@ -1545,6 +1617,7 @@ type PWP5Session struct {
 	carrier    PWP5Carrier
 	carrierGen uint64
 	closed     bool
+	draining   atomic.Bool
 	lastErrGen atomic.Uint64
 
 	scheduler   *PWP5PriorityScheduler
@@ -1709,6 +1782,18 @@ func (s *PWP5Session) EndPingWatchdog() {
 	s.pingWatchdogActive.Store(false)
 }
 
+// MarkDraining marks this session as Make-Before-Break draining so carrier error callbacks and watchdogs do not re-migrate it.
+func (s *PWP5Session) MarkDraining() {
+	if s != nil {
+		s.draining.Store(true)
+	}
+}
+
+// IsDraining reports whether this session is draining prior to close.
+func (s *PWP5Session) IsDraining() bool {
+	return s != nil && s.draining.Load()
+}
+
 func (s *PWP5Session) QueueStats() (frames int, queuedBytes int, controlFrames int) {
 	return s.scheduler.Stats()
 }
@@ -1726,7 +1811,7 @@ func (s *PWP5Session) SwitchCarrierWithPeerAck(newCarrier PWP5Carrier, peerAckBa
 	}
 
 	s.carrierMu.Lock()
-	if s.closed || s.ctx.Err() != nil {
+	if s.closed || s.draining.Load() || s.ctx.Err() != nil {
 		s.carrierMu.Unlock()
 		_ = newCarrier.Close()
 		return context.Canceled
@@ -1749,6 +1834,7 @@ func (s *PWP5Session) SwitchCarrierWithPeerAck(newCarrier PWP5Carrier, peerAckBa
 		s.shaper.SetPassthrough(newCarrier.Name() == "hydra-16")
 	}
 	s.reliability.SetUnreliableCarrier(!newCarrier.IsReliableStream())
+	s.reliability.signalWake()
 	go s.runCarrierReader(newCarrier, gen)
 
 	now := time.Now()
@@ -1822,7 +1908,7 @@ func (s *PWP5Session) SwitchCarrierWithPeerAck(newCarrier PWP5Carrier, peerAckBa
 }
 
 func (s *PWP5Session) notifyCarrierErr(c PWP5Carrier, gen uint64, err error) {
-	if err == nil {
+	if err == nil || s.draining.Load() {
 		return
 	}
 	s.carrierMu.RLock()
@@ -1922,20 +2008,52 @@ func (s *PWP5Session) txLoop() {
 
 func (s *PWP5Session) maintenanceLoop() {
 	defer s.wg.Done()
-	ticker := time.NewTicker(20 * time.Millisecond)
-	defer ticker.Stop()
 
 	var lastGapMigrateAt time.Time
 	var lastGapContig uint64
 	gapMigrateCooldown := 5 * time.Second
 
+	timer := time.NewTimer(time.Hour)
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	defer timer.Stop()
+
 	for {
+		s.carrierMu.RLock()
+		c := s.carrier
+		s.carrierMu.RUnlock()
+
+		var timerC <-chan time.Time
+		if c != nil {
+			delay, needed := s.reliability.NextMaintenanceDelay(time.Now(), c.IsReliableStream())
+			if needed {
+				if delay <= 0 {
+					timer.Reset(1 * time.Millisecond)
+				} else {
+					timer.Reset(delay)
+				}
+				timerC = timer.C
+			}
+		}
+
 		select {
 		case <-s.ctx.Done():
 			return
-		case now := <-ticker.C:
+		case <-s.reliability.wakeCh:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			continue
+		case now := <-timerC:
 			s.carrierMu.RLock()
-			c := s.carrier
+			c = s.carrier
 			s.carrierMu.RUnlock()
 			if c == nil {
 				continue
@@ -1952,9 +2070,7 @@ func (s *PWP5Session) maintenanceLoop() {
 						_, _ = s.scheduler.tryEnqueueNonBlocking(ClassifyPWP5Frame(f, true, false), f)
 					}
 				}
-				// Self-heal missing S2C frames even against v3.0.0 servers without blocking or flooding:
-				// gate behind >=4.5s stalled gap, healthy TX queue, and exponential cooldown (5s->10s->20s->30s).
-				if !s.cfg.IsServer {
+				if !s.cfg.IsServer && !s.draining.Load() {
 					contig := s.reliability.RxContiguous()
 					if contig != lastGapContig {
 						lastGapContig = contig

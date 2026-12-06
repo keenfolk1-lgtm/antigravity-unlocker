@@ -542,6 +542,7 @@ type MuxManager struct {
 	cf16KBClamped             map[string]time.Time
 
 	wakeMu           sync.Mutex
+	wakeInFlight     atomic.Bool
 	lastWakeAt       time.Time
 	aiMigrateRunning atomic.Bool
 	stopCtx          context.Context
@@ -557,6 +558,7 @@ type MuxManager struct {
 
 	// PWP-5 carrier-independent session lifecycle & Live X-Ray event stream (v3.0).
 	eventBus             *XRayEventBus
+	netProfiles          *NetProfileStore
 	roleDialMu           sync.Mutex
 	roleDialInflight     map[string]*roleDialCall
 	pwp5DialMu           sync.Mutex
@@ -575,8 +577,32 @@ type MuxManager struct {
 	pwp5BulkLastUsedNano atomic.Int64
 	pwp5StreamPingGrace  time.Duration
 	pwp5UpgradeRunning   atomic.Bool
+	drainingPWP5         []*PWP5Session
+	retiredBytesUp       atomic.Uint64
+	retiredBytesDown     atomic.Uint64
+	lastRegionErr        atomic.Value
 	phantomNegMu         sync.Mutex
 	phantomNegCache      map[string]time.Time
+}
+
+// ErrRegionUnavailable indicates no healthy transport exists in the user's strict FailClosedRegion.
+var ErrRegionUnavailable = errors.New("preferred region unavailable")
+
+// RegionUnavailableError carries the failing region and available alternative country codes.
+type RegionUnavailableError struct {
+	Region       string
+	Alternatives []string
+}
+
+func (e *RegionUnavailableError) Error() string {
+	if len(e.Alternatives) > 0 {
+		return fmt.Sprintf("region %s unavailable (alternatives: %s)", e.Region, strings.Join(e.Alternatives, ", "))
+	}
+	return fmt.Sprintf("region %s unavailable", e.Region)
+}
+
+func (e *RegionUnavailableError) Is(target error) bool {
+	return target == ErrRegionUnavailable
 }
 
 // NodeProbeStatus reports cached status for /__pixelcore/telemetry and X-Ray.
@@ -615,9 +641,20 @@ func NewMuxManager(cfg *EngineConfig, resolver *DohResolver) *MuxManager {
 		stopCh:           make(chan struct{}),
 		allNodesFailedCh: make(chan struct{}),
 		eventBus:         NewXRayEventBus(128),
+		netProfiles:      NewNetProfileStore(""),
 	}
 	sel.SetTransportDeps(resolver, nil, false, &m.clockOffset)
-	m.netFP.Store(computeLocalInterfaceFingerprint())
+	fp := ComputeGatewayFingerprint()
+	if fp == "" || fp == "none" {
+		fp = computeLocalInterfaceFingerprint()
+	}
+	m.netFP.Store(fp)
+	m.lastRegionErr.Store("")
+	if m.resolver != nil && m.netProfiles != nil {
+		if ent, ok := m.netProfiles.Get(fp); ok && ent.BestDoHUpstream != "" {
+			m.resolver.SeedPreferredUpstream(ent.BestDoHUpstream)
+		}
+	}
 	if cfg != nil && strings.EqualFold(cfg.V2.UTLSProfile, "firefox") {
 		m.utlsProfile = "HelloFirefox_Auto"
 	}
@@ -676,17 +713,49 @@ func (m *MuxManager) getAutoTuner() *DPIAutoTuner {
 }
 
 func (m *MuxManager) currentNetFingerprint() string {
-	if v, ok := m.netFP.Load().(string); ok && v != "" {
+	if v, ok := m.netFP.Load().(string); ok && v != "" && v != "none" {
 		return v
 	}
-	fp := computeLocalInterfaceFingerprint()
+	fp := ComputeGatewayFingerprint()
+	if fp == "" || fp == "none" {
+		fp = computeLocalInterfaceFingerprint()
+	}
 	if fp != "" {
 		m.netFP.Store(fp)
 	}
 	return fp
 }
 
-// StartMonitors launches clock-jump + interface-change Instant Wake detector and standby warm loop.
+// LastRegionError returns the most recent FailClosedRegion error message, if any.
+func (m *MuxManager) LastRegionError() string {
+	if m == nil {
+		return ""
+	}
+	if v, ok := m.lastRegionErr.Load().(string); ok {
+		return v
+	}
+	return ""
+}
+
+// ClearNegativeCachesForNetFP drops negative caches for the active network fingerprint.
+func (m *MuxManager) ClearNegativeCachesForNetFP() {
+	if m == nil {
+		return
+	}
+	netFP := m.currentNetFingerprint()
+	m.clearPhantomNegCache()
+	clearHydra16AnycastPenalties()
+	m.mu.Lock()
+	if m.cf16KBClamped != nil {
+		delete(m.cf16KBClamped, netFP)
+	}
+	m.mu.Unlock()
+	if m.netProfiles != nil {
+		m.netProfiles.ClearNegativeHints(netFP)
+	}
+}
+
+// StartMonitors launches OS network-change watcher, clock-jump Instant Wake detector and standby warm loop.
 func (m *MuxManager) StartMonitors(onWake func(reason string, failoverMs int64)) {
 	m.mu.Lock()
 	m.onWakeCb = onWake
@@ -695,7 +764,7 @@ func (m *MuxManager) StartMonitors(onWake func(reason string, failoverMs int64))
 	go m.standbyMaintenanceLoop()
 }
 
-// Close shuts down background monitors, active sessions, and standby session.
+// Close shuts down background monitors, active sessions, draining sessions, and standby session.
 func (m *MuxManager) Close() {
 	m.stopOnce.Do(func() {
 		if m.stopCancel != nil {
@@ -704,6 +773,9 @@ func (m *MuxManager) Close() {
 		close(m.stopCh)
 	})
 	m.closePWP5Session()
+	if m.netProfiles != nil {
+		m.netProfiles.Close()
+	}
 	m.mu.Lock()
 	for r, s := range m.sessions {
 		if s != nil {
@@ -762,9 +834,12 @@ func (m *MuxManager) WarmConnect(ctx context.Context) error {
 
 	clamped16 := m.isNetwork16KBClamped(m.currentNetFingerprint())
 	if override == nil && m.shouldPreferPWP5Primary(cfg) {
-		allowHydra := clamped16 || !hasLegacyMuxConfigured(cfg)
+		allowHydra := clamped16 || !hasLegacyMuxConfigured(cfg) ||
+			strings.EqualFold(cfg.TransportProfile, "stealth") || strings.EqualFold(cfg.TransportProfile, "ip-bypass")
 		if _, _, p5Err := m.getOrConnectPWP5SessionWithMode(ctx, "ai", allowHydra); p5Err == nil {
 			return nil
+		} else if errors.Is(p5Err, ErrRegionUnavailable) || errors.Is(p5Err, ErrLicenseRejected) {
+			return p5Err
 		} else if allowHydra && clamped16 && !m.hasDirectNonCFNode() {
 			return p5Err
 		}
@@ -865,9 +940,12 @@ func (m *MuxManager) OpenStreamWithPayload(ctx context.Context, role, targetHost
 				return conn, nodeUsed, nil
 			}
 		} else if override == nil {
-			allowHydra := m.ActivePWP5SessionOnlyCheck() || clamped16 || !hasLegacyMuxConfigured(cfg)
-			if conn, nodeUsed, p5Err, handled := m.openPWP5StreamIfEnabled(ctx, role, targetHost, targetPort, initialData, allowHydra); handled && conn != nil {
-				return conn, nodeUsed, nil
+			allowHydra := m.ActivePWP5SessionOnlyCheck() || clamped16 || !hasLegacyMuxConfigured(cfg) ||
+				strings.EqualFold(cfg.TransportProfile, "stealth") || strings.EqualFold(cfg.TransportProfile, "ip-bypass")
+			if conn, nodeUsed, p5Err, handled := m.openPWP5StreamIfEnabled(ctx, role, targetHost, targetPort, initialData, allowHydra); handled {
+				return conn, nodeUsed, p5Err
+			} else if p5Err != nil && errors.Is(p5Err, ErrRegionUnavailable) {
+				return nil, nodeUsed, p5Err
 			} else if clamped16 && !m.hasDirectNonCFNode() {
 				if p5Err == nil {
 					p5Err = errors.New("hydra-16 stream unavailable on 16kb-clamped network")
@@ -1261,26 +1339,58 @@ func (m *MuxManager) hasLiveAISession() bool {
 
 // TriggerInstantWake closes stale sessions immediately, resets cached state, promotes/re-dials
 // fresh tunnel + standby so resume from sleep has zero hung sockets.
-// Serialized with wakeMu and deduplicated within a 2s window for simultaneous OS resume + clock jump signals.
+// Coalesced via wakeInFlight and deduplicated within a 2s window for simultaneous OS resume + clock jump signals.
 func (m *MuxManager) TriggerInstantWake(reason string) (failoverMs int64, err error) {
+	if m.isStopped() {
+		return 0, errors.New("mux manager closed")
+	}
+	if reason != "key_activated" && !m.wakeInFlight.CompareAndSwap(false, true) {
+		return 0, nil
+	}
+	if reason != "key_activated" {
+		defer m.wakeInFlight.Store(false)
+	}
+
 	m.wakeMu.Lock()
 	defer m.wakeMu.Unlock()
 
 	if m.isStopped() {
 		return 0, errors.New("mux manager closed")
 	}
-	if reason != "key_activated" && !m.lastWakeAt.IsZero() && time.Since(m.lastWakeAt) < 2*time.Second && m.hasLiveAISession() {
+	if reason != "key_activated" && !m.lastWakeAt.IsZero() && time.Since(m.lastWakeAt) < 2*time.Second {
 		return 0, nil
 	}
 
 	start := time.Now()
+	if reason == "power_resume" {
+		select {
+		case <-m.stopCh:
+			return 0, errors.New("mux manager closed")
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
+
+	prevFP, _ := m.netFP.Load().(string)
+	newFP := ComputeGatewayFingerprint()
+	if newFP == "" || newFP == "none" {
+		newFP = computeLocalInterfaceFingerprint()
+	}
+	if newFP != "" {
+		m.netFP.Store(newFP)
+	}
+	netChanged := prevFP != "" && newFP != "" && prevFP != newFP
+
 	m.connectGen.Add(1)
 	m.instantWakeCount.Add(1)
-	m.closePWP5Session()
+	clearHydra16AnycastPenalties()
+	if m.resolver != nil {
+		m.resolver.CloseIdleConnections()
+	}
 	ResetUTLSSessionCache("")
-	if reason == "key_activated" {
+	if reason == "key_activated" || netChanged {
 		m.clearPhantomNegCache()
 	}
+	m.closePWP5Session()
 	m.PublishXRayEvent(XRayEvent{
 		Kind:   "wake",
 		Detail: fmt.Sprintf("Instant Wake triggered (%s); refreshing carriers", reason),
@@ -1983,16 +2093,17 @@ func (m *MuxManager) selectCandidateNodesLocked(role string) []NodeConfig {
 		}
 	}
 	prefRegion := ""
+	failClosed := false
 	if m.cfg != nil {
 		prefRegion = m.cfg.PreferredRegion
+		failClosed = m.cfg.FailClosedRegion
 	}
 	if m.selector != nil {
-		if len(roleMatched) > 1 {
-			roleMatched = m.selector.RankCandidates(role, prefRegion, roleMatched)
-		}
-		if len(general) > 1 {
-			general = m.selector.RankCandidates(role, prefRegion, general)
-		}
+		roleMatched = m.selector.RankCandidatesStrict(role, prefRegion, failClosed, roleMatched)
+		general = m.selector.RankCandidatesStrict(role, prefRegion, failClosed, general)
+	} else if failClosed && prefRegion != "" && !strings.EqualFold(prefRegion, "auto") {
+		roleMatched = filterNodesByRegion(roleMatched, prefRegion)
+		general = filterNodesByRegion(general, prefRegion)
 	}
 	return append(roleMatched, general...)
 }
@@ -2907,7 +3018,10 @@ func (m *MuxManager) Snapshot() MuxManagerSnapshot {
 	m.pwp5Mu.Lock()
 	hydraAI := m.pwp5Hydra
 	hydraBulk := m.pwp5BulkHydra
+	draining := append([]*PWP5Session(nil), m.drainingPWP5...)
 	m.pwp5Mu.Unlock()
+	retiredUp := int64(m.retiredBytesUp.Load())
+	retiredDown := int64(m.retiredBytesDown.Load())
 	for _, hc := range []*Hydra16ClientCarrier{hydraAI, hydraBulk} {
 		if hc == nil {
 			continue
@@ -2954,6 +3068,17 @@ func (m *MuxManager) Snapshot() MuxManagerSnapshot {
 				snap.PingMs = rtt5.Milliseconds()
 			}
 		}
+		for _, ds := range draining {
+			if ds == nil {
+				continue
+			}
+			txD, rxD, _, _ := ds.Stats()
+			snap.MuxStreams += ds.ActiveStreamCount()
+			snap.BytesUp += int64(txD)
+			snap.BytesDown += int64(rxD)
+		}
+		snap.BytesUp += retiredUp
+		snap.BytesDown += retiredDown
 	} else if s := m.sessions["ai"]; s != nil && !s.IsClosed() {
 		snap.Connected = true
 		snap.Protocol = s.Protocol()
@@ -2995,48 +3120,54 @@ func (m *MuxManager) isInstantWakeEnabled() bool {
 }
 
 func (m *MuxManager) instantWakeWatchLoop() {
-	ticker := time.NewTicker(1 * time.Second)
+	netCh := make(chan struct{}, 1)
+	go func() {
+		_ = WatchNetworkChanges(m.stopCtx, func() {
+			select {
+			case netCh <- struct{}{}:
+			default:
+			}
+		})
+	}()
+
+	// Coarse 15s clock-jump detector replaces 1s net.Interfaces() polling at 15x lower idle overhead.
+	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
 
 	lastWall := time.Now()
-	lastIfFingerprint := computeLocalInterfaceFingerprint()
+	lastIfFingerprint := m.currentNetFingerprint()
 
 	for {
 		select {
 		case <-m.stopCh:
 			return
-		case now := <-ticker.C:
+		case <-netCh:
 			if !m.isInstantWakeEnabled() {
-				lastWall = now
-				if curFP := computeLocalInterfaceFingerprint(); curFP != "" {
-					lastIfFingerprint = curFP
-				}
 				continue
 			}
-
-			// Check clock jump (>8s between 1s ticks indicates OS sleep/hibernation resume)
-			delta := now.Sub(lastWall)
-			lastWall = now
-			if delta > 8*time.Second || delta < -8*time.Second {
-				fp := computeLocalInterfaceFingerprint()
-				m.netFP.Store(fp)
-				_, _ = m.TriggerInstantWake("clock_jump")
-				lastIfFingerprint = fp
-				continue
+			curFP := ComputeGatewayFingerprint()
+			if curFP == "" || curFP == "none" {
+				curFP = computeLocalInterfaceFingerprint()
 			}
-
-			// Check active interface IP changes
-			curFP := computeLocalInterfaceFingerprint()
 			if curFP != "" && lastIfFingerprint != "" && curFP != lastIfFingerprint {
 				m.netFP.Store(curFP)
 				lastIfFingerprint = curFP
 				_, _ = m.TriggerInstantWake("network_change")
+			} else if curFP != "" {
+				m.netFP.Store(curFP)
+				lastIfFingerprint = curFP
+			}
+		case now := <-ticker.C:
+			if !m.isInstantWakeEnabled() {
+				lastWall = now
 				continue
 			}
-			if curFP != "" {
-				m.netFP.Store(curFP)
+			delta := now.Sub(lastWall)
+			lastWall = now
+			if delta > 25*time.Second || delta < -10*time.Second {
+				_, _ = m.TriggerInstantWake("clock_jump")
+				lastIfFingerprint = m.currentNetFingerprint()
 			}
-			lastIfFingerprint = curFP
 		}
 	}
 }
@@ -3079,42 +3210,60 @@ func shouldClosePrimaryAfterPingFailure(sess *ClientMuxSession, activeRxGrace ti
 }
 
 func (m *MuxManager) checkPWP5SessionWatchdog(sess *PWP5Session, role string, isBulk bool, now time.Time) {
-	if m == nil || sess == nil || sess.Closed() || sess.ActiveStreamCount() == 0 {
+	if m == nil || sess == nil || sess.Closed() || sess.IsDraining() || sess.ActiveStreamCount() == 0 {
 		return
+	}
+	_, _, _, srtt := sess.Stats()
+	stallThresh := 6 * time.Second
+	if srtt > 0 {
+		if cand := 4*srtt + 3*time.Second; cand > stallThresh {
+			stallThresh = cand
+		}
+		if stallThresh > 12*time.Second {
+			stallThresh = 12 * time.Second
+		}
 	}
 	unackedAge := sess.OldestUnackedAge(now)
 	gapAge := sess.OutOfOrderGapAge(now)
-	if unackedAge > 12*time.Second || gapAge > 10*time.Second {
-		go m.migratePWP5SessionForSlot(sess, nil, role, isBulk, fmt.Errorf("proactive stall watchdog: unacked=%v gap=%v", unackedAge.Round(time.Second), gapAge.Round(time.Second)))
+	if unackedAge > stallThresh || gapAge > stallThresh {
+		go m.migratePWP5SessionForSlot(sess, nil, role, isBulk, fmt.Errorf("proactive stall watchdog: unacked=%v gap=%v thresh=%v", unackedAge.Round(time.Second), gapAge.Round(time.Second), stallThresh.Round(time.Second)))
 		return
 	}
 	if sess.IsReliableStream() {
 		_, _, lastRx, _ := sess.Stats()
-		if !lastRx.IsZero() && now.Sub(lastRx) > 20*time.Second {
+		if !lastRx.IsZero() && now.Sub(lastRx) > 25*time.Second {
 			if sess.TryBeginPingWatchdog() {
 				_ = sess.SendPing()
 				grace := m.pwp5StreamPingGrace
 				if grace <= 0 {
-					grace = 6 * time.Second
+					grace = 3 * time.Second
 				}
 				go func(s *PWP5Session, baselineRx time.Time, wait time.Duration) {
 					defer s.EndPingWatchdog()
-					timer := time.NewTimer(wait)
-					defer timer.Stop()
-					select {
-					case <-m.stopCh:
-						return
-					case <-s.Done():
-						return
-					case <-timer.C:
+					for probe := 0; probe < 2; probe++ {
+						if probe == 1 {
+							_ = s.SendPing()
+						}
+						timer := time.NewTimer(wait)
+						select {
+						case <-m.stopCh:
+							timer.Stop()
+							return
+						case <-s.Done():
+							timer.Stop()
+							return
+						case <-timer.C:
+							timer.Stop()
+						}
+						if s.Closed() || s.IsDraining() || s.ActiveStreamCount() == 0 || m.isStopped() {
+							return
+						}
+						_, _, curRx, _ := s.Stats()
+						if curRx.After(baselineRx) {
+							return
+						}
 					}
-					if s.Closed() || s.ActiveStreamCount() == 0 || m.isStopped() {
-						return
-					}
-					_, _, curRx, _ := s.Stats()
-					if !curRx.After(baselineRx) {
-						m.migratePWP5SessionForSlot(s, nil, role, isBulk, errors.New("stream carrier ping watchdog: no rx within 6s"))
-					}
+					m.migratePWP5SessionForSlot(s, nil, role, isBulk, errors.New("stream carrier ping watchdog: 2 missed ping probes"))
 				}(sess, lastRx, grace)
 			}
 			return

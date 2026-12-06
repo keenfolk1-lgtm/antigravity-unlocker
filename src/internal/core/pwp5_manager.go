@@ -550,6 +550,19 @@ func (m *MuxManager) ActivePWP5BulkSession() (*PWP5Session, string) {
 	return nil, ""
 }
 
+func (m *MuxManager) addRetiredSessionBytes(s *PWP5Session) {
+	if m == nil || s == nil {
+		return
+	}
+	tx, rx, _, _ := s.Stats()
+	if tx > 0 {
+		m.retiredBytesUp.Add(tx)
+	}
+	if rx > 0 {
+		m.retiredBytesDown.Add(rx)
+	}
+}
+
 func (m *MuxManager) closePWP5BulkSession() {
 	if m == nil {
 		return
@@ -562,6 +575,7 @@ func (m *MuxManager) closePWP5BulkSession() {
 	m.pwp5BulkOriginHost = ""
 	m.pwp5Mu.Unlock()
 	if sb != nil {
+		m.addRetiredSessionBytes(sb)
 		_ = sb.Close()
 	}
 }
@@ -581,13 +595,85 @@ func (m *MuxManager) closePWP5Session() {
 	m.pwp5BulkHydra = nil
 	m.pwp5BulkLabel = ""
 	m.pwp5BulkOriginHost = ""
+	draining := m.drainingPWP5
+	m.drainingPWP5 = nil
 	m.pwp5Mu.Unlock()
 	if s != nil {
+		m.addRetiredSessionBytes(s)
 		_ = s.Close()
 	}
 	if sb != nil {
+		m.addRetiredSessionBytes(sb)
 		_ = sb.Close()
 	}
+	for _, ds := range draining {
+		if ds != nil {
+			m.addRetiredSessionBytes(ds)
+			_ = ds.Close()
+		}
+	}
+}
+
+func (m *MuxManager) retireDrainingSession(oldSess *PWP5Session, hardCut bool) {
+	if m == nil || oldSess == nil {
+		return
+	}
+	oldSess.MarkDraining()
+	if hardCut || oldSess.ActiveStreamCount() == 0 {
+		m.addRetiredSessionBytes(oldSess)
+		_ = oldSess.Close()
+		return
+	}
+	if m.isStopped() {
+		m.addRetiredSessionBytes(oldSess)
+		_ = oldSess.Close()
+		return
+	}
+	m.pwp5Mu.Lock()
+	if m.isStopped() {
+		m.pwp5Mu.Unlock()
+		m.addRetiredSessionBytes(oldSess)
+		_ = oldSess.Close()
+		return
+	}
+	m.drainingPWP5 = append(m.drainingPWP5, oldSess)
+	m.pwp5Mu.Unlock()
+
+	go func() {
+		deadline := time.NewTimer(20 * time.Second)
+		poll := time.NewTicker(250 * time.Millisecond)
+		defer deadline.Stop()
+		defer poll.Stop()
+	waitLoop:
+		for {
+			if oldSess.ActiveStreamCount() == 0 || oldSess.Closed() {
+				break
+			}
+			select {
+			case <-m.stopCh:
+				break waitLoop
+			case <-oldSess.Done():
+				break waitLoop
+			case <-deadline.C:
+				break waitLoop
+			case <-poll.C:
+			}
+		}
+		removed := false
+		m.pwp5Mu.Lock()
+		for i, cand := range m.drainingPWP5 {
+			if cand == oldSess {
+				m.drainingPWP5 = append(m.drainingPWP5[:i], m.drainingPWP5[i+1:]...)
+				removed = true
+				break
+			}
+		}
+		m.pwp5Mu.Unlock()
+		if removed {
+			m.addRetiredSessionBytes(oldSess)
+			_ = oldSess.Close()
+		}
+	}()
 }
 
 func (m *MuxManager) openPWP5StreamIfEnabled(ctx context.Context, role, targetHost string, targetPort int, initialData []byte, allowHydra16 bool) (net.Conn, string, error, bool) {
@@ -604,7 +690,7 @@ func (m *MuxManager) openPWP5StreamIfEnabled(ctx context.Context, role, targetHo
 		!strings.HasSuffix(strings.ToLower(strings.TrimSpace(targetHost)), ".internal.pixel")
 	sess, label, err := m.getOrConnectPWP5SessionForSlot(ctx, role, allowHydra16, isBulk)
 	if err != nil || sess == nil {
-		if errors.Is(err, ErrLicenseRejected) {
+		if errors.Is(err, ErrLicenseRejected) || errors.Is(err, ErrRegionUnavailable) {
 			return nil, "", err, true
 		}
 		// Fall back cleanly to legacy PWP-4/PWP-3 servers when PWP-5 is unreachable.
@@ -612,6 +698,12 @@ func (m *MuxManager) openPWP5StreamIfEnabled(ctx context.Context, role, targetHo
 	}
 	if isBulk {
 		m.pwp5BulkLastUsedNano.Store(time.Now().UnixNano())
+	}
+	// 0-RTT idle pre-check: coalesce non-blocking Ping alongside SYN if reliable stream sat idle > 30s.
+	if sess.IsReliableStream() {
+		if _, _, lastRx, _ := sess.Stats(); !lastRx.IsZero() && time.Since(lastRx) > 30*time.Second {
+			_ = sess.SendPing()
+		}
 	}
 
 	var synData, remData []byte
@@ -660,19 +752,64 @@ func normalizeWireUUID(raw string) string {
 	return s
 }
 
-func orderV5TransportsByRegion(transports []V5TransportEntry, preferredRegion string) []V5TransportEntry {
+func filterNodesByRegion(candidates []NodeConfig, preferredRegion string) []NodeConfig {
 	pref := strings.TrimSpace(preferredRegion)
-	if len(transports) <= 1 || pref == "" || strings.EqualFold(pref, "auto") {
+	if pref == "" || strings.EqualFold(pref, "auto") {
+		return candidates
+	}
+	out := make([]NodeConfig, 0, len(candidates))
+	for _, n := range candidates {
+		if regionTokenMatch(n.Region, n.Name, pref) {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+func collectAvailableRegionCodes(cfg *EngineConfig) []string {
+	if cfg == nil {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var out []string
+	add := func(r string) {
+		up := strings.ToUpper(strings.TrimSpace(r))
+		if up == "" || up == "AUTO" || seen[up] {
+			return
+		}
+		seen[up] = true
+		out = append(out, up)
+	}
+	for _, vt := range cfg.V5Transports {
+		add(vt.Region)
+	}
+	for _, n := range cfg.Nodes {
+		add(n.Region)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func orderV5TransportsByRegion(transports []V5TransportEntry, preferredRegion string) []V5TransportEntry {
+	return orderV5TransportsByRegionStrict(transports, preferredRegion, false)
+}
+
+func orderV5TransportsByRegionStrict(transports []V5TransportEntry, preferredRegion string, failClosed bool) []V5TransportEntry {
+	pref := strings.TrimSpace(preferredRegion)
+	if pref == "" || strings.EqualFold(pref, "auto") {
 		return transports
 	}
 	matched := make([]V5TransportEntry, 0, len(transports))
 	rest := make([]V5TransportEntry, 0, len(transports))
 	for _, vt := range transports {
-		if strings.EqualFold(strings.TrimSpace(vt.Region), pref) || strings.Contains(strings.ToUpper(vt.ID), strings.ToUpper(pref)) {
+		if regionTokenMatch(vt.Region, vt.ID, pref) {
 			matched = append(matched, vt)
 		} else {
 			rest = append(rest, vt)
 		}
+	}
+	if failClosed {
+		return matched
 	}
 	return append(matched, rest...)
 }
@@ -682,23 +819,29 @@ func orderHydra16Candidates(candidates []NodeConfig) []NodeConfig {
 }
 
 func orderHydra16CandidatesForRegion(candidates []NodeConfig, preferredRegion string) []NodeConfig {
-	if len(candidates) <= 1 {
-		return candidates
-	}
+	return orderHydra16CandidatesForRegionStrict(candidates, preferredRegion, false)
+}
+
+func orderHydra16CandidatesForRegionStrict(candidates []NodeConfig, preferredRegion string, failClosed bool) []NodeConfig {
 	pref := strings.TrimSpace(preferredRegion)
 	hasPref := pref != "" && !strings.EqualFold(pref, "auto")
+	if len(candidates) <= 1 && (!failClosed || !hasPref) {
+		return candidates
+	}
 	regWithPath := make([]NodeConfig, 0, len(candidates))
 	regFallback := make([]NodeConfig, 0, len(candidates))
 	withPath := make([]NodeConfig, 0, len(candidates))
 	fallback := make([]NodeConfig, 0, len(candidates))
 	for _, n := range candidates {
-		isReg := hasPref && (strings.EqualFold(strings.TrimSpace(n.Region), pref) || strings.EqualFold(strings.TrimSpace(n.Name), pref))
+		isReg := hasPref && regionTokenMatch(n.Region, n.Name, pref)
 		hasPath := strings.TrimSpace(n.Hydra16) != ""
 		switch {
 		case isReg && hasPath:
 			regWithPath = append(regWithPath, n)
 		case isReg && n.PWP5:
 			regFallback = append(regFallback, n)
+		case failClosed && hasPref:
+			continue
 		case hasPath:
 			withPath = append(withPath, n)
 		case n.PWP5:
@@ -708,8 +851,10 @@ func orderHydra16CandidatesForRegion(candidates []NodeConfig, preferredRegion st
 	out := make([]NodeConfig, 0, len(regWithPath)+len(regFallback)+len(withPath)+len(fallback))
 	out = append(out, regWithPath...)
 	out = append(out, regFallback...)
-	out = append(out, withPath...)
-	out = append(out, fallback...)
+	if !failClosed || !hasPref {
+		out = append(out, withPath...)
+		out = append(out, fallback...)
+	}
 	return out
 }
 
@@ -976,6 +1121,65 @@ func (m *MuxManager) getOrConnectPWP5SessionForSlot(ctx context.Context, role st
 		return s, label, nil
 	}
 
+	p5, hydra, label, originHost, carrierName, err := m.dialFreshPWP5SessionForSlot(ctx, role, allowHydra16, isBulk)
+	if err != nil {
+		return nil, "", err
+	}
+	if m.isStopped() {
+		_ = p5.Close()
+		return nil, "", errors.New("mux manager closed")
+	}
+
+	m.pwp5Mu.Lock()
+	if isBulk {
+		m.pwp5BulkSess = p5
+		m.pwp5BulkHydra = hydra
+		m.pwp5BulkLabel = label
+		m.pwp5BulkOriginHost = originHost
+		m.pwp5BulkLastUsedNano.Store(time.Now().UnixNano())
+	} else {
+		m.pwp5Sess = p5
+		m.pwp5Hydra = hydra
+		m.pwp5Label = label
+		m.pwp5OriginHost = originHost
+	}
+	m.pwp5Mu.Unlock()
+
+	if p5.Closed() {
+		if !m.isStopped() {
+			go m.migratePWP5SessionForSlot(p5, nil, role, isBulk, errors.New("pwp5 session closed during pre-publish"))
+		}
+		return nil, "", errors.New("pwp5 session closed during connect")
+	}
+
+	if !isBulk {
+		m.mu.Lock()
+		m.activeProto = "PWP-5/" + carrierName
+		m.lastConnectErr = ""
+		m.mu.Unlock()
+	}
+
+	slotName := "ai"
+	if isBulk {
+		slotName = "bulk"
+	}
+	m.PublishXRayEvent(XRayEvent{
+		Kind:    "carrier",
+		Carrier: carrierName,
+		Node:    label,
+		Detail:  fmt.Sprintf("PWP-5 1-RTT (%s) connected via %s (session=%x)", slotName, carrierName, p5.SessionID()),
+	})
+	return p5, label, nil
+}
+
+func (m *MuxManager) dialFreshPWP5SessionForSlot(ctx context.Context, role string, allowHydra16 bool, isBulk bool) (
+	p5 *PWP5Session,
+	hydra *Hydra16ClientCarrier,
+	label string,
+	originHost string,
+	carrierName string,
+	err error,
+) {
 	m.mu.Lock()
 	cfg := m.cfg
 	rootCAs := m.rootCAs
@@ -983,7 +1187,21 @@ func (m *MuxManager) getOrConnectPWP5SessionForSlot(ctx context.Context, role st
 	candidates := m.selectCandidateNodesLocked(role)
 	m.mu.Unlock()
 	if !hasPWP5Configured(cfg) {
-		return nil, "", errors.New("pwp5 not configured")
+		return nil, nil, "", "", "", errors.New("pwp5 not configured")
+	}
+
+	pref := strings.TrimSpace(cfg.PreferredRegion)
+	strictRegion := cfg.FailClosedRegion && pref != "" && !strings.EqualFold(pref, "auto")
+	profile := strings.ToLower(strings.TrimSpace(cfg.TransportProfile))
+	if profile == "" {
+		profile = "auto"
+	}
+	v5Transports := orderV5TransportsByRegionStrict(cfg.V5Transports, cfg.PreferredRegion, strictRegion)
+	hydraCandidates := orderHydra16CandidatesForRegionStrict(candidates, cfg.PreferredRegion, strictRegion)
+	if strictRegion && len(v5Transports) == 0 && len(hydraCandidates) == 0 {
+		regErr := &RegionUnavailableError{Region: strings.ToUpper(pref), Alternatives: collectAvailableRegionCodes(cfg)}
+		m.lastRegionErr.Store(regErr.Error())
+		return nil, nil, "", "", "", regErr
 	}
 
 	uuid := normalizeWireUUID(cfg.ClientUUID)
@@ -999,6 +1217,18 @@ func (m *MuxManager) getOrConnectPWP5SessionForSlot(ctx context.Context, role st
 	}
 	dialCtrl := m.getDialControl()
 	netFP := m.currentNetFingerprint()
+	var pqHint *bool
+	if m.netProfiles != nil {
+		if ent, ok := m.netProfiles.Get(netFP); ok {
+			pqHint = ent.PQSupported
+			for epID, untilUnix := range ent.PhantomNegUntil {
+				if untilUnix > time.Now().Unix() && !m.isPhantomNegCached(netFP, epID) {
+					m.recordPhantomNegCache(netFP, epID)
+				}
+			}
+			_ = ent.PreferredCarrier
+		}
+	}
 	workers := 3
 	var sessRef atomic.Pointer[PWP5Session]
 	activeStreamsFn := func() int {
@@ -1015,10 +1245,8 @@ func (m *MuxManager) getOrConnectPWP5SessionForSlot(ctx context.Context, role st
 	}
 
 	var carrier PWP5Carrier
-	var hydra *Hydra16ClientCarrier
 	var respFields PWP5SessionRespFields
 	var shaperSpec string
-	var label string
 	var dialErr error
 	var preGateSession *PWP5Session
 	var gatePassed atomic.Bool
@@ -1052,7 +1280,7 @@ func (m *MuxManager) getOrConnectPWP5SessionForSlot(ctx context.Context, role st
 			},
 			OnCarrierErr: func(failedCarrier PWP5Carrier, cErr error) {
 				cur := sessRef.Load()
-				if !gatePassed.Load() || cur == nil || cur.Closed() || m.isStopped() {
+				if !gatePassed.Load() || cur == nil || cur.Closed() || cur.IsDraining() || m.isStopped() {
 					return
 				}
 				go m.migratePWP5SessionForSlot(cur, failedCarrier, role, sessIsBulk, cErr)
@@ -1060,106 +1288,144 @@ func (m *MuxManager) getOrConnectPWP5SessionForSlot(ctx context.Context, role st
 		}
 	}
 
-	// Priority 1: v5_transports[] Phantom-TLS entries (36KB-gated, 10m negative cache on failure).
-	var originHost string
 	extDesync := DetectExternalPacketDesyncTool() != ""
-	for _, vt := range orderV5TransportsByRegion(cfg.V5Transports, cfg.PreferredRegion) {
-		if !isPhantomTLSCarrier(vt.Carrier) || strings.TrimSpace(vt.Endpoint) == "" {
-			continue
-		}
-		if len(vt.Roles) > 0 && role != "" {
-			matched := false
-			for _, r := range vt.Roles {
-				if strings.EqualFold(strings.TrimSpace(r), role) {
-					matched = true
-					break
-				}
-			}
-			if !matched {
+	allowPhantom := profile == "auto"
+	preferCFOnly := profile == "ip-bypass"
+	if profile == "stealth" || profile == "ip-bypass" {
+		allowHydra16 = true
+	}
+
+	// Priority 1: v5_transports[] Phantom-TLS entries (36KB-gated, 10m negative cache on failure).
+	if allowPhantom {
+		for _, vt := range v5Transports {
+			if !isPhantomTLSCarrier(vt.Carrier) || strings.TrimSpace(vt.Endpoint) == "" {
 				continue
 			}
-		}
-		if m.isPhantomNegCached(netFP, vt.ID) {
-			continue
-		}
-		dCtx, cancel := context.WithTimeout(m.stopCtx, 4*time.Second)
-		res, err := DialPhantomTLS(dCtx, PhantomTLSClientConfig{
-			Address:            vt.Endpoint,
-			DonorSNI:           vt.SNI,
-			UTLSProfile:        utlsProf,
-			EnableSplit:        !extDesync,
-			DonorRootCAs:       rootCAs,
-			InsecureSkipVerify: insecure,
-			EdgeSecret:         edgeSecret,
-			ServerStaticPub:    decodeBase64Key32(vt.Pub),
-			UUID:               uuid,
-			HWID:               hwid,
-			DialControl:        dialCtrl,
-		})
-		cancel()
-		if err == nil && res != nil && res.Carrier != nil {
-			rf := PWP5SessionRespFields{
-				Status:        res.Status,
-				KeyType:       res.KeyType,
-				SessionID:     res.SessionID,
-				ResumeTicket:  res.ResumeTicket,
-				PaddingScheme: res.PaddingScheme,
-			}
-			lbl := "Phantom-TLS:" + vt.ID
-			labelVal.Store(lbl)
-			candSess := NewPWP5Session(m.stopCtx, res.Carrier, makeSessCfg(rf, res.PaddingScheme, false))
-			sessRef.Store(candSess)
-			skipProbe := false
-			if isBulk {
-				if aiSess, aiLabel := m.ActivePWP5Session(); aiSess != nil && aiLabel == lbl {
-					skipProbe = true
-				}
-			}
-			if !skipProbe {
-				if pErr := probePWP5Session36KB(m.stopCtx, candSess, 2500*time.Millisecond); pErr != nil {
-					sessRef.Store(nil)
-					_ = candSess.Close()
-					if m.stopCtx.Err() == nil && !errors.Is(pErr, context.Canceled) {
-						m.recordPhantomNegCache(netFP, vt.ID)
+			if len(vt.Roles) > 0 && role != "" {
+				matched := false
+				for _, r := range vt.Roles {
+					if strings.EqualFold(strings.TrimSpace(r), role) {
+						matched = true
+						break
 					}
-					m.PublishXRayEvent(XRayEvent{
-						Kind:    "tspu_16kb_fallback",
-						Carrier: "phantom-tls",
-						Node:    lbl,
-						Detail:  fmt.Sprintf("Phantom-TLS 36KB gate failed (%v); negative-cached 10m", pErr),
-					})
-					dialErr = pErr
+				}
+				if !matched {
 					continue
 				}
 			}
-			gatePassed.Store(true)
-			carrier = res.Carrier
-			respFields = rf
-			shaperSpec = res.PaddingScheme
-			label = lbl
-			originHost, _ = parseV5EndpointHostPort(vt.Endpoint)
-			preGateSession = candSess
-			break
-		}
-		if err != nil {
-			if errors.Is(err, ErrLicenseRejected) {
-				m.recordDialFailure(err)
-				return nil, "", err
+			if m.isPhantomNegCached(netFP, vt.ID) {
+				continue
 			}
-			dialErr = err
+			dCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+			res, dErr := DialPhantomTLS(dCtx, PhantomTLSClientConfig{
+				Address:            vt.Endpoint,
+				DonorSNI:           vt.SNI,
+				UTLSProfile:        utlsProf,
+				PreservePQ:         pqHint,
+				DPIProfile:         DPIProfile(cfg.V2.DPIProfile),
+				EnableSplit:        !extDesync,
+				DonorRootCAs:       rootCAs,
+				InsecureSkipVerify: insecure,
+				EdgeSecret:         edgeSecret,
+				ServerStaticPub:    decodeBase64Key32(vt.Pub),
+				UUID:               uuid,
+				HWID:               hwid,
+				DialControl:        dialCtrl,
+			})
+			cancel()
+			if dErr == nil && res != nil && res.Carrier != nil {
+				rf := PWP5SessionRespFields{
+					Status:        res.Status,
+					KeyType:       res.KeyType,
+					SessionID:     res.SessionID,
+					ResumeTicket:  res.ResumeTicket,
+					PaddingScheme: res.PaddingScheme,
+				}
+				lbl := "Phantom-TLS:" + vt.ID
+				labelVal.Store(lbl)
+				candSess := NewPWP5Session(m.stopCtx, res.Carrier, makeSessCfg(rf, res.PaddingScheme, false))
+				sessRef.Store(candSess)
+				skipProbe := false
+				if isBulk {
+					if aiSess, aiLabel := m.ActivePWP5Session(); aiSess != nil && aiLabel == lbl {
+						skipProbe = true
+					}
+				}
+				if !skipProbe {
+					if pErr := probePWP5Session36KB(ctx, candSess, 2500*time.Millisecond); pErr != nil {
+						sessRef.Store(nil)
+						_ = candSess.Close()
+						if m.stopCtx.Err() == nil && !errors.Is(pErr, context.Canceled) {
+							m.recordPhantomNegCache(netFP, vt.ID)
+							if m.netProfiles != nil {
+								m.netProfiles.RecordPhantomNeg(netFP, vt.ID, phantomNegCacheTTL)
+							}
+						}
+						m.PublishXRayEvent(XRayEvent{
+							Kind:    "tspu_16kb_fallback",
+							Carrier: "phantom-tls",
+							Node:    lbl,
+							Detail:  fmt.Sprintf("Phantom-TLS 36KB gate failed (%v); negative-cached 10m", pErr),
+						})
+						dialErr = pErr
+						continue
+					}
+				}
+				if m.netProfiles != nil {
+					pqVal := res.PreservePQ
+					m.netProfiles.Update(netFP, func(ent *NetProfileEntry) {
+						ent.PreferredCarrier = "phantom-tls"
+						ent.PQSupported = &pqVal
+					})
+				}
+				gatePassed.Store(true)
+				carrier = res.Carrier
+				respFields = rf
+				shaperSpec = res.PaddingScheme
+				label = lbl
+				originHost, _ = parseV5EndpointHostPort(vt.Endpoint)
+				preGateSession = candSess
+				break
+			}
+			if dErr != nil {
+				if errors.Is(dErr, ErrLicenseRejected) {
+					m.recordDialFailure(dErr)
+					return nil, nil, "", "", "", dErr
+				}
+				if m.stopCtx.Err() == nil && !errors.Is(dErr, context.Canceled) {
+					m.recordPhantomNegCache(netFP, vt.ID)
+					if m.netProfiles != nil {
+						m.netProfiles.RecordPhantomNeg(netFP, vt.ID, phantomNegCacheTTL)
+					}
+				}
+				dialErr = dErr
+			}
 		}
 	}
 
-	// Priority 2: Hydra-16 over Orange-Cloud / PWP-5 enabled node (activated on 16KB clamping or Hydra-only configs).
+	// Priority 2: Hydra-16 over Orange-Cloud / PWP-5 enabled node.
+	// In ip-bypass profile, prioritize Cloudflare Anycast (isWSHost) candidates first.
+	orderedHydra := hydraCandidates
+	if preferCFOnly && len(orderedHydra) > 1 {
+		var cfNodes, otherNodes []NodeConfig
+		for _, n := range orderedHydra {
+			if isWSHost(n) {
+				cfNodes = append(cfNodes, n)
+			} else {
+				otherNodes = append(otherNodes, n)
+			}
+		}
+		orderedHydra = append(cfNodes, otherNodes...)
+	}
 	if carrier == nil && allowHydra16 {
-		for _, n := range orderHydra16CandidatesForRegion(candidates, cfg.PreferredRegion) {
+		for _, n := range orderedHydra {
 			if (!n.PWP5 && strings.TrimSpace(n.Hydra16) == "") || n.Port == 25443 {
 				continue
 			}
 			dCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			syncPath, sni, sec, anycast, requirePin, port := m.buildHydra16NodeParams(dCtx, n, edgeSecret, cfg, rootCAs, insecure)
 			canaryFn := m.buildHydra16CanaryFn(n, port, sni, utlsProf, uuid, hwid, insecure, cfg.PinnedSPKI, rootCAs, anycast, isBulk)
-			res, err := DialHydra16(dCtx, Hydra16ClientConfig{
+			res, hErr := DialHydra16(dCtx, Hydra16ClientConfig{
 				SNI:                 sni,
 				AnycastIPs:          anycast,
 				SyncPath:            syncPath,
@@ -1168,7 +1434,7 @@ func (m *MuxManager) getOrConnectPWP5SessionForSlot(ctx context.Context, role st
 				EdgeSecret:          sec,
 				UTLSProfile:         utlsProf,
 				DPIProfile:          DPIProfile(cfg.V2.DPIProfile),
-				EnableSplit:         n.Frag,
+				EnableSplit:         n.Frag && !extDesync,
 				Pins:                cfg.PinnedSPKI,
 				RequirePin:          requirePin,
 				RootCAs:             rootCAs,
@@ -1182,7 +1448,7 @@ func (m *MuxManager) getOrConnectPWP5SessionForSlot(ctx context.Context, role st
 				HasRxGapFunc:        hasRxGapFn,
 			})
 			cancel()
-			if err == nil && res != nil && res.Carrier != nil {
+			if hErr == nil && res != nil && res.Carrier != nil {
 				carrier = res.Carrier
 				hydra = res.Carrier
 				respFields = PWP5SessionRespFields{
@@ -1195,22 +1461,34 @@ func (m *MuxManager) getOrConnectPWP5SessionForSlot(ctx context.Context, role st
 				shaperSpec = res.PaddingScheme
 				label = "Hydra-16:" + n.Name
 				originHost = strings.TrimSpace(n.Host)
+				if m.netProfiles != nil && profile == "auto" {
+					prefC := "hydra-16"
+					if isWSHost(n) {
+						prefC = "cf-hydra"
+					}
+					m.netProfiles.Update(netFP, func(ent *NetProfileEntry) {
+						ent.PreferredCarrier = prefC
+					})
+				}
 				break
 			}
-			if err != nil {
-				if errors.Is(err, ErrLicenseRejected) {
-					m.recordDialFailure(err)
-					return nil, "", err
+			if hErr != nil {
+				if errors.Is(hErr, ErrLicenseRejected) {
+					m.recordDialFailure(hErr)
+					return nil, nil, "", "", "", hErr
 				}
-				dialErr = err
+				dialErr = hErr
 			}
 		}
 	}
 
-	// Priority 3: Direct /api/v5/mux PWP-5 over TLS 1.3.
-	if carrier == nil && allowHydra16 {
+	// Priority 3: Direct /api/v5/mux PWP-5 over TLS 1.3 (skipped when hard-pinned to CF/Hydra profiles).
+	if carrier == nil && allowHydra16 && profile == "auto" {
 		for _, n := range candidates {
 			if !n.PWP5 || !n.Mux || isWSHost(n) || n.Port == 25443 {
+				continue
+			}
+			if strictRegion && !regionTokenMatch(n.Region, n.Name, pref) {
 				continue
 			}
 			port := n.Port
@@ -1226,11 +1504,14 @@ func (m *MuxManager) getOrConnectPWP5SessionForSlot(ctx context.Context, role st
 				sec = edgeSecret
 			}
 			hosts := m.resolveNodeHostIPs(ctx, n.Host)
+			if len(hosts) == 0 {
+				continue
+			}
 			addr := net.JoinHostPort(hosts[0], strconv.Itoa(port))
 			dCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			c, rf, _, _, err := DialPWP5DirectMux(dCtx, addr, sni, utlsProf, sec, uuid, hwid, [32]byte{}, DPIProfile(cfg.V2.DPIProfile), n.Frag, cfg.PinnedSPKI, false, rootCAs, insecure, dialCtrl)
+			c, rf, _, _, dErr := DialPWP5DirectMux(dCtx, addr, sni, utlsProf, sec, uuid, hwid, [32]byte{}, DPIProfile(cfg.V2.DPIProfile), n.Frag && !extDesync, cfg.PinnedSPKI, false, rootCAs, insecure, dialCtrl)
 			cancel()
-			if err == nil && c != nil {
+			if dErr == nil && c != nil {
 				carrier = c
 				respFields = rf
 				shaperSpec = rf.PaddingScheme
@@ -1238,65 +1519,38 @@ func (m *MuxManager) getOrConnectPWP5SessionForSlot(ctx context.Context, role st
 				originHost = strings.TrimSpace(n.Host)
 				break
 			}
-			if err != nil {
-				if errors.Is(err, ErrLicenseRejected) {
-					m.recordDialFailure(err)
-					return nil, "", err
+			if dErr != nil {
+				if errors.Is(dErr, ErrLicenseRejected) {
+					m.recordDialFailure(dErr)
+					return nil, nil, "", "", "", dErr
 				}
-				dialErr = err
+				dialErr = dErr
 			}
 		}
 	}
 
 	if carrier == nil {
+		if strictRegion {
+			regErr := &RegionUnavailableError{Region: strings.ToUpper(pref), Alternatives: collectAvailableRegionCodes(cfg)}
+			m.lastRegionErr.Store(regErr.Error())
+			return nil, nil, "", "", "", regErr
+		}
 		if dialErr == nil {
 			dialErr = errors.New("no pwp5 carrier succeeded")
 		}
-		return nil, "", dialErr
+		return nil, nil, "", "", "", dialErr
 	}
 
+	m.lastRegionErr.Store("")
 	labelVal.Store(label)
-	p5 := preGateSession
+	p5 = preGateSession
 	if p5 == nil {
 		gatePassed.Store(true)
 		p5 = NewPWP5Session(m.stopCtx, carrier, makeSessCfg(respFields, shaperSpec, carrier.Name() == "hydra-16"))
 		sessRef.Store(p5)
 	}
 	_ = p5.SendPing()
-
-	m.pwp5Mu.Lock()
-	if isBulk {
-		m.pwp5BulkSess = p5
-		m.pwp5BulkHydra = hydra
-		m.pwp5BulkLabel = label
-		m.pwp5BulkOriginHost = originHost
-		m.pwp5BulkLastUsedNano.Store(time.Now().UnixNano())
-	} else {
-		m.pwp5Sess = p5
-		m.pwp5Hydra = hydra
-		m.pwp5Label = label
-		m.pwp5OriginHost = originHost
-	}
-	m.pwp5Mu.Unlock()
-
-	if !isBulk {
-		m.mu.Lock()
-		m.activeProto = "PWP-5/" + carrier.Name()
-		m.lastConnectErr = ""
-		m.mu.Unlock()
-	}
-
-	slotName := "ai"
-	if isBulk {
-		slotName = "bulk"
-	}
-	m.PublishXRayEvent(XRayEvent{
-		Kind:    "carrier",
-		Carrier: carrier.Name(),
-		Node:    label,
-		Detail:  fmt.Sprintf("PWP-5 1-RTT (%s) connected via %s (session=%x)", slotName, carrier.Name(), respFields.SessionID),
-	})
-	return p5, label, nil
+	return p5, hydra, label, originHost, carrier.Name(), nil
 }
 
 func probePhantomTLS36KB(ctx context.Context, cfg PhantomTLSClientConfig) error {
@@ -1377,6 +1631,13 @@ func (m *MuxManager) TryUpgradeFromHydra16ToPhantomTLS() {
 	if cfg == nil || !hasPhantomTLSConfigured(cfg) {
 		return
 	}
+	profile := strings.ToLower(strings.TrimSpace(cfg.TransportProfile))
+	if profile == "stealth" || profile == "ip-bypass" {
+		return
+	}
+	m.pwp5Mu.Lock()
+	originHost := m.pwp5OriginHost
+	m.pwp5Mu.Unlock()
 
 	netFP := m.currentNetFingerprint()
 	uuid := normalizeWireUUID(cfg.ClientUUID)
@@ -1391,20 +1652,26 @@ func (m *MuxManager) TryUpgradeFromHydra16ToPhantomTLS() {
 	ackBase, sackMask := sess.AckState()
 	sid := sess.SessionID()
 
-	for _, vt := range orderV5TransportsByRegion(cfg.V5Transports, cfg.PreferredRegion) {
+	for _, vt := range orderV5TransportsByRegionStrict(cfg.V5Transports, cfg.PreferredRegion, cfg.FailClosedRegion) {
 		if !isPhantomTLSCarrier(vt.Carrier) || strings.TrimSpace(vt.Endpoint) == "" {
+			continue
+		}
+		vtHost, _ := parseV5EndpointHostPort(vt.Endpoint)
+		// ResumeTicket is origin-scoped; never send Node A's ticket to Node B.
+		if originHost != "" && !strings.EqualFold(vtHost, originHost) {
 			continue
 		}
 		if m.isPhantomNegCached(netFP, vt.ID) {
 			continue
 		}
-		if sess.Closed() || m.isStopped() || sess.ActiveCarrierName() != "hydra-16" {
+		if sess.Closed() || sess.IsDraining() || m.isStopped() || sess.ActiveCarrierName() != "hydra-16" {
 			return
 		}
 		ptCfg := PhantomTLSClientConfig{
 			Address:            vt.Endpoint,
 			DonorSNI:           vt.SNI,
 			UTLSProfile:        utlsProf,
+			DPIProfile:         DPIProfile(cfg.V2.DPIProfile),
 			EnableSplit:        !extDesync,
 			DonorRootCAs:       rootCAs,
 			InsecureSkipVerify: insecure,
@@ -1424,15 +1691,19 @@ func (m *MuxManager) TryUpgradeFromHydra16ToPhantomTLS() {
 		cancel()
 		if err == nil && res != nil && res.Carrier != nil {
 			if sErr := sess.SwitchCarrierWithPeerAck(res.Carrier, 0, 0, false); sErr == nil {
+				updated := false
 				m.pwp5Mu.Lock()
 				if m.pwp5Sess == sess {
 					m.pwp5Hydra = nil
 					m.pwp5Label = "Phantom-TLS:" + vt.ID
+					updated = true
 				}
 				m.pwp5Mu.Unlock()
-				m.mu.Lock()
-				m.activeProto = "PWP-5/phantom-tls"
-				m.mu.Unlock()
+				if updated {
+					m.mu.Lock()
+					m.activeProto = "PWP-5/phantom-tls"
+					m.mu.Unlock()
+				}
 				m.PublishXRayEvent(XRayEvent{
 					Kind:    "migration",
 					Carrier: "phantom-tls",
@@ -1451,7 +1722,7 @@ func (m *MuxManager) migratePWP5Session(sess *PWP5Session, failed PWP5Carrier, r
 }
 
 func (m *MuxManager) migratePWP5SessionForSlot(sess *PWP5Session, failed PWP5Carrier, role string, isBulk bool, cause error) {
-	if sess == nil || sess.Closed() || m.isStopped() {
+	if sess == nil || sess.Closed() || sess.IsDraining() || m.isStopped() {
 		return
 	}
 	migFlag := &m.pwp5Migrating
@@ -1468,12 +1739,14 @@ func (m *MuxManager) migratePWP5SessionForSlot(sess *PWP5Session, failed PWP5Car
 			return
 		}
 		m.pwp5Mu.Lock()
+		matched := false
 		if isBulk {
 			if m.pwp5BulkSess == target {
 				m.pwp5BulkSess = nil
 				m.pwp5BulkHydra = nil
 				m.pwp5BulkLabel = ""
 				m.pwp5BulkOriginHost = ""
+				matched = true
 			}
 		} else {
 			if m.pwp5Sess == target {
@@ -1481,12 +1754,20 @@ func (m *MuxManager) migratePWP5SessionForSlot(sess *PWP5Session, failed PWP5Car
 				m.pwp5Hydra = nil
 				m.pwp5Label = ""
 				m.pwp5OriginHost = ""
+				matched = true
 			}
 		}
 		m.pwp5Mu.Unlock()
+		if matched {
+			m.addRetiredSessionBytes(target)
+		}
 	}
 
 	m.pwp5Mu.Lock()
+	if (isBulk && m.pwp5BulkSess != sess) || (!isBulk && m.pwp5Sess != sess) {
+		m.pwp5Mu.Unlock()
+		return
+	}
 	failedLabel := m.pwp5Label
 	originHost := m.pwp5OriginHost
 	if isBulk {
@@ -1500,8 +1781,13 @@ func (m *MuxManager) migratePWP5SessionForSlot(sess *PWP5Session, failed PWP5Car
 	if failed != nil {
 		failedName = failed.Name()
 	}
-	if (failedName == "phantom-tls" || strings.HasPrefix(failedLabel, "Phantom-TLS:")) && strings.HasPrefix(failedLabel, "Phantom-TLS:") {
-		m.recordPhantomNegCache(netFP, strings.TrimPrefix(failedLabel, "Phantom-TLS:"))
+	// Never poison Phantom-TLS negative cache on watchdog heuristics alone (failed == nil).
+	if failed != nil && failedName == "phantom-tls" && strings.HasPrefix(failedLabel, "Phantom-TLS:") {
+		epID := strings.TrimPrefix(failedLabel, "Phantom-TLS:")
+		m.recordPhantomNegCache(netFP, epID)
+		if m.netProfiles != nil {
+			m.netProfiles.RecordPhantomNeg(netFP, epID, phantomNegCacheTTL)
+		}
 	}
 	m.PublishXRayEvent(XRayEvent{
 		Kind:    "carrier_err",
@@ -1519,9 +1805,16 @@ func (m *MuxManager) migratePWP5SessionForSlot(sess *PWP5Session, failed PWP5Car
 		candidates = m.selectCandidateNodesLocked(role)
 	}
 	m.mu.Unlock()
-	if cfg == nil || sess.Closed() {
+	if cfg == nil || sess.Closed() || sess.IsDraining() {
 		return
 	}
+
+	profile := strings.ToLower(strings.TrimSpace(cfg.TransportProfile))
+	if profile == "" {
+		profile = "auto"
+	}
+	pref := strings.TrimSpace(cfg.PreferredRegion)
+	strictRegion := cfg.FailClosedRegion && pref != "" && !strings.EqualFold(pref, "auto")
 
 	ticket := sess.ResumeTicket()
 	if len(ticket) != PWP5ResumeTicketWireLen {
@@ -1549,17 +1842,29 @@ func (m *MuxManager) migratePWP5SessionForSlot(sess *PWP5Session, failed PWP5Car
 		if newCarrier == nil {
 			return false
 		}
+		if sess.Closed() || sess.IsDraining() {
+			_ = newCarrier.Close()
+			return false
+		}
 		if sErr := sess.SwitchCarrierWithPeerAck(newCarrier, 0, 0, false); sErr == nil {
+			_ = sess.SendPing()
+			updatedActive := false
 			m.pwp5Mu.Lock()
 			if isBulk {
-				m.pwp5BulkHydra = hydraCarrier
-				m.pwp5BulkLabel = newLabel
+				if m.pwp5BulkSess == sess {
+					m.pwp5BulkHydra = hydraCarrier
+					m.pwp5BulkLabel = newLabel
+					updatedActive = true
+				}
 			} else {
-				m.pwp5Hydra = hydraCarrier
-				m.pwp5Label = newLabel
+				if m.pwp5Sess == sess {
+					m.pwp5Hydra = hydraCarrier
+					m.pwp5Label = newLabel
+					updatedActive = true
+				}
 			}
 			m.pwp5Mu.Unlock()
-			if !isBulk {
+			if updatedActive && !isBulk {
 				m.mu.Lock()
 				m.activeProto = protoName
 				m.mu.Unlock()
@@ -1579,6 +1884,7 @@ func (m *MuxManager) migratePWP5SessionForSlot(sess *PWP5Session, failed PWP5Car
 			Address:            vt.Endpoint,
 			DonorSNI:           vt.SNI,
 			UTLSProfile:        utlsProf,
+			DPIProfile:         DPIProfile(cfg.V2.DPIProfile),
 			EnableSplit:        !extDesync,
 			DonorRootCAs:       rootCAs,
 			InsecureSkipVerify: insecure,
@@ -1588,18 +1894,24 @@ func (m *MuxManager) migratePWP5SessionForSlot(sess *PWP5Session, failed PWP5Car
 			HWID:               hwid,
 			DialControl:        dialCtrl,
 		}
-		if pErr := probePhantomTLS36KB(roundCtx, ptCfg); pErr != nil {
-			m.recordPhantomNegCache(netFP, vt.ID)
-			return false
-		}
+		// Single-Conn Speculative Resume (removes double 36KB+Resume dial latency during recovery).
 		res, err := DialPhantomTLSResume(roundCtx, ptCfg, sid, ackBase, sackMask, ticket)
 		if err == nil && res != nil && res.Carrier != nil {
 			return switchToCarrier(res.Carrier, nil, "Phantom-TLS:"+vt.ID, "PWP-5/phantom-tls")
+		}
+		if err != nil && !errors.Is(err, context.Canceled) && roundCtx.Err() == nil {
+			m.recordPhantomNegCache(netFP, vt.ID)
+			if m.netProfiles != nil {
+				m.netProfiles.RecordPhantomNeg(netFP, vt.ID, phantomNegCacheTTL)
+			}
 		}
 		return false
 	}
 
 	tryDirectMuxNode := func(roundCtx context.Context, n NodeConfig) bool {
+		if strings.TrimSpace(n.Host) == "" {
+			return false
+		}
 		port := n.Port
 		if port <= 0 {
 			port = 443
@@ -1613,13 +1925,13 @@ func (m *MuxManager) migratePWP5SessionForSlot(sess *PWP5Session, failed PWP5Car
 			sec = edgeSecret
 		}
 		hosts := m.resolveNodeHostIPs(roundCtx, n.Host)
+		if len(hosts) == 0 {
+			return false
+		}
 		addr := net.JoinHostPort(hosts[0], strconv.Itoa(port))
 		isDomain := net.ParseIP(strings.TrimSpace(n.Host)) == nil
 		reqPin := len(cfg.PinnedSPKI) > 0 && !insecure && rootCAs == nil && !isDomain
-		if pErr := probePWP5DirectMux36KB(roundCtx, addr, sni, utlsProf, sec, uuid, hwid, DPIProfile(cfg.V2.DPIProfile), n.Frag, cfg.PinnedSPKI, reqPin, rootCAs, insecure, dialCtrl); pErr != nil {
-			return false
-		}
-		c, _, _, _, err := DialPWP5DirectMuxResume(roundCtx, addr, sni, utlsProf, sec, uuid, hwid, [32]byte{}, DPIProfile(cfg.V2.DPIProfile), n.Frag, cfg.PinnedSPKI, reqPin, rootCAs, insecure, dialCtrl, sid, ackBase, sackMask, ticket)
+		c, _, _, _, err := DialPWP5DirectMuxResume(roundCtx, addr, sni, utlsProf, sec, uuid, hwid, [32]byte{}, DPIProfile(cfg.V2.DPIProfile), n.Frag && !extDesync, cfg.PinnedSPKI, reqPin, rootCAs, insecure, dialCtrl, sid, ackBase, sackMask, ticket)
 		if err == nil && c != nil {
 			return switchToCarrier(c, nil, "PWP5-Mux:"+n.Name, "PWP-5/pwp5-mux")
 		}
@@ -1638,7 +1950,7 @@ func (m *MuxManager) migratePWP5SessionForSlot(sess *PWP5Session, failed PWP5Car
 			EdgeSecret:          sec,
 			UTLSProfile:         utlsProf,
 			DPIProfile:          DPIProfile(cfg.V2.DPIProfile),
-			EnableSplit:         n.Frag,
+			EnableSplit:         n.Frag && !extDesync,
 			Pins:                cfg.PinnedSPKI,
 			RequirePin:          requirePin,
 			RootCAs:             rootCAs,
@@ -1657,9 +1969,13 @@ func (m *MuxManager) migratePWP5SessionForSlot(sess *PWP5Session, failed PWP5Car
 		return false
 	}
 
-	orderedHydra := orderHydra16CandidatesForRegion(candidates, cfg.PreferredRegion)
+	orderedHydra := orderHydra16CandidatesForRegionStrict(candidates, cfg.PreferredRegion, strictRegion)
+	orderedV5 := orderV5TransportsByRegionStrict(cfg.V5Transports, cfg.PreferredRegion, strictRegion)
 	var directMuxNodes, directHydraNodes, cfHydraNodes []NodeConfig
 	for _, n := range candidates {
+		if strings.TrimSpace(n.Host) == "" {
+			continue
+		}
 		if !isWSHost(n) && n.PWP5 && n.Mux && n.Port != 25443 {
 			if originHost == "" || strings.EqualFold(strings.TrimSpace(n.Host), originHost) {
 				directMuxNodes = append(directMuxNodes, n)
@@ -1671,82 +1987,93 @@ func (m *MuxManager) migratePWP5SessionForSlot(sess *PWP5Session, failed PWP5Car
 			continue
 		}
 		if isWSHost(n) {
-			cfHydraNodes = append(cfHydraNodes, n)
+			// Only send ResumeTicket to CF if CF points to same origin or no origin filter applies.
+			if originHost == "" || strings.EqualFold(strings.TrimSpace(n.Host), originHost) {
+				cfHydraNodes = append(cfHydraNodes, n)
+			}
 		} else if originHost == "" || strings.EqualFold(strings.TrimSpace(n.Host), originHost) {
 			directHydraNodes = append(directHydraNodes, n)
 		}
 	}
 
-	hasAnyCandidate := hasPhantomTLSConfigured(cfg) || len(directMuxNodes) > 0 || len(directHydraNodes) > 0 || len(cfHydraNodes) > 0
-	for round := 0; round < 1; round++ {
+	hasAnyCandidate := (profile == "auto" && hasPhantomTLSConfigured(cfg)) || len(directMuxNodes) > 0 || len(directHydraNodes) > 0 || len(cfHydraNodes) > 0
+	for round := 0; round < 2; round++ {
 		if round > 0 {
 			if !hasAnyCandidate {
 				break
 			}
-			pause := time.Duration(round) * time.Second
+			pause := time.Duration(round) * 600 * time.Millisecond
 			select {
 			case <-m.stopCh:
+				return
+			case <-sess.Done():
 				return
 			case <-time.After(pause):
 			}
 		}
-		if sess.Closed() || m.isStopped() {
+		if sess.Closed() || sess.IsDraining() || m.isStopped() {
 			return
 		}
-		roundCtx, roundCancel := context.WithTimeout(m.stopCtx, 8*time.Second)
+		roundCtx, roundCancel := context.WithTimeout(m.stopCtx, 6*time.Second)
 
 		var deferredFailed []func() bool
 
-		// Tier 1: Non-penalized 36KB-gated Phantom-TLS.
-		for _, vt := range orderV5TransportsByRegion(cfg.V5Transports, cfg.PreferredRegion) {
-			if !isPhantomTLSCarrier(vt.Carrier) || strings.TrimSpace(vt.Endpoint) == "" {
-				continue
-			}
-			vtHost, _ := parseV5EndpointHostPort(vt.Endpoint)
-			if originHost != "" && !strings.EqualFold(vtHost, originHost) {
-				continue
-			}
-			lbl := "Phantom-TLS:" + vt.ID
-			if failedLabel != "" && lbl == failedLabel {
-				vtCopy := vt
-				deferredFailed = append(deferredFailed, func() bool { return tryPhantomVT(roundCtx, vtCopy) })
-				continue
-			}
-			if tryPhantomVT(roundCtx, vt) {
-				roundCancel()
-				return
-			}
-		}
-
-		// Tier 2: Direct PWP5DirectMux (36KB-gated).
-		for _, n := range directMuxNodes {
-			lbl := "PWP5-Mux:" + n.Name
-			if failedLabel != "" && lbl == failedLabel {
-				nCopy := n
-				deferredFailed = append(deferredFailed, func() bool { return tryDirectMuxNode(roundCtx, nCopy) })
-				continue
-			}
-			if tryDirectMuxNode(roundCtx, n) {
-				roundCancel()
-				return
+		// Tier 1: Non-penalized Phantom-TLS (only in Auto profile).
+		if profile == "auto" {
+			for _, vt := range orderedV5 {
+				if !isPhantomTLSCarrier(vt.Carrier) || strings.TrimSpace(vt.Endpoint) == "" {
+					continue
+				}
+				vtHost, _ := parseV5EndpointHostPort(vt.Endpoint)
+				if originHost != "" && !strings.EqualFold(vtHost, originHost) {
+					continue
+				}
+				lbl := "Phantom-TLS:" + vt.ID
+				if failedLabel != "" && lbl == failedLabel {
+					vtCopy := vt
+					deferredFailed = append(deferredFailed, func() bool { return tryPhantomVT(roundCtx, vtCopy) })
+					continue
+				}
+				if tryPhantomVT(roundCtx, vt) {
+					roundCancel()
+					return
+				}
 			}
 		}
 
-		// Tier 3: Direct Hydra-16 (DoH-resolved, skip port 25443).
-		for _, n := range directHydraNodes {
-			lbl := "Hydra-16:" + n.Name
-			if failedLabel != "" && lbl == failedLabel {
-				nCopy := n
-				deferredFailed = append(deferredFailed, func() bool { return tryHydraNode(roundCtx, nCopy) })
-				continue
-			}
-			if tryHydraNode(roundCtx, n) {
-				roundCancel()
-				return
+		// Tier 2: Direct PWP5DirectMux (Auto only).
+		if profile == "auto" {
+			for _, n := range directMuxNodes {
+				lbl := "PWP5-Mux:" + n.Name
+				if failedLabel != "" && lbl == failedLabel {
+					nCopy := n
+					deferredFailed = append(deferredFailed, func() bool { return tryDirectMuxNode(roundCtx, nCopy) })
+					continue
+				}
+				if tryDirectMuxNode(roundCtx, n) {
+					roundCancel()
+					return
+				}
 			}
 		}
 
-		// Tier 4: Hydra-16:Cloudflare-CDN-WS LAST.
+		// Tier 3: Direct Hydra-16 (DoH-resolved).
+		if profile != "ip-bypass" {
+			for _, n := range directHydraNodes {
+				lbl := "Hydra-16:" + n.Name
+				if failedLabel != "" && lbl == failedLabel {
+					nCopy := n
+					deferredFailed = append(deferredFailed, func() bool { return tryHydraNode(roundCtx, nCopy) })
+					continue
+				}
+				if tryHydraNode(roundCtx, n) {
+					roundCancel()
+					return
+				}
+			}
+		}
+
+		// Tier 4: CF Hydra-16 (first when ip-bypass, last otherwise).
 		for _, n := range cfHydraNodes {
 			lbl := "Hydra-16:" + n.Name
 			if failedLabel != "" && lbl == failedLabel {
@@ -1774,6 +2101,325 @@ func (m *MuxManager) migratePWP5SessionForSlot(sess *PWP5Session, failed PWP5Car
 	// All resume attempts failed: drop orphaned client handle cleanly so next OpenStream reconnects.
 	_ = sess.Close()
 	clearSlotIfSame(sess)
+}
+
+// SwitchRegion cleanly switches active exit region using Make-Before-Break draining (default)
+// or Hard Cut (for OAuth / 403). When failClosed is true and target region is unreachable,
+// existing wrong-region sessions are torn down and ErrRegionUnavailable is returned.
+func (m *MuxManager) SwitchRegion(ctx context.Context, region string, failClosed bool, hardCut bool) error {
+	if m == nil || m.isStopped() {
+		return errors.New("mux manager closed")
+	}
+	norm := strings.TrimSpace(region)
+	if norm == "" {
+		norm = "auto"
+	}
+
+	m.mu.Lock()
+	var cfgCopy *EngineConfig
+	if m.cfg != nil {
+		cfgCopy = m.cfg.Clone()
+		cfgCopy.PreferredRegion = norm
+		cfgCopy.FailClosedRegion = failClosed
+		m.cfg = cfgCopy
+	}
+	m.mu.Unlock()
+
+	aiSess, aiLabel := m.ActivePWP5Session()
+	if aiSess == nil {
+		m.pwp5Mu.Lock()
+		oldBulk := m.pwp5BulkSess
+		if oldBulk != nil {
+			m.pwp5BulkSess = nil
+			m.pwp5BulkHydra = nil
+			m.pwp5BulkLabel = ""
+			m.pwp5BulkOriginHost = ""
+		}
+		m.pwp5Mu.Unlock()
+		if oldBulk != nil {
+			m.retireDrainingSession(oldBulk, hardCut)
+		}
+		return nil
+	}
+	if !strings.EqualFold(norm, "auto") && regionTokenMatch("", aiLabel, norm) && !hardCut {
+		return nil
+	}
+
+	m.pwp5DialMu.Lock()
+	defer m.pwp5DialMu.Unlock()
+
+	dialCtx := ctx
+	if dialCtx == nil {
+		dialCtx = m.stopCtx
+	}
+	var cancel context.CancelFunc
+	if _, hasDL := dialCtx.Deadline(); !hasDL {
+		dialCtx, cancel = context.WithTimeout(dialCtx, 5*time.Second)
+		defer cancel()
+	}
+
+	newSess, newHydra, newLabel, newOrigin, newCarrierName, err := m.dialFreshPWP5SessionForSlot(dialCtx, "ai", true, false)
+	if err != nil {
+		if failClosed {
+			m.closePWP5Session()
+			m.mu.Lock()
+			for r, s := range m.sessions {
+				if s != nil {
+					_ = s.Close()
+				}
+				delete(m.sessions, r)
+			}
+			if m.standby != nil {
+				_ = m.standby.Close()
+				m.standby = nil
+			}
+			m.lastPingSess = nil
+			m.lastPingMs = 0
+			m.mu.Unlock()
+			if m.mediaPool != nil {
+				m.mediaPool.CloseAll()
+			}
+		}
+		return err
+	}
+	if m.isStopped() {
+		_ = newSess.Close()
+		return errors.New("mux manager closed")
+	}
+
+	m.pwp5Mu.Lock()
+	oldSess := m.pwp5Sess
+	oldBulk := m.pwp5BulkSess
+	m.pwp5Sess = newSess
+	m.pwp5Hydra = newHydra
+	m.pwp5Label = newLabel
+	m.pwp5OriginHost = newOrigin
+	m.pwp5BulkSess = nil
+	m.pwp5BulkHydra = nil
+	m.pwp5BulkLabel = ""
+	m.pwp5BulkOriginHost = ""
+	m.pwp5Mu.Unlock()
+
+	m.mu.Lock()
+	m.activeProto = "PWP-5/" + newCarrierName
+	m.lastConnectErr = ""
+	m.mu.Unlock()
+
+	m.retireDrainingSession(oldSess, hardCut)
+	m.retireDrainingSession(oldBulk, hardCut)
+
+	m.PublishXRayEvent(XRayEvent{
+		Kind:    "migration",
+		Carrier: newCarrierName,
+		Node:    newLabel,
+		Detail:  fmt.Sprintf("Region switched to %s (%s, hardCut=%v)", norm, newLabel, hardCut),
+	})
+	return nil
+}
+
+// SwitchTransportProfile applies auto/stealth/ip-bypass live without restarting LocalProxy, WinINet, TUN, or DoH.
+func (m *MuxManager) SwitchTransportProfile(ctx context.Context, profile string, dpiProfile DPIProfile) error {
+	if m == nil || m.isStopped() {
+		return errors.New("mux manager closed")
+	}
+	norm := strings.ToLower(strings.TrimSpace(profile))
+	if norm == "" {
+		norm = "auto"
+	}
+
+	m.mu.Lock()
+	var cfg *EngineConfig
+	if m.cfg != nil {
+		cfg = m.cfg.Clone()
+		cfg.TransportProfile = norm
+		cfg.V2.DPIProfile = int(dpiProfile)
+		m.cfg = cfg
+	}
+	rootCAs := m.rootCAs
+	insecure := m.insecureTest
+	candidates := m.selectCandidateNodesLocked("ai")
+	m.mu.Unlock()
+
+	m.pwp5DialMu.Lock()
+	defer m.pwp5DialMu.Unlock()
+
+	sess, _ := m.ActivePWP5Session()
+	if sess == nil || cfg == nil {
+		return nil
+	}
+
+	dialCtx := ctx
+	if dialCtx == nil {
+		dialCtx = m.stopCtx
+	}
+	var cancel context.CancelFunc
+	if _, hasDL := dialCtx.Deadline(); !hasDL {
+		dialCtx, cancel = context.WithTimeout(dialCtx, 6*time.Second)
+		defer cancel()
+	}
+
+	m.pwp5Mu.Lock()
+	originHost := m.pwp5OriginHost
+	m.pwp5Mu.Unlock()
+
+	ticket := sess.ResumeTicket()
+	ackBase, sackMask := sess.AckState()
+	sid := sess.SessionID()
+	uuid := normalizeWireUUID(cfg.ClientUUID)
+	hwid := sess.HWID()
+	edgeSecret := resolvePWP5EdgeSecret(cfg)
+	utlsProf := "chrome"
+	if cfg.V2.UTLSProfile != "" {
+		utlsProf = cfg.V2.UTLSProfile
+	}
+	dialCtrl := m.getDialControl()
+	extDesync := DetectExternalPacketDesyncTool() != ""
+	netFP := m.currentNetFingerprint()
+	var pqHint *bool
+	if m.netProfiles != nil {
+		if ent, ok := m.netProfiles.Get(netFP); ok {
+			pqHint = ent.PQSupported
+		}
+	}
+
+	tryHotSwap := func(newCarrier PWP5Carrier, hc *Hydra16ClientCarrier, newLabel, protoName string) bool {
+		m.pwp5Mu.Lock()
+		canSwap := m.pwp5Sess == sess && !sess.Closed() && !sess.IsDraining()
+		m.pwp5Mu.Unlock()
+		if !canSwap {
+			_ = newCarrier.Close()
+			return false
+		}
+		if sErr := sess.SwitchCarrierWithPeerAck(newCarrier, 0, 0, false); sErr != nil {
+			_ = newCarrier.Close()
+			return false
+		}
+		var oldBulk *PWP5Session
+		updated := false
+		m.pwp5Mu.Lock()
+		if m.pwp5Sess == sess && !sess.Closed() && !sess.IsDraining() {
+			m.pwp5Hydra = hc
+			m.pwp5Label = newLabel
+			oldBulk = m.pwp5BulkSess
+			m.pwp5BulkSess = nil
+			m.pwp5BulkHydra = nil
+			m.pwp5BulkLabel = ""
+			m.pwp5BulkOriginHost = ""
+			updated = true
+		}
+		m.pwp5Mu.Unlock()
+		if updated {
+			m.mu.Lock()
+			m.activeProto = protoName
+			m.mu.Unlock()
+			if oldBulk != nil {
+				m.retireDrainingSession(oldBulk, false)
+			}
+			return true
+		}
+		return false
+	}
+
+	// Try true 0-drop same-origin carrier hot-swap first when switching to stealth (same origin) or auto (same origin).
+	if len(ticket) == PWP5ResumeTicketWireLen && originHost != "" {
+		if norm == "stealth" {
+			for _, n := range orderHydra16CandidatesForRegionStrict(candidates, cfg.PreferredRegion, cfg.FailClosedRegion) {
+				if isWSHost(n) || !strings.EqualFold(strings.TrimSpace(n.Host), originHost) {
+					continue
+				}
+				syncPath, sni, sec, anycast, requirePin, port := m.buildHydra16NodeParams(dialCtx, n, edgeSecret, cfg, rootCAs, insecure)
+				canaryFn := m.buildHydra16CanaryFn(n, port, sni, utlsProf, uuid, hwid, insecure, cfg.PinnedSPKI, rootCAs, anycast, false)
+				res, err := DialHydra16Resume(dialCtx, Hydra16ClientConfig{
+					SNI:                 sni,
+					AnycastIPs:          anycast,
+					SyncPath:            syncPath,
+					UUID:                uuid,
+					HWID:                hwid,
+					EdgeSecret:          sec,
+					UTLSProfile:         utlsProf,
+					DPIProfile:          dpiProfile,
+					EnableSplit:         n.Frag && !extDesync,
+					Pins:                cfg.PinnedSPKI,
+					RequirePin:          requirePin,
+					RootCAs:             rootCAs,
+					InsecureTestOnly:    insecure,
+					Workers:             3,
+					CanaryInterval:      3 * time.Minute,
+					CanaryProbeFunc:     canaryFn,
+					DialControl:         dialCtrl,
+					DialControlProvider: m.getDialControl,
+					ActiveStreamsFunc:   sess.ActiveStreamCount,
+					HasRxGapFunc:        func() bool { return sess.RxOutOfOrderLen() > 0 },
+				}, sid, ackBase, sackMask, ticket)
+				if err == nil && res != nil && res.Carrier != nil {
+					if tryHotSwap(res.Carrier, res.Carrier, "Hydra-16:"+n.Name, "PWP-5/hydra-16") {
+						return nil
+					}
+				}
+			}
+		} else if norm == "auto" {
+			for _, vt := range orderV5TransportsByRegionStrict(cfg.V5Transports, cfg.PreferredRegion, cfg.FailClosedRegion) {
+				vtHost, _ := parseV5EndpointHostPort(vt.Endpoint)
+				if !isPhantomTLSCarrier(vt.Carrier) || !strings.EqualFold(vtHost, originHost) {
+					continue
+				}
+				if m.isPhantomNegCached(netFP, vt.ID) {
+					continue
+				}
+				ptCfg := PhantomTLSClientConfig{
+					Address:            vt.Endpoint,
+					DonorSNI:           vt.SNI,
+					UTLSProfile:        utlsProf,
+					PreservePQ:         pqHint,
+					DPIProfile:         dpiProfile,
+					EnableSplit:        !extDesync,
+					DonorRootCAs:       rootCAs,
+					InsecureSkipVerify: insecure,
+					EdgeSecret:         edgeSecret,
+					ServerStaticPub:    decodeBase64Key32(vt.Pub),
+					UUID:               uuid,
+					HWID:               hwid,
+					DialControl:        dialCtrl,
+				}
+				res, err := DialPhantomTLSResume(dialCtx, ptCfg, sid, ackBase, sackMask, ticket)
+				if err == nil && res != nil && res.Carrier != nil {
+					if tryHotSwap(res.Carrier, nil, "Phantom-TLS:"+vt.ID, "PWP-5/phantom-tls") {
+						return nil
+					}
+				}
+			}
+		}
+	}
+
+	// Cross-origin profile change (e.g. direct -> CF ip-bypass) or resume refusal: Make-Before-Break session swap.
+	newSess, newHydra, newLabel, newOrigin, newCarrierName, err := m.dialFreshPWP5SessionForSlot(dialCtx, "ai", true, false)
+	if err != nil {
+		return err
+	}
+	if m.isStopped() {
+		_ = newSess.Close()
+		return errors.New("mux manager closed")
+	}
+	m.pwp5Mu.Lock()
+	oldSess := m.pwp5Sess
+	oldBulk := m.pwp5BulkSess
+	m.pwp5Sess = newSess
+	m.pwp5Hydra = newHydra
+	m.pwp5Label = newLabel
+	m.pwp5OriginHost = newOrigin
+	m.pwp5BulkSess = nil
+	m.pwp5BulkHydra = nil
+	m.pwp5BulkLabel = ""
+	m.pwp5BulkOriginHost = ""
+	m.pwp5Mu.Unlock()
+
+	m.mu.Lock()
+	m.activeProto = "PWP-5/" + newCarrierName
+	m.mu.Unlock()
+
+	m.retireDrainingSession(oldSess, false)
+	m.retireDrainingSession(oldBulk, false)
+	return nil
 }
 
 // PWP5DiagSnapshot holds the live Diagnostics 2.0 telemetry payload exposed as "pwp5_diag".

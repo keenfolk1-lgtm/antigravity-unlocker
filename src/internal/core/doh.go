@@ -113,6 +113,39 @@ func (r *DohResolver) currentDialControl() func(network, address string, c sysca
 	return fn
 }
 
+// SeedPreferredUpstream moves the matching DoH endpoint to preferredIdx (if found).
+func (r *DohResolver) SeedPreferredUpstream(nameOrURL string) {
+	if r == nil {
+		return
+	}
+	target := strings.ToLower(strings.TrimSpace(nameOrURL))
+	if target == "" {
+		return
+	}
+	for i, ep := range r.endpoints {
+		if strings.EqualFold(ep.ServerName, target) || strings.Contains(strings.ToLower(ep.URL), target) {
+			r.preferredIdx.Store(int32(i))
+			r.activeUpstream.Store(ep.ServerName)
+			return
+		}
+	}
+}
+
+// PreferredUpstream returns the currently active DoH upstream label, if known.
+func (r *DohResolver) PreferredUpstream() string {
+	if r == nil {
+		return ""
+	}
+	if v, ok := r.activeUpstream.Load().(string); ok && strings.TrimSpace(v) != "" {
+		return v
+	}
+	idx := int(r.preferredIdx.Load())
+	if idx >= 0 && idx < len(r.endpoints) {
+		return r.endpoints[idx].ServerName
+	}
+	return ""
+}
+
 // CloseIdleConnections drops pooled DoH transport sockets (e.g. after TUN toggle).
 func (r *DohResolver) CloseIdleConnections() {
 	if r != nil && r.httpClient != nil {
@@ -176,13 +209,16 @@ func NewDohResolver(endpoints []DohEndpoint, tlsConfig *tls.Config) *DohResolver
 				}
 				return d.DialContext(dctx, network, addr)
 			}
+			extDesync := DetectExternalPacketDesyncTool() != ""
+			sessCache := GetOrCreateUTLSSessionCache("doh:" + strings.ToLower(sni))
 			res, err := DialUTLS(dctx, UTLSDialOptions{
 				Address:        addr,
 				SNI:            sni,
 				Profile:        "chrome",
 				DPIProfile:     DPIProfileTlsRecordSplit,
-				EnableSplit:    true,
+				EnableSplit:    !extDesync,
 				ForceHTTP1ALPN: true,
+				SessionCache:   sessCache,
 				ConnectTimeout: 2000 * time.Millisecond,
 				DialControl:    ctrl,
 			})
@@ -196,8 +232,9 @@ func NewDohResolver(endpoints []DohEndpoint, tlsConfig *tls.Config) *DohResolver
 					SNI:            sni,
 					Profile:        "chrome",
 					DPIProfile:     DPIProfileComboMultiRecord,
-					EnableSplit:    true,
+					EnableSplit:    !extDesync,
 					ForceHTTP1ALPN: true,
+					SessionCache:   sessCache,
 					ConnectTimeout: 2000 * time.Millisecond,
 					DialControl:    ctrl,
 				})

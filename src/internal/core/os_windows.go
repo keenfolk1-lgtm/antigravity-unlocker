@@ -3,13 +3,17 @@
 package core
 
 import (
+	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,9 +29,13 @@ var (
 	modIphlpapi                = syscall.NewLazyDLL("iphlpapi.dll")
 	procGetExtendedTcpTable    = modIphlpapi.NewProc("GetExtendedTcpTable")
 	procGetExtendedUdpTable    = modIphlpapi.NewProc("GetExtendedUdpTable")
+	procNotifyAddrChange       = modIphlpapi.NewProc("NotifyAddrChange")
+	procNotifyRouteChange      = modIphlpapi.NewProc("NotifyRouteChange")
+	procCancelIPChangeNotify   = modIphlpapi.NewProc("CancelIPChangeNotify")
 	modKernel32                = syscall.NewLazyDLL("kernel32.dll")
 	procOpenProcess            = modKernel32.NewProc("OpenProcess")
 	procQueryFullProcessImageW = modKernel32.NewProc("QueryFullProcessImageNameW")
+	procGetSystemPowerStatus   = modKernel32.NewProc("GetSystemPowerStatus")
 	modWininet                 = syscall.NewLazyDLL("wininet.dll")
 	procInternetSetOptionW     = modWininet.NewProc("InternetSetOptionW")
 	modUser32                  = syscall.NewLazyDLL("user32.dll")
@@ -39,6 +47,7 @@ const (
 	tcpTableOwnerPidAll     = 5
 	udpTableOwnerPid        = 1
 	processQueryLimitedInfo = 0x1000
+	mibTcpStateListen       = 2
 	mibTcpStateSynSent      = 3
 	mibTcpStateEstablished  = 5
 
@@ -141,8 +150,6 @@ func (b *osWininetBackend) WriteSettings(proxyEnable uint32, proxyServer string,
 			dwOption: internetPerConnProxyServer,
 			value:    uintptr(unsafe.Pointer(srvUTF16)),
 		})
-	} else {
-		flags |= proxyTypeAutoDetect
 	}
 	opts = append([]internetPerConnectionOptionW{{
 		dwOption: internetPerConnFlags,
@@ -242,6 +249,8 @@ func ListActiveTCPSockets() []SocketProcessInfo {
 			uintptr(tcpTableOwnerPidAll),
 			0,
 		)
+		runtime.KeepAlive(buf)
+		runtime.KeepAlive(&size)
 		if r1 == 0 {
 			break
 		}
@@ -317,6 +326,8 @@ func ListActiveUDPSockets() []SocketProcessInfo {
 			uintptr(udpTableOwnerPid),
 			0,
 		)
+		runtime.KeepAlive(buf)
+		runtime.KeepAlive(&size)
 		if r1 == 0 {
 			break
 		}
@@ -736,4 +747,379 @@ func ResignPatchedBinary(tmpPath string) error {
 // IsProcessElevated reports whether the current Windows process token has Administrator elevation.
 func IsProcessElevated() bool {
 	return windows.GetCurrentProcessToken().IsElevated()
+}
+
+// SetWindowsAutostart registers or removes PixelTunnel_v4 in HKCU\...\Run.
+// Registers with "--tray --connect" so Windows login starts silently in the tray and connects automatically.
+func SetWindowsAutostart(enabled bool, exePath string) error {
+	if os.Getenv("PIXEL_TEST_LOCAL_SANDBOX") == "1" {
+		return nil
+	}
+	k, _, err := registry.CreateKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Run`, registry.SET_VALUE)
+	if err != nil {
+		return err
+	}
+	defer k.Close()
+	if !enabled {
+		if delErr := k.DeleteValue("PixelTunnel_v4"); delErr != nil && !errors.Is(delErr, registry.ErrNotExist) {
+			return delErr
+		}
+		return nil
+	}
+	cleaned := strings.TrimSpace(exePath)
+	if cleaned == "" {
+		return errors.New("empty executable path")
+	}
+	return k.SetStringValue("PixelTunnel_v4", `"`+cleaned+`" --tray --connect`)
+}
+
+// FindTCPPortOwner resolves the PID and executable basename listening on a local IPv4 TCP port.
+// Kept separate from ListActiveTCPSockets so active connection lookups never match LISTEN sockets.
+func FindTCPPortOwner(port int) (uint32, string) {
+	if port <= 0 {
+		return 0, ""
+	}
+	var size uint32 = 32 * 1024
+	buf := make([]byte, size)
+	for attempt := 0; attempt < 3; attempt++ {
+		r1, _, _ := procGetExtendedTcpTable.Call(
+			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(unsafe.Pointer(&size)),
+			0,
+			uintptr(afInet),
+			uintptr(tcpTableOwnerPidAll),
+			0,
+		)
+		runtime.KeepAlive(buf)
+		runtime.KeepAlive(&size)
+		runtime.KeepAlive(buf)
+		if r1 == 0 {
+			break
+		}
+		if r1 == 122 {
+			if size > 16*1024*1024 {
+				return 0, ""
+			}
+			buf = make([]byte, size+4096)
+			continue
+		}
+		return 0, ""
+	}
+	if len(buf) < 4 {
+		return 0, ""
+	}
+	count := int(binary.LittleEndian.Uint32(buf[0:4]))
+	const rowSize = 24
+	if 4+count*rowSize > len(buf) {
+		count = (len(buf) - 4) / rowSize
+	}
+	for i := 0; i < count; i++ {
+		row := buf[4+i*rowSize : 4+(i+1)*rowSize]
+		state := binary.LittleEndian.Uint32(row[0:4])
+		if state != mibTcpStateListen {
+			continue
+		}
+		localPort := int(binary.BigEndian.Uint16(row[8:10]))
+		if localPort != port {
+			continue
+		}
+		pid := binary.LittleEndian.Uint32(row[20:24])
+		return pid, lookupWindowsProcessName(pid)
+	}
+	return 0, ""
+}
+
+type systemPowerStatus struct {
+	ACLineStatus        byte
+	BatteryFlag         byte
+	BatteryLifePercent  byte
+	SystemStatusFlag    byte
+	BatteryLifeTime     uint32
+	BatteryFullLifeTime uint32
+}
+
+// IsOnBatteryPower reports whether Windows is running on battery or has Battery Saver enabled.
+// Unknown ACLineStatus (255) is treated as AC power.
+func IsOnBatteryPower() bool {
+	var s systemPowerStatus
+	r1, _, _ := procGetSystemPowerStatus.Call(uintptr(unsafe.Pointer(&s)))
+	runtime.KeepAlive(&s)
+	if r1 == 0 {
+		return false
+	}
+	if s.SystemStatusFlag == 1 {
+		return true
+	}
+	return s.ACLineStatus == 0
+}
+
+// ComputeGatewayFingerprint hashes the primary physical interface LUID, default gateway IP,
+// and IPv4 prefix so distinct Wi-Fi/tethering networks sharing 192.168.1.x are distinguished.
+func ComputeGatewayFingerprint() string {
+	var parts []string
+	if ifIdx, ifLuid, gwIP, err := detectPrimaryPhysicalNIC(); err == nil {
+		parts = append(parts, fmt.Sprintf("luid=%x|gw=%s", ifLuid, gwIP.String()))
+		if iface, ierr := net.InterfaceByIndex(int(ifIdx)); ierr == nil && iface != nil {
+			if addrs, aerr := iface.Addrs(); aerr == nil {
+				var cidrs []string
+				for _, a := range addrs {
+					if ipNet, ok := a.(*net.IPNet); ok && ipNet.IP != nil {
+						if v4 := ipNet.IP.To4(); v4 != nil && !v4.IsLoopback() {
+							cidrs = append(cidrs, v4.String())
+						}
+					}
+				}
+				sort.Strings(cidrs)
+				parts = append(parts, "ips="+strings.Join(cidrs, ","))
+			}
+		}
+	}
+	if len(parts) == 0 {
+		if ifaces, err := net.Interfaces(); err == nil {
+			for _, iface := range ifaces {
+				if (iface.Flags&net.FlagUp) == 0 || (iface.Flags&net.FlagLoopback) != 0 {
+					continue
+				}
+				addrs, _ := iface.Addrs()
+				for _, a := range addrs {
+					if ipNet, ok := a.(*net.IPNet); ok && ipNet.IP != nil && ipNet.IP.To4() != nil {
+						parts = append(parts, iface.Name+"="+ipNet.IP.To4().String())
+					}
+				}
+			}
+			sort.Strings(parts)
+		}
+	}
+	if len(parts) == 0 {
+		return "none"
+	}
+	sum := sha256.Sum256([]byte(strings.Join(parts, "|")))
+	return hex.EncodeToString(sum[:8])
+}
+
+// WatchNetworkChanges monitors Windows IP address and routing table transitions using
+// overlapped NotifyAddrChange + NotifyRouteChange events (zero C callbacks) and invokes
+// onChange with a 400ms debounce until ctx is canceled.
+//
+// Per MSDN NotifyAddrChange/NotifyRouteChange docs ("Do not close this handle"), the
+// file handle output parameter is owned internally by iphlpapi.dll and must NOT be
+// passed to CloseHandle; pending async notifications are released via CancelIPChangeNotify.
+func WatchNetworkChanges(ctx context.Context, onChange func()) error {
+	if ctx == nil || onChange == nil || os.Getenv("PIXEL_TEST_LOCAL_SANDBOX") == "1" {
+		return nil
+	}
+	if procNotifyAddrChange.Find() != nil || procNotifyRouteChange.Find() != nil || procCancelIPChangeNotify.Find() != nil {
+		return errors.New("iphlpapi change notifications unavailable")
+	}
+
+	addrEv, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = windows.CloseHandle(addrEv) }()
+
+	routeEv, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = windows.CloseHandle(routeEv) }()
+
+	stopEv, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = windows.CloseHandle(stopEv) }()
+
+	addrHandle := new(windows.Handle)
+	routeHandle := new(windows.Handle)
+	addrOvl := &windows.Overlapped{HEvent: addrEv}
+	routeOvl := &windows.Overlapped{HEvent: routeEv}
+
+	// Pin overlapped structs and output handle slots across async Win32 kernel IRPs.
+	var pinner runtime.Pinner
+	pinner.Pin(addrHandle)
+	pinner.Pin(routeHandle)
+	pinner.Pin(addrOvl)
+	pinner.Pin(routeOvl)
+	defer pinner.Unpin()
+
+	var addrArmed, routeArmed bool
+	defer func() {
+		if addrArmed {
+			_, _, _ = procCancelIPChangeNotify.Call(uintptr(unsafe.Pointer(addrOvl)))
+		}
+		if routeArmed {
+			_, _, _ = procCancelIPChangeNotify.Call(uintptr(unsafe.Pointer(routeOvl)))
+		}
+		runtime.KeepAlive(addrHandle)
+		runtime.KeepAlive(routeHandle)
+		runtime.KeepAlive(addrOvl)
+		runtime.KeepAlive(routeOvl)
+	}()
+
+	armNotify := func(proc *syscall.LazyProc, h *windows.Handle, ovl *windows.Overlapped, ev windows.Handle) (armed bool, immediate bool, ok bool) {
+		_ = windows.ResetEvent(ev)
+		*ovl = windows.Overlapped{HEvent: ev}
+		r1, _, _ := proc.Call(uintptr(unsafe.Pointer(h)), uintptr(unsafe.Pointer(ovl)))
+		switch r1 {
+		case uintptr(windows.ERROR_IO_PENDING):
+			return true, false, true
+		case 0:
+			// Synchronous completion; prevent WaitForMultipleObjects spin.
+			_ = windows.ResetEvent(ev)
+			return false, true, true
+		default:
+			return false, false, false
+		}
+	}
+
+	var addrImmediate, routeImmediate, ok bool
+	addrArmed, addrImmediate, ok = armNotify(procNotifyAddrChange, addrHandle, addrOvl, addrEv)
+	if !ok {
+		return errors.New("failed to arm Windows IP address watcher")
+	}
+	routeArmed, routeImmediate, ok = armNotify(procNotifyRouteChange, routeHandle, routeOvl, routeEv)
+	if !ok {
+		return errors.New("failed to arm Windows IP route watcher")
+	}
+
+	rawCh := make(chan struct{}, 1)
+	stopWatcher := make(chan struct{})
+	var watchWG sync.WaitGroup
+
+	watchWG.Add(1)
+	go func() {
+		defer watchWG.Done()
+		select {
+		case <-ctx.Done():
+			_ = windows.SetEvent(stopEv)
+		case <-stopWatcher:
+		}
+	}()
+
+	watchWG.Add(1)
+	go func() {
+		defer watchWG.Done()
+		var timer *time.Timer
+		var timerC <-chan time.Time
+		for {
+			select {
+			case <-ctx.Done():
+				if timer != nil {
+					timer.Stop()
+				}
+				return
+			case <-stopWatcher:
+				if timer != nil {
+					timer.Stop()
+				}
+				return
+			case <-rawCh:
+				if timer == nil {
+					timer = time.NewTimer(400 * time.Millisecond)
+					timerC = timer.C
+				} else {
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					timer.Reset(400 * time.Millisecond)
+				}
+			case <-timerC:
+				timerC = nil
+				timer = nil
+				onChange()
+			}
+		}
+	}()
+
+	const maxArmFailures = 5
+	rearmWithBackoff := func(proc *syscall.LazyProc, h *windows.Handle, ovl *windows.Overlapped, ev windows.Handle, alreadyTried bool) (bool, error) {
+		backoff := 100 * time.Millisecond
+		for attempt := 0; attempt < maxArmFailures; attempt++ {
+			if attempt > 0 || alreadyTried {
+				t := time.NewTimer(backoff)
+				select {
+				case <-ctx.Done():
+					t.Stop()
+					return false, nil
+				case <-stopWatcher:
+					t.Stop()
+					return false, nil
+				case <-t.C:
+				}
+				if backoff < 3200*time.Millisecond {
+					backoff *= 2
+				}
+			}
+			armed, immediate, armOK := armNotify(proc, h, ovl, ev)
+			if armed {
+				return true, nil
+			}
+			if immediate {
+				select {
+				case rawCh <- struct{}{}:
+				default:
+				}
+			}
+			_ = armOK
+			alreadyTried = true
+		}
+		return false, errors.New("failed to re-arm Windows IP change watcher after bounded backoff")
+	}
+
+	var loopErr error
+	if addrImmediate {
+		var rErr error
+		addrArmed, rErr = rearmWithBackoff(procNotifyAddrChange, addrHandle, addrOvl, addrEv, true)
+		if rErr != nil {
+			loopErr = rErr
+		}
+	}
+	if loopErr == nil && routeImmediate {
+		var rErr error
+		routeArmed, rErr = rearmWithBackoff(procNotifyRouteChange, routeHandle, routeOvl, routeEv, true)
+		if rErr != nil {
+			loopErr = rErr
+		}
+	}
+
+	handles := []windows.Handle{stopEv, addrEv, routeEv}
+	for loopErr == nil {
+		waitRes, werr := windows.WaitForMultipleObjects(handles, false, windows.INFINITE)
+		if ctx.Err() != nil || werr != nil || waitRes == windows.WAIT_OBJECT_0 || waitRes == windows.WAIT_FAILED {
+			break
+		}
+		if waitRes == windows.WAIT_OBJECT_0+1 {
+			addrArmed = false
+			select {
+			case rawCh <- struct{}{}:
+			default:
+			}
+			var rErr error
+			addrArmed, rErr = rearmWithBackoff(procNotifyAddrChange, addrHandle, addrOvl, addrEv, false)
+			if rErr != nil {
+				loopErr = rErr
+				break
+			}
+		} else if waitRes == windows.WAIT_OBJECT_0+2 {
+			routeArmed = false
+			select {
+			case rawCh <- struct{}{}:
+			default:
+			}
+			var rErr error
+			routeArmed, rErr = rearmWithBackoff(procNotifyRouteChange, routeHandle, routeOvl, routeEv, false)
+			if rErr != nil {
+				loopErr = rErr
+				break
+			}
+		}
+	}
+
+	close(stopWatcher)
+	watchWG.Wait()
+	return loopErr
 }

@@ -40,10 +40,10 @@ const (
 )
 
 var pixelTunnelAdapterGUID = windows.GUID{
-	Data1: 0x7E9A3B12,
+	Data1: 0x7E9A3B14,
 	Data2: 0x4F51,
 	Data3: 0x4C8A,
-	Data4: [8]byte{0x9B, 0x0D, 0x2E, 0x1A, 0x4C, 0x8D, 0x6F, 0x01},
+	Data4: [8]byte{0x9B, 0x0D, 0x2E, 0x1A, 0x4C, 0x8D, 0x6F, 0x04},
 }
 
 var (
@@ -65,6 +65,7 @@ type wintunBindings struct {
 	createAdapter      *windows.LazyProc
 	openAdapter        *windows.LazyProc
 	closeAdapter       *windows.LazyProc
+	deleteDriver       *windows.LazyProc
 	getAdapterLUID     *windows.LazyProc
 	startSession       *windows.LazyProc
 	endSession         *windows.LazyProc
@@ -101,9 +102,11 @@ type TUNController struct {
 	processor  *TUNPacketProcessor
 	routes     []windows.MibIpForwardRow2
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	ctx       context.Context
+	cancel    context.CancelFunc
+	rxWG      *sync.WaitGroup
+	relayWG   *sync.WaitGroup
+	oauthGate oauthNotifyGate
 }
 
 // NewTUNController constructs a TUNController in disabled/stopped state.
@@ -256,6 +259,7 @@ func (c *TUNController) Start() error {
 
 	var luid uint64
 	_, _, _ = wt.getAdapterLUID.Call(adapter, uintptr(unsafe.Pointer(&luid)))
+	runtime.KeepAlive(&luid)
 	if luid == 0 {
 		c.cleanupFailedStartLocked()
 		err := errors.New("failed to obtain Wintun adapter LUID")
@@ -311,7 +315,9 @@ func (c *TUNController) Start() error {
 	}
 	c.tcpRelayLn = relayLn
 
-	c.ctx, c.cancel = context.WithCancel(context.Background())
+	runCtx, cancel := context.WithCancel(context.Background())
+	c.ctx = runCtx
+	c.cancel = cancel
 	proc := NewTUNPacketProcessor(c.opts, net.ParseIP(TUNAdapterIPStr), relayPort, c.writeWintunPacket)
 	proc.SetRelayHandlesTCPRadar(true)
 	c.statusMu.Lock()
@@ -352,9 +358,14 @@ func (c *TUNController) Start() error {
 	readWaitRaw, _, _ := wt.getReadWaitEvent.Call(sess)
 	readWait := windows.Handle(readWaitRaw)
 
-	c.wg.Add(2)
-	go c.wintunRXLoop(sess, readWait)
-	go c.relayAcceptLoop(relayLn)
+	rxWG := &sync.WaitGroup{}
+	relayWG := &sync.WaitGroup{}
+	c.rxWG = rxWG
+	c.relayWG = relayWG
+	rxWG.Add(1)
+	go c.wintunRXLoop(sess, readWait, stopEv, proc, rxWG)
+	relayWG.Add(1)
+	go c.relayAcceptLoop(runCtx, relayLn, proc, relayWG)
 
 	c.setStatus(true, true, "active", "")
 	return nil
@@ -374,6 +385,16 @@ func (c *TUNController) cleanupFailedStartLocked() {
 }
 
 func (c *TUNController) teardownLocked() {
+	// (a) Remove installed split-default and /32 bypass routes FIRST so normal
+	// internet connectivity returns immediately even before goroutines drain.
+	for i := len(c.routes) - 1; i >= 0; i-- {
+		row := c.routes[i]
+		_, _, _ = procDeleteIpForwardEntry2.Call(uintptr(unsafe.Pointer(&row)))
+		runtime.KeepAlive(&row)
+	}
+	c.routes = nil
+
+	// (b) Stop accepting new work, cancel active relay connections, and wake RX loop.
 	c.active.Store(false)
 	c.enabled.Store(false)
 	c.physIfIndex.Store(0)
@@ -382,6 +403,7 @@ func (c *TUNController) teardownLocked() {
 		c.cancel()
 		c.cancel = nil
 	}
+	c.ctx = nil
 	if c.tcpRelayLn != nil {
 		_ = c.tcpRelayLn.Close()
 		c.tcpRelayLn = nil
@@ -390,14 +412,33 @@ func (c *TUNController) teardownLocked() {
 		_ = windows.SetEvent(c.stopEvent)
 	}
 
-	c.wg.Wait()
-
-	for i := len(c.routes) - 1; i >= 0; i-- {
-		row := c.routes[i]
-		_, _, _ = procDeleteIpForwardEntry2.Call(uintptr(unsafe.Pointer(&row)))
+	// (c) Wait unboundedly for wintunRXLoop to exit BEFORE freeing Wintun session/adapter/stopEvent,
+	// and keep the bounded 2.5s timeout only for active TCP relay goroutines.
+	if rxWG := c.rxWG; rxWG != nil {
+		c.rxWG = nil
+		rxWG.Wait()
 	}
-	c.routes = nil
+	if relayWG := c.relayWG; relayWG != nil {
+		c.relayWG = nil
+		done := make(chan struct{})
+		go func() {
+			relayWG.Wait()
+			close(done)
+		}()
+		timer := time.NewTimer(2500 * time.Millisecond)
+		select {
+		case <-done:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		case <-timer.C:
+		}
+	}
 
+	// (d) Tear down Wintun session, adapter, event handle, and packet processor.
 	c.txMu.Lock()
 	sess := c.session
 	c.session = 0
@@ -486,18 +527,20 @@ func (c *TUNController) writeWintunPacket(pkt []byte) error {
 		return fmt.Errorf("WintunAllocateSendPacket: %w", err)
 	}
 	_, _, _ = procRtlMoveMemory.Call(ptr, uintptr(unsafe.Pointer(&pkt[0])), uintptr(len(pkt)))
+	runtime.KeepAlive(pkt)
 	_, _, _ = c.wintun.sendPacket.Call(c.session, ptr)
 	return nil
 }
 
-func (c *TUNController) wintunRXLoop(sess uintptr, readWait windows.Handle) {
-	defer c.wg.Done()
-	handles := []windows.Handle{readWait, c.stopEvent}
+func (c *TUNController) wintunRXLoop(sess uintptr, readWait, stopEv windows.Handle, pktProc *TUNPacketProcessor, wg *sync.WaitGroup) {
+	defer wg.Done()
+	handles := []windows.Handle{readWait, stopEv}
 	rxBuf := make([]byte, 65536)
 
 	for c.active.Load() {
 		var pktSize uint32
 		ptr, _, err := c.wintun.receivePacket.Call(sess, uintptr(unsafe.Pointer(&pktSize)))
+		runtime.KeepAlive(&pktSize)
 		if ptr == 0 {
 			if errors.Is(err, windows.ERROR_NO_MORE_ITEMS) {
 				ev, wErr := windows.WaitForMultipleObjects(handles, false, windows.INFINITE)
@@ -513,43 +556,56 @@ func (c *TUNController) wintunRXLoop(sess uintptr, readWait windows.Handle) {
 		if pktSize > 0 && pktSize <= 65536 {
 			n = int(pktSize)
 			_, _, _ = procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&rxBuf[0])), ptr, uintptr(pktSize))
+			runtime.KeepAlive(rxBuf)
 		}
 		_, _, _ = c.wintun.releaseReceivePkt.Call(sess, ptr)
 
-		if n > 0 && c.processor != nil {
-			c.processor.ProcessPacket(rxBuf[:n])
+		if n > 0 && pktProc != nil {
+			pktProc.ProcessPacket(rxBuf[:n])
 		}
 	}
 }
 
-func (c *TUNController) relayAcceptLoop(ln net.Listener) {
-	defer c.wg.Done()
+func (c *TUNController) relayAcceptLoop(ctx context.Context, ln net.Listener, pktProc *TUNPacketProcessor, wg *sync.WaitGroup) {
+	defer wg.Done()
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			return
 		}
-		c.wg.Add(1)
+		wg.Add(1)
 		go func(cl net.Conn) {
-			defer c.wg.Done()
-			c.handleRelayTCPConn(cl)
+			defer wg.Done()
+			c.handleRelayTCPConn(ctx, pktProc, cl)
 		}(conn)
 	}
 }
 
-func (c *TUNController) handleRelayTCPConn(clientConn net.Conn) {
-	defer clientConn.Close()
+func (c *TUNController) handleRelayTCPConn(ctx context.Context, pktProc *TUNPacketProcessor, clientConn net.Conn) {
+	rawClient := clientConn
+	defer rawClient.Close()
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	stopCloseClient := context.AfterFunc(ctx, func() {
+		_ = rawClient.Close()
+	})
+	defer stopCloseClient()
 
 	tcpAddr, ok := clientConn.RemoteAddr().(*net.TCPAddr)
-	if !ok || tcpAddr == nil || tcpAddr.Port <= 0 || c.processor == nil {
+	if !ok || tcpAddr == nil || tcpAddr.Port <= 0 || pktProc == nil {
 		return
 	}
 
-	host, port, isFakeIP, found := c.processor.NAT.LookupOriginalTargetForAddr(tcpAddr.IP, tcpAddr.Port)
+	host, port, isFakeIP, found := pktProc.NAT.LookupOriginalTargetForAddr(tcpAddr.IP, tcpAddr.Port)
 	if !found || host == "" || port <= 0 || port > 65535 {
 		return
 	}
-	prePID, preProc, preIsAI, preRoot := c.processor.NAT.LookupProcessForAddr(tcpAddr.IP, tcpAddr.Port)
+	prePID, preProc, preIsAI, preRoot := pktProc.NAT.LookupProcessForAddr(tcpAddr.IP, tcpAddr.Port)
 
 	decision := RuleAction{Action: "PROXY", Rule: "default", Role: "ai"}
 	if c.opts.ClassifyFn != nil {
@@ -587,7 +643,7 @@ func (c *TUNController) handleRelayTCPConn(clientConn net.Conn) {
 		}
 	}
 
-	dialCtx, cancel := context.WithTimeout(c.ctx, 15*time.Second)
+	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
 	pid, proc := prePID, preProc
@@ -596,6 +652,11 @@ func (c *TUNController) handleRelayTCPConn(clientConn net.Conn) {
 	}
 	if proc == "" && preRoot != "" {
 		proc = preRoot
+	}
+	if c.opts.OnOAuthHostSeen != nil && IsOAuthTriggerHost(host) && c.oauthGate.allow(host) {
+		fn := c.opts.OnOAuthHostSeen
+		hCopy, pCopy := host, proc
+		go fn(hCopy, pCopy)
 	}
 	t0 := time.Now()
 	var upstream net.Conn
@@ -718,6 +779,11 @@ func (c *TUNController) handleRelayTCPConn(clientConn net.Conn) {
 		return
 	}
 	defer upstream.Close()
+	upConn := upstream
+	stopCloseUpstream := context.AfterFunc(ctx, func() {
+		_ = upConn.Close()
+	})
+	defer stopCloseUpstream()
 
 	var upBytes, downBytes atomic.Int64
 	var copyWg sync.WaitGroup
@@ -753,7 +819,7 @@ func resolveWintunBinDir() (string, error) {
 		if progData == "" {
 			progData = `C:\ProgramData`
 		}
-		rootDir := filepath.Join(progData, "PixelTunnel")
+		rootDir := filepath.Join(progData, "PixelTunnel_v4")
 		adminBinDir := filepath.Join(rootDir, "bin")
 		if err := os.MkdirAll(adminBinDir, 0755); err == nil {
 			hardenAdminDirACL(rootDir)
@@ -776,7 +842,7 @@ func resolveWintunBinDir() (string, error) {
 			baseDir = filepath.Join(home, "AppData", "Local")
 		}
 	}
-	binDir := filepath.Join(baseDir, "PixelTunnel", "bin")
+	binDir := filepath.Join(baseDir, "PixelTunnel_v4", "bin")
 	if err := os.MkdirAll(binDir, 0700); err != nil {
 		return "", fmt.Errorf("create wintun bin dir: %w", err)
 	}
@@ -855,6 +921,7 @@ func loadWintunBindings(dllPath string) (*wintunBindings, error) {
 		createAdapter:      dll.NewProc("WintunCreateAdapter"),
 		openAdapter:        dll.NewProc("WintunOpenAdapter"),
 		closeAdapter:       dll.NewProc("WintunCloseAdapter"),
+		deleteDriver:       dll.NewProc("WintunDeleteDriver"),
 		getAdapterLUID:     dll.NewProc("WintunGetAdapterLUID"),
 		startSession:       dll.NewProc("WintunStartSession"),
 		endSession:         dll.NewProc("WintunEndSession"),
@@ -873,7 +940,49 @@ func loadWintunBindings(dllPath string) (*wintunBindings, error) {
 			return nil, fmt.Errorf("wintun export %s missing: %w", p.Name, err)
 		}
 	}
+	if err := b.deleteDriver.Find(); err != nil {
+		b.deleteDriver = nil
+	}
 	return b, nil
+}
+
+func runHiddenSC(args ...string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "sc.exe", args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: createNoWindowFlag,
+	}
+	_, _ = cmd.CombinedOutput()
+}
+
+func (b *wintunBindings) tryCreateAdapter(nameUTF16, typeUTF16 *uint16, guid *windows.GUID) (uintptr, error) {
+	var guidPtr uintptr
+	if guid != nil {
+		guidPtr = uintptr(unsafe.Pointer(guid))
+	}
+	h, _, callErr := b.createAdapter.Call(
+		uintptr(unsafe.Pointer(nameUTF16)),
+		uintptr(unsafe.Pointer(typeUTF16)),
+		guidPtr,
+	)
+	runtime.KeepAlive(nameUTF16)
+	runtime.KeepAlive(typeUTF16)
+	if guid != nil {
+		runtime.KeepAlive(guid)
+	}
+	if h != 0 {
+		return h, nil
+	}
+	if callErr == windows.ERROR_ALREADY_EXISTS {
+		h2, _, _ := b.openAdapter.Call(uintptr(unsafe.Pointer(nameUTF16)))
+		runtime.KeepAlive(nameUTF16)
+		if h2 != 0 {
+			return h2, nil
+		}
+	}
+	return 0, callErr
 }
 
 func (b *wintunBindings) createOrOpenAdapter(name string) (uintptr, error) {
@@ -881,22 +990,51 @@ func (b *wintunBindings) createOrOpenAdapter(name string) (uintptr, error) {
 	if err != nil {
 		return 0, err
 	}
-	typeUTF16, err := windows.UTF16PtrFromString(name)
+	typeUTF16, err := windows.UTF16PtrFromString("Wintun")
 	if err != nil {
 		return 0, err
 	}
+
+	// Attempt 1: standard fixed adapter GUID with canonical "Wintun" tunnel type.
 	guid := pixelTunnelAdapterGUID
-	h, _, callErr := b.createAdapter.Call(
-		uintptr(unsafe.Pointer(nameUTF16)),
-		uintptr(unsafe.Pointer(typeUTF16)),
-		uintptr(unsafe.Pointer(&guid)),
-	)
+	h, callErr := b.tryCreateAdapter(nameUTF16, typeUTF16, &guid)
 	if h != 0 {
 		return h, nil
 	}
+
+	// Attempt 2: clean Wintun driver state and retry with fixed GUID.
+	if b.deleteDriver != nil {
+		_, _, _ = b.deleteDriver.Call()
+		time.Sleep(350 * time.Millisecond)
+		guid = pixelTunnelAdapterGUID
+		if h, callErr = b.tryCreateAdapter(nameUTF16, typeUTF16, &guid); h != 0 {
+			return h, nil
+		}
+	}
+
+	// Attempt 3: bypass wedged PnP SWD\Wintun\{GUID} instance using dynamic GUID.
+	if h, callErr = b.tryCreateAdapter(nameUTF16, typeUTF16, nil); h != 0 {
+		return h, nil
+	}
+
+	// Attempt 4: stop/delete wedged wintun kernel service + reset driver + dynamic GUID.
+	runHiddenSC("stop", "wintun")
+	runHiddenSC("delete", "wintun")
+	if b.deleteDriver != nil {
+		_, _, _ = b.deleteDriver.Call()
+	}
+	time.Sleep(500 * time.Millisecond)
+	if h, callErr = b.tryCreateAdapter(nameUTF16, typeUTF16, nil); h != 0 {
+		return h, nil
+	}
+
 	h2, _, openErr := b.openAdapter.Call(uintptr(unsafe.Pointer(nameUTF16)))
+	runtime.KeepAlive(nameUTF16)
 	if h2 != 0 {
 		return h2, nil
+	}
+	if errors.Is(callErr, windows.ERROR_FILE_NOT_FOUND) || errors.Is(callErr, windows.ERROR_GEN_FAILURE) {
+		return 0, fmt.Errorf("WintunCreateAdapter(%s): %w — драйвер Wintun заблокирован Windows (0x1F/0x2), перезагрузите ПК после обновлений драйверов", name, callErr)
 	}
 	return 0, fmt.Errorf("WintunCreateAdapter(%s): %w (open fallback: %v)", name, callErr, openErr)
 }
@@ -961,8 +1099,10 @@ func loadIPv4AdapterInfoMap() (map[uint64]nicAdapterMeta, map[uint32]nicAdapterM
 					byIdx[cur.IfIndex] = meta
 				}
 			}
+			runtime.KeepAlive(buf)
 			return byLuid, byIdx
 		}
+		runtime.KeepAlive(buf)
 		if !errors.Is(err, windows.ERROR_BUFFER_OVERFLOW) {
 			break
 		}
@@ -1053,6 +1193,8 @@ func detectPrimaryPhysicalNIC() (uint32, uint64, net.IP, error) {
 func luidToInterfaceIndex(luid uint64) (uint32, error) {
 	var idx uint32
 	r1, _, _ := procConvertInterfaceLuidToIndex.Call(uintptr(unsafe.Pointer(&luid)), uintptr(unsafe.Pointer(&idx)))
+	runtime.KeepAlive(&luid)
+	runtime.KeepAlive(&idx)
 	if r1 != 0 {
 		return 0, fmt.Errorf("ConvertInterfaceLuidToIndex: %w", syscall.Errno(r1))
 	}
@@ -1066,6 +1208,8 @@ func luidToInterfaceAlias(luid uint64) (string, error) {
 		uintptr(unsafe.Pointer(&buf[0])),
 		uintptr(len(buf)),
 	)
+	runtime.KeepAlive(&luid)
+	runtime.KeepAlive(&buf)
 	if r1 != 0 {
 		return "", fmt.Errorf("ConvertInterfaceLuidToAlias: %w", syscall.Errno(r1))
 	}
@@ -1083,10 +1227,12 @@ func configureWintunInterface(luid uint64, ifIdx uint32, alias string) error {
 		ifRow.Metric = 2
 		ifRow.NlMtu = 1500
 		_, _, _ = procSetIpInterfaceEntry.Call(uintptr(unsafe.Pointer(&ifRow)))
+		runtime.KeepAlive(&ifRow)
 	}
 
 	var addrRow windows.MibUnicastIpAddressRow
 	_, _, _ = procInitializeUnicastIpAddress.Call(uintptr(unsafe.Pointer(&addrRow)))
+	runtime.KeepAlive(&addrRow)
 	addrRow.InterfaceLuid = luid
 	addrRow.InterfaceIndex = ifIdx
 	addrRow.OnLinkPrefixLength = TUNPrefixLen
@@ -1096,6 +1242,7 @@ func configureWintunInterface(luid uint64, ifIdx uint32, alias string) error {
 	addr4.Addr = [4]byte{198, 18, 0, 1}
 
 	r1, _, _ := procCreateUnicastIpAddress.Call(uintptr(unsafe.Pointer(&addrRow)))
+	runtime.KeepAlive(&addrRow)
 	if r1 != 0 && syscall.Errno(r1) != windows.ERROR_OBJECT_ALREADY_EXISTS {
 		return fmt.Errorf("CreateUnicastIpAddressEntry: %w", syscall.Errno(r1))
 	}
@@ -1139,6 +1286,7 @@ func listenTUNRelayWithRetry(addr string) (net.Listener, int, error) {
 func addIPv4Route(luid uint64, ifIdx uint32, dst net.IP, prefixLen uint8, nextHop net.IP, metric uint32) (windows.MibIpForwardRow2, error) {
 	var row windows.MibIpForwardRow2
 	_, _, _ = procInitializeIpForwardEntry.Call(uintptr(unsafe.Pointer(&row)))
+	runtime.KeepAlive(&row)
 	row.InterfaceLuid = luid
 	row.InterfaceIndex = ifIdx
 	row.DestinationPrefix.PrefixLength = prefixLen
@@ -1161,6 +1309,7 @@ func addIPv4Route(luid uint64, ifIdx uint32, dst net.IP, prefixLen uint8, nextHo
 
 	row.Metric = metric
 	r1, _, _ := procCreateIpForwardEntry2.Call(uintptr(unsafe.Pointer(&row)))
+	runtime.KeepAlive(&row)
 	if r1 != 0 && syscall.Errno(r1) != windows.ERROR_OBJECT_ALREADY_EXISTS {
 		return row, fmt.Errorf("CreateIpForwardEntry2(%s/%d): %w", dst4.String(), prefixLen, syscall.Errno(r1))
 	}

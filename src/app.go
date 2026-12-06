@@ -3,8 +3,13 @@ package main
 import (
 	"context"
 	"fmt"
+	"net"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
+	"strings"
+	"time"
 
 	"pixeltunnel-v4/internal/config"
 	"pixeltunnel-v4/internal/core"
@@ -12,7 +17,7 @@ import (
 	"pixeltunnel-v4/internal/engine"
 )
 
-// App exposes PixelTunnel v4 operations to the Wails WebView2 frontend.
+// App exposes PixelTunnel v4 operations to the native UI and CLI self-tests.
 type App struct {
 	ctx     context.Context
 	store   *config.Store
@@ -39,6 +44,11 @@ func (a *App) shutdown(_ context.Context) {
 	_, _ = a.manager.Stop()
 }
 
+// Shutdown cleanly stops the engine and rolls back system proxy state.
+func (a *App) Shutdown() {
+	a.shutdown(context.Background())
+}
+
 func (a *App) workCtx() context.Context {
 	if a.ctx != nil {
 		return a.ctx
@@ -63,10 +73,17 @@ func (a *App) Disconnect() (engine.StatusDTO, error) {
 
 // SetMode switches between Smart PAC and system Wintun TUN (free for all users).
 func (a *App) SetMode(mode string, fullTUN bool) (engine.StatusDTO, error) {
+	wantTUN := strings.EqualFold(strings.TrimSpace(mode), "tun")
+	if wantTUN && !a.manager.IsSandbox() && !core.IsProcessElevated() {
+		msg := "Для системного TUN-адаптера запустите PixelTunnel v4 от имени Администратора."
+		a.manager.RecordTUNError("admin_required", msg)
+		return a.manager.Status(), fmt.Errorf("%s", msg)
+	}
 	if _, err := a.store.SetMode(mode, fullTUN); err != nil {
 		return a.manager.Status(), err
 	}
 	if err := a.manager.ApplyMode(mode, fullTUN); err != nil {
+		_, _ = a.store.SetMode("pac", false)
 		return a.manager.Status(), err
 	}
 	return a.manager.Status(), nil
@@ -81,13 +98,20 @@ func (a *App) SetProfile(profile string) (engine.StatusDTO, error) {
 	return a.manager.Status(), nil
 }
 
-// SetStickyRegion pins exit country ("auto", "SE", "NL", "DE") for AI & OAuth continuity.
+// SetStickyRegion pins exit country ("auto", "SE", "NL", "AT") for AI & OAuth continuity and switches live sessions.
 func (a *App) SetStickyRegion(region string) (engine.StatusDTO, error) {
 	if _, err := a.store.SetStickyRegion(region); err != nil {
 		return a.manager.Status(), err
 	}
-	a.manager.ApplyLiveSettings()
-	return a.manager.Status(), nil
+	err := a.manager.SwitchRegion(a.workCtx(), region, false)
+	return a.manager.Status(), err
+}
+
+// OnSystemResume notifies the engine that Windows resumed from sleep/Standby.
+func (a *App) OnSystemResume(reason string) {
+	if a != nil && a.manager != nil {
+		a.manager.OnSystemResume(reason)
+	}
 }
 
 // StartOAuthWindow activates the 3-minute Clean OAuth + Turnstile host bundle through a single exit country.
@@ -113,9 +137,18 @@ func (a *App) GetConfig() config.PublicConfigDTO {
 // UpdateSettings updates UI theme, transport profile, fail-closed policy, or system proxy setting.
 func (a *App) UpdateSettings(patch config.SettingsPatch) (config.PublicConfigDTO, error) {
 	pub, err := a.store.UpdateSettings(patch)
-	if err == nil {
+	if patchErr := err; patchErr == nil {
+		if patch.Autostart != nil {
+			if exePath, exeErr := os.Executable(); exeErr == nil {
+				_ = core.SetWindowsAutostart(*patch.Autostart, exePath)
+			}
+		}
 		if patch.Profile != nil {
+			a.manager.ClearLiveOverrides(true, false)
 			_ = a.manager.ReconnectForProfile(a.workCtx(), *patch.Profile)
+		} else if patch.StickyRegion != nil {
+			a.manager.ClearLiveOverrides(false, true)
+			_ = a.manager.SwitchRegion(a.workCtx(), *patch.StickyRegion, false)
 		} else {
 			a.manager.ApplyLiveSettings()
 		}
@@ -155,8 +188,46 @@ func (a *App) RemoveCustomDomain(domain string) (config.DomainsDTO, error) {
 	return res, err
 }
 
-// RunDiagnostics runs non-destructive 5-node Diagnostics 3.0 probes and causal evaluation.
+// RunDiagnostics runs non-destructive Diagnostics 3.0 probes and causal evaluation.
 func (a *App) RunDiagnostics() (diag.CausalReport, error) {
+	return a.RunDiagnosticsForSymptom("full", "")
+}
+
+func isExcludedAutoSiteHost(host string) bool {
+	if host == "" || host == "localhost" || net.ParseIP(host) != nil {
+		return true
+	}
+	for _, sfx := range []string{".ru", ".su", ".by", ".xn--p1ai", ".local", ".internal", ".lan"} {
+		if strings.HasSuffix(host, sfx) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) resolveSymptomCustomHost(symptom, customHost string) string {
+	if !strings.EqualFold(strings.TrimSpace(symptom), "site") {
+		return customHost
+	}
+	if norm, err := config.NormalizeDomain(customHost); err == nil && norm != "" {
+		return norm
+	}
+	if a != nil && a.manager != nil {
+		_, _, _, _, blockedHosts := a.manager.RadarStats()
+		for _, raw := range blockedHosts {
+			norm, err := config.NormalizeDomain(raw)
+			if err != nil || norm == "" || isExcludedAutoSiteHost(norm) {
+				continue
+			}
+			return norm
+		}
+	}
+	return ""
+}
+
+// RunDiagnosticsForSymptom runs targeted non-destructive Diagnostics 3.0 probes for a user symptom.
+func (a *App) RunDiagnosticsForSymptom(symptom, customHost string) (diag.CausalReport, error) {
+	resolvedHost := a.resolveSymptomCustomHost(symptom, customHost)
 	st := a.manager.Status()
 	httpPort, socksPort := a.manager.ActualPorts()
 	pacPort := httpPort
@@ -165,19 +236,41 @@ func (a *App) RunDiagnostics() (diag.CausalReport, error) {
 		httpPort = 0
 	}
 	cfg := a.store.Snapshot()
-	_, _, autoURL, _, _ := core.ReadSystemProxySettings()
+	proxyEnable, proxyServer, autoURL, _, _ := core.ReadSystemProxySettings()
 	agEnv := core.ReadAntigravityProxyEnv()
-	rep := diag.RunProbes(a.workCtx(), diag.ProbeInputs{
+	snap := a.manager.DiagSnapshot()
+	availRegs := make([]string, 0, len(st.AvailableRegions))
+	for _, r := range st.AvailableRegions {
+		if strings.TrimSpace(r.Code) != "" {
+			availRegs = append(availRegs, r.Code)
+		}
+	}
+	rep := diag.RunSymptomProbes(a.workCtx(), symptom, resolvedHost, diag.ProbeInputs{
+		Symptom:             symptom,
+		CustomHost:          resolvedHost,
 		PACPort:             pacPort,
 		HTTPProxyPort:       httpPort,
 		SOCKSPort:           socksPort,
 		EngineState:         st.State,
 		ActiveTransport:     st.ActiveTransport,
+		ActiveRegion:        st.ActiveRegion,
+		AvailableRegions:    availRegs,
 		ApplySystemProxy:    cfg.ApplySystemProxy,
 		Mode:                st.Mode,
 		ExternalDesyncTool:  st.ExternalDesyncTool,
 		SystemAutoConfigURL: autoURL,
+		ProxyEnable:         proxyEnable,
+		ProxyServer:         proxyServer,
 		AGLSProxyEnv:        agEnv,
+		TUNActive:           st.TUNActive,
+		TUNAdapterName:      st.TUNAdapterName,
+		TUNLastError:        st.TUNLastError,
+		IsElevated:          st.IsElevated,
+		ClockOffsetSec:      a.manager.ClockOffsetSec(),
+		Clamped16KB:         a.manager.Clamped16KB(),
+		DPIStrategy:         snap.Carrier,
+		CustomDomains:       cfg.CustomDomains,
+		BypassHosts:         a.manager.BypassHosts(),
 	})
 	return rep, nil
 }
@@ -226,30 +319,245 @@ func (a *App) OpenTelegramProxy() error {
 	}
 }
 
-// AutoFix resolves common routing breaks (TUN+zapret conflict, dead AutoConfigURL/AG_LS_PROXY, unclaimed :17890).
-func (a *App) AutoFix() (diag.CausalReport, error) {
-	cfg := a.store.Snapshot()
-	if cfg.Mode == "tun" && core.DetectExternalPacketDesyncTool() != "" {
-		_, _ = a.store.SetMode("pac", false)
-		_ = a.manager.ApplyMode("pac", false)
+type appAutoFixOps struct {
+	app        *App
+	customHost string
+}
+
+func (o appAutoFixOps) SnapshotState() (string, string, string, bool, bool, int, []string, string) {
+	st := o.app.manager.Status()
+	cfg := o.app.store.Snapshot()
+	httpPort, _ := o.app.manager.ActualPorts()
+	regs := make([]string, 0, len(st.AvailableRegions))
+	for _, r := range st.AvailableRegions {
+		regs = append(regs, r.Code)
 	}
-	if !cfg.ApplySystemProxy {
-		t := true
-		_, _ = a.store.UpdateSettings(config.SettingsPatch{ApplySystemProxy: &t})
+	ext := ""
+	if !o.app.manager.IsSandbox() {
+		ext = core.DetectExternalPacketDesyncTool()
 	}
-	st := a.manager.Status()
+	return cfg.Mode, cfg.Profile, cfg.StickyRegion, cfg.ApplySystemProxy, st.State != "disconnected", httpPort, regs, ext
+}
+
+func (o appAutoFixOps) SwitchToPACAndSave() error {
+	_, _ = o.app.store.SetMode("pac", false)
+	return o.app.manager.ApplyMode("pac", false)
+}
+
+func (o appAutoFixOps) EnableApplySystemProxy() error {
+	t := true
+	_, err := o.app.store.UpdateSettings(config.SettingsPatch{ApplySystemProxy: &t})
+	o.app.manager.ApplyLiveSettings()
+	return err
+}
+
+func (o appAutoFixOps) ForceReapplySystemProxy() error {
+	return o.app.manager.ForceReapplySystemProxy()
+}
+
+func (o appAutoFixOps) StartEngine(ctx context.Context) error {
+	_, err := o.app.manager.Start(ctx)
+	return err
+}
+
+func (o appAutoFixOps) ReclaimPrimaryPortIfFree(ctx context.Context) error {
+	if !engine.IsLocalPortFree(17890) {
+		return nil
+	}
+	_, _ = o.app.manager.Stop()
+	_, err := o.app.manager.Start(ctx)
+	return err
+}
+
+func (o appAutoFixOps) ClearNegativeCaches() {
+	o.app.manager.ClearNegativeCachesForNetFP()
+}
+
+func (o appAutoFixOps) ReconnectSession(ctx context.Context) error {
+	cfg := o.app.store.Snapshot()
+	st := o.app.manager.Status()
 	if st.State == "disconnected" {
-		if _, err := a.manager.Start(a.workCtx()); err != nil {
-			return a.RunDiagnostics()
-		}
-	} else {
-		httpPort, _ := a.manager.ActualPorts()
-		if httpPort != 17890 && engine.IsLocalPortFree(17890) {
-			_, _ = a.manager.Stop()
-			_, _ = a.manager.Start(a.workCtx())
-		} else {
-			_ = a.manager.ForceReapplySystemProxy()
-		}
+		_, err := o.app.manager.Start(ctx)
+		return err
 	}
-	return a.RunDiagnostics()
+	return o.app.manager.SwitchTransportProfile(ctx, cfg.Profile)
+}
+
+func (o appAutoFixOps) TrySwitchProfile(ctx context.Context, profile string, commit bool) error {
+	if err := o.app.manager.SwitchTransportProfile(ctx, profile); err != nil {
+		return err
+	}
+	if commit {
+		_, err := o.app.store.SetProfile(profile)
+		return err
+	}
+	return nil
+}
+
+func (o appAutoFixOps) TrySwitchRegion(ctx context.Context, region string, hardCut bool, commit bool) error {
+	if err := o.app.manager.SwitchRegion(ctx, region, hardCut); err != nil {
+		return err
+	}
+	if commit {
+		_, err := o.app.store.SetStickyRegion(region)
+		return err
+	}
+	return nil
+}
+
+func (o appAutoFixOps) CommitProfileAndRegion(profile, stickyRegion string) {
+	if strings.TrimSpace(profile) != "" {
+		_, _ = o.app.store.SetProfile(profile)
+	}
+	if strings.TrimSpace(stickyRegion) != "" {
+		_, _ = o.app.store.SetStickyRegion(stickyRegion)
+	}
+	o.app.manager.ClearLiveOverrides(true, true)
+	o.app.manager.ApplyLiveSettings()
+}
+
+func (o appAutoFixOps) RunCheck(_ context.Context, symptom string) diag.CausalReport {
+	rep, _ := o.app.RunDiagnosticsForSymptom(symptom, o.customHost)
+	return rep
+}
+
+// AutoFix runs closed-loop Diagnostics 3.0 remediation on default "full" symptom.
+func (a *App) AutoFix() (diag.CausalReport, error) {
+	out, err := a.AutoFixForSymptom("full", "", nil)
+	return out.FinalReport, err
+}
+
+// AutoFixForSymptom executes closed-loop remediation tailored to a user symptom with atomic step progress callbacks.
+func (a *App) AutoFixForSymptom(symptom, customHost string, onStep func(diag.FixStepResult)) (diag.AutoFixOutcome, error) {
+	resolvedHost := a.resolveSymptomCustomHost(symptom, customHost)
+	out := diag.RunAutoFixPlaybook(a.workCtx(), symptom, appAutoFixOps{app: a, customHost: resolvedHost}, onStep)
+	return out, nil
+}
+
+// ExecuteAdviceAction performs a 1-click user-approved remediation action from Diagnostics or Ghost-Bar.
+func (a *App) ExecuteAdviceAction(actionID string) (string, error) {
+	act := strings.TrimSpace(actionID)
+	switch {
+	case act == "connect":
+		if _, err := a.Connect(); err != nil {
+			return "", err
+		}
+		return "Туннель запущен", nil
+	case act == "mode_pac":
+		if _, err := a.SetMode("pac", false); err != nil {
+			return "", err
+		}
+		return "Переключено на Smart PAC", nil
+	case act == "set_stealth":
+		p := "stealth"
+		if _, err := a.UpdateSettings(config.SettingsPatch{Profile: &p}); err != nil {
+			return "", err
+		}
+		return "Включён профиль «Анти-16КБ»", nil
+	case act == "set_ip_bypass":
+		p := "ip-bypass"
+		if _, err := a.UpdateSettings(config.SettingsPatch{Profile: &p}); err != nil {
+			return "", err
+		}
+		return "Включён профиль «Резерв CF»", nil
+	case act == "set_auto_profile":
+		p := "auto"
+		if _, err := a.UpdateSettings(config.SettingsPatch{Profile: &p}); err != nil {
+			return "", err
+		}
+		return "Включён профиль «Авто»", nil
+	case strings.HasPrefix(act, "switch_region:"):
+		code := strings.TrimSpace(strings.TrimPrefix(act, "switch_region:"))
+		if code == "" {
+			code = "auto"
+		}
+		if strings.EqualFold(code, "auto") {
+			f := false
+			_, _ = a.store.UpdateSettings(config.SettingsPatch{FailClosedRegion: &f})
+		}
+		if _, err := a.SetStickyRegion(code); err != nil {
+			return "", err
+		}
+		return "Регион переключён: " + code, nil
+	case act == "relax_fail_closed":
+		f := false
+		if _, err := a.store.UpdateSettings(config.SettingsPatch{FailClosedRegion: &f}); err != nil {
+			return "", err
+		}
+		_, err := a.SetStickyRegion("auto")
+		if err != nil {
+			return "", err
+		}
+		return "Разрешён автоподбор страны", nil
+	case strings.HasPrefix(act, "add_domain:"):
+		host := strings.TrimSpace(strings.TrimPrefix(act, "add_domain:"))
+		if _, err := a.AddCustomDomain(host); err != nil {
+			return "", err
+		}
+		return "Домен добавлен в обход: " + host, nil
+	case act == "open_clean_oauth":
+		a.LaunchCleanOAuthBrowser()
+		return "Запущено чистое окно входа (--disable-quic)", nil
+	case act == "open_oauth_window":
+		a.StartOAuthWindow()
+		return "Окно OAuth активно на 3 минуты", nil
+	case act == "open_telegram":
+		if err := a.OpenTelegramProxy(); err != nil {
+			return "", err
+		}
+		return "Открыта настройка прокси в Telegram", nil
+	case act == "open_hosts_dir":
+		if runtime.GOOS == "windows" && !a.manager.IsSandbox() {
+			etcDir := filepath.Join(os.Getenv("SystemRoot"), "System32", "drivers", "etc")
+			_ = exec.Command("explorer.exe", etcDir).Start()
+		}
+		return "Открыта папка hosts", nil
+	case act == "reveal_exe":
+		if runtime.GOOS == "windows" && !a.manager.IsSandbox() {
+			if exe, err := os.Executable(); err == nil {
+				_ = exec.Command("explorer.exe", "/select,"+exe).Start()
+			}
+		}
+		return "Открыта папка программы", nil
+	default:
+		return "", fmt.Errorf("неизвестное действие: %s", act)
+	}
+}
+
+// BuildSupportPassport builds the secret-free, zero-history .txt diagnostic passport for support escalation.
+func (a *App) BuildSupportPassport(rep diag.CausalReport, fix *diag.AutoFixOutcome) string {
+	st := a.manager.Status()
+	cfg := a.store.Snapshot()
+	total, direct, proxied, blocked, _ := a.manager.RadarStats()
+	snap := a.manager.DiagSnapshot()
+	var matrix core.DiagMatrixReport
+	if !a.manager.IsSandbox() {
+		ctx, cancel := context.WithTimeout(a.workCtx(), 2500*time.Millisecond)
+		matrix = a.manager.RunDiagMatrix(ctx)
+		cancel()
+	}
+	return diag.BuildSupportPassport(rep, fix, diag.PassportEnv{
+		AppVersion:        "v4.2",
+		StickyRegion:      cfg.StickyRegion,
+		ActiveRegion:      st.ActiveRegion,
+		Profile:           cfg.Profile,
+		EffectiveProfile:  a.manager.EffectiveProfileLabel(cfg.Profile, st.ActiveTransport),
+		Mode:              st.Mode,
+		ManifestVersion:   st.ManifestVersion,
+		UptimeSec:         st.UptimeSec,
+		RadarTotal:        total,
+		RadarDirect:       direct,
+		RadarProxied:      proxied,
+		RadarBlockedCount: blocked,
+		DiagSnap:          snap,
+		DiagMatrix:        matrix,
+		RecentXRayEvents:  a.manager.RecentXRayEvents(15),
+		RecentEngineLogs:  a.manager.RecentLogs(20),
+		CrashLogPath:      filepath.Join(core.DefaultStateDir(), "crash.log"),
+	})
+}
+
+// DismissIncident hides the currently active Ghost-Bar incident notification.
+func (a *App) DismissIncident(id string) {
+	a.manager.DismissIncident(id)
 }

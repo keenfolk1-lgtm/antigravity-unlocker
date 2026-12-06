@@ -28,6 +28,18 @@ var DefaultOAuthTurnstileHosts = []string{
 	"recaptcha.net",
 }
 
+var (
+	preNormBuiltinSelfBypass []string
+	preNormRUDirect          []string
+	preNormAIAndIDE          []string
+)
+
+func init() {
+	preNormBuiltinSelfBypass = mergeUnique(config.BuiltinSelfBypassDomains)
+	preNormRUDirect = mergeUnique(config.RUDirectDomains)
+	preNormAIAndIDE = mergeUnique(config.AIAndIDEDomains)
+}
+
 // GenerateSmartPACJS produces a Zero-DNS Smart PAC v4 script.
 // Precedence: private/plain -> bypassHosts -> customDomains -> RU direct -> AIAndIDEDomains -> DIRECT.
 func GenerateSmartPACJS(httpProxyPort, socksPort int, customDomains, bypassHosts []string) string {
@@ -44,11 +56,11 @@ func GenerateSmartPACJSWithOAuth(httpProxyPort, socksPort int, customDomains, oa
 		socksPort = config.DefaultSOCKSPort
 	}
 
-	bypass := mergeUnique(config.BuiltinSelfBypassDomains, bypassHosts)
+	bypass := mergeUnique(preNormBuiltinSelfBypass, bypassHosts)
 	oauth := mergeUnique(oauthDomains)
 	custom := mergeUnique(customDomains)
-	ruDirect := mergeUnique(config.RUDirectDomains)
-	aiProxy := mergeUnique(config.AIAndIDEDomains)
+	ruDirect := preNormRUDirect
+	aiProxy := preNormAIAndIDE
 
 	bypassJSON, _ := json.Marshal(bypass)
 	oauthJSON, _ := json.Marshal(oauth)
@@ -143,7 +155,12 @@ func MatchHostRouteWithOAuth(host string, customDomains, oauthDomains, bypassHos
 	if h == "" || !strings.Contains(h, ".") || isPrivateIPLiteral(h) {
 		return "DIRECT"
 	}
-	for _, b := range mergeUnique(config.BuiltinSelfBypassDomains, bypassHosts) {
+	for _, b := range preNormBuiltinSelfBypass {
+		if matchNormalizedDomainRule(h, b) {
+			return "DIRECT"
+		}
+	}
+	for _, b := range bypassHosts {
 		if matchDomainRule(h, b) {
 			return "DIRECT"
 		}
@@ -163,21 +180,20 @@ func MatchHostRouteWithOAuth(host string, customDomains, oauthDomains, bypassHos
 			return "DIRECT"
 		}
 	}
-	for _, d := range config.RUDirectDomains {
-		if matchDomainRule(h, d) {
+	for _, d := range preNormRUDirect {
+		if matchNormalizedDomainRule(h, d) {
 			return "DIRECT"
 		}
 	}
-	for _, p := range config.AIAndIDEDomains {
-		if matchDomainRule(h, p) {
+	for _, p := range preNormAIAndIDE {
+		if matchNormalizedDomainRule(h, p) {
 			return "PROXY"
 		}
 	}
 	return "DIRECT"
 }
 
-func matchDomainRule(h, rule string) bool {
-	r := strings.ToLower(strings.TrimSpace(rule))
+func matchNormalizedDomainRule(h, r string) bool {
 	if r == "" {
 		return false
 	}
@@ -185,6 +201,10 @@ func matchDomainRule(h, rule string) bool {
 		return strings.HasSuffix(h, r) || h == strings.TrimPrefix(r, ".")
 	}
 	return h == r || strings.HasSuffix(h, "."+r)
+}
+
+func matchDomainRule(h, rule string) bool {
+	return matchNormalizedDomainRule(h, strings.ToLower(strings.TrimSpace(rule)))
 }
 
 func isPrivateIPLiteral(h string) bool {

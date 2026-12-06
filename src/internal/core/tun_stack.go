@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	TUNAdapterName           = "PixelTunnel"
+	TUNAdapterName           = "PixelTunnel v4"
 	TUNAdapterIPStr          = "198.18.0.1"
 	TUNDNSIPStr              = "198.18.0.2"
 	TUNPrefixLen             = 15
@@ -40,6 +40,7 @@ type TUNOptions struct {
 	Resolver           *DohResolver
 	Mux                *MuxManager
 	Radar              *RouteRadar
+	OnOAuthHostSeen    func(host, proc string)
 	IsDirectIPFn       func(ip net.IP) bool
 	BypassNodeIPsFn    func() []net.IP
 	AllowRawVoiceUDPFn func() bool

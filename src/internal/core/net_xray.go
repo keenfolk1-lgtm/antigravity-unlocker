@@ -777,7 +777,7 @@ func (x *XRayRunner) cardISPHosts(ctx context.Context) XRayCard {
 		Title:  "ISP & Hosts",
 		Status: "ok",
 	}
-	blockedHosts := inspectSystemHostsFile()
+	blockedHosts := InspectSystemHostsFile()
 	t0 := time.Now()
 	dohOK := false
 	sinkhole := false
@@ -983,7 +983,7 @@ func (x *XRayRunner) cardUTLSMITMWithOptions(ctx context.Context, cfg *EngineCon
 		return card
 	}
 	_ = res.Conn.Close()
-	avMitm := looksLikeAVMitmIssuer(res.Issuer)
+	avMitm := LooksLikeAVMitmIssuer(res.Issuer)
 	card.Metrics = map[string]any{
 		"utls_profile":        res.Profile,
 		"dpi_strategy":        usedStrat.Label(),
@@ -1281,7 +1281,8 @@ func runLegacyProbe36K(openStream diagStreamOpener) (bool, int64) {
 	return n >= 32*1024 && (err == nil || err == io.EOF), time.Since(t0).Milliseconds()
 }
 
-func inspectSystemHostsFile() []string {
+// InspectSystemHostsFile scans the OS hosts file for overrides of AI/IDE/tunnel domains.
+func InspectSystemHostsFile() []string {
 	hostsPath := "/etc/hosts"
 	if runtime.GOOS == "windows" {
 		sysRoot := os.Getenv("SystemRoot")
@@ -1317,7 +1318,8 @@ func inspectSystemHostsFile() []string {
 	return hits
 }
 
-func looksLikeAVMitmIssuer(issuer string) bool {
+// LooksLikeAVMitmIssuer checks whether a TLS issuer string belongs to an AV SSL-MITM or debugging proxy.
+func LooksLikeAVMitmIssuer(issuer string) bool {
 	low := strings.ToLower(issuer)
 	for _, kw := range []string{"kaspersky", "eset", "avast", "avg", "bitdefender", "dr.web", "fiddler", "charles", "mitmproxy", "zscaler"} {
 		if strings.Contains(low, kw) {

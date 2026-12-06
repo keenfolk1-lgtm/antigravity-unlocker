@@ -270,16 +270,17 @@ func LookupProcessForConnection(localAddr net.Addr, targetHTTPPort, targetSOCKSP
 	return 0, ""
 }
 
-// FindIDELeakedSockets scans active non-loopback 443/80 sockets owned by AI IDEs / CLIs
-// that are bypassing the local proxy ports.
-func FindIDELeakedSockets(httpPort, socksPort int) []SocketProcessInfo {
-	ideKeywords := []string{"antigravity", "cursor", "language_server", "claude", "codex", "gemini", "code", "node"}
-	all := ListActiveTCPSockets()
+var (
+	ideLeakKeywords       = []string{"antigravity", "cursor", "language_server", "claude", "codex", "gemini", "code", "node"}
+	strictIDELeakKeywords = []string{"antigravity", "language_server", "cursor", "windsurf", "claude", "codex"}
+)
+
+func filterIDELeakedSockets(all []SocketProcessInfo, httpPort, socksPort int, keywords []string) []SocketProcessInfo {
 	var leaks []SocketProcessInfo
 	for _, s := range all {
 		procLower := strings.ToLower(s.Process)
 		isIDE := false
-		for _, kw := range ideKeywords {
+		for _, kw := range keywords {
 			if strings.Contains(procLower, kw) {
 				isIDE = true
 				break
@@ -301,6 +302,18 @@ func FindIDELeakedSockets(httpPort, socksPort int) []SocketProcessInfo {
 		leaks = append(leaks, s)
 	}
 	return leaks
+}
+
+// FindIDELeakedSockets scans active non-loopback 443/80 sockets owned by AI IDEs / CLIs
+// that are bypassing the local proxy ports.
+func FindIDELeakedSockets(httpPort, socksPort int) []SocketProcessInfo {
+	return filterIDELeakedSockets(ListActiveTCPSockets(), httpPort, socksPort, ideLeakKeywords)
+}
+
+// FindStrictIDELeakedSockets scans active non-loopback 80/443/8443 sockets owned strictly
+// by dedicated AI/IDE executables (excluding generic "node"/"code" noise).
+func FindStrictIDELeakedSockets(httpPort, socksPort int) []SocketProcessInfo {
+	return filterIDELeakedSockets(listActiveTCPSocketsCached(), httpPort, socksPort, strictIDELeakKeywords)
 }
 
 // stripJSONCommentsAndTrailingCommas strips // line comments, /* block */ comments,
@@ -449,4 +462,42 @@ func resolveKDERollbackSettings(prevType, prevScript string) (restoredType, rest
 		return t, s, false
 	}
 	return t, "", true
+}
+
+func isIgnoredLanguageServerCandidate(path string) bool {
+	lower := strings.ToLower(path)
+	for _, suf := range []string{".bak", ".old", ".tmp", ".log", ".json", ".js", ".map", ".txt", ".sh", ".so"} {
+		if strings.HasSuffix(lower, suf) {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveAndDedupeBinaryPaths(candidates []string) []string {
+	seen := make(map[string]struct{}, len(candidates))
+	var out []string
+	for _, raw := range candidates {
+		p := strings.TrimSpace(raw)
+		if p == "" || isIgnoredLanguageServerCandidate(p) {
+			continue
+		}
+		resolved, err := filepath.EvalSymlinks(p)
+		if err != nil {
+			resolved = filepath.Clean(p)
+		}
+		if isIgnoredLanguageServerCandidate(resolved) {
+			continue
+		}
+		st, err := os.Stat(resolved)
+		if err != nil || !st.Mode().IsRegular() {
+			continue
+		}
+		if _, ok := seen[resolved]; ok {
+			continue
+		}
+		seen[resolved] = struct{}{}
+		out = append(out, resolved)
+	}
+	return out
 }

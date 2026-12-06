@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"pixeltunnel-v4/internal/config"
@@ -36,7 +37,7 @@ type RegionOptionDTO struct {
 	Hint   string `json:"hint"`   // short non-jargon hint
 }
 
-// StatusDTO represents the live Go PWP-5 engine state exposed to the Wails UI.
+// StatusDTO represents the live Go PWP-5 engine state exposed to the UI.
 type StatusDTO struct {
 	State               string            `json:"state"` // "disconnected" | "connecting" | "connected"
 	Mode                string            `json:"mode"`  // "pac" | "tun"
@@ -62,12 +63,24 @@ type StatusDTO struct {
 	LegacyRunningNotice string   `json:"legacy_running_notice,omitempty"`
 	LastError           string   `json:"last_error,omitempty"`
 	WintunStatus        string   `json:"wintun_status"`
+	IsElevated          bool     `json:"is_elevated"`
+	TUNActive           bool     `json:"tun_active"`
+	TUNState            string   `json:"tun_state"` // "active" | "admin_required" | "error" | "stopped"
+	TUNAdapterName      string   `json:"tun_adapter_name"`
+	TUNTCPFlows         int      `json:"tun_tcp_flows"`
+	TUNUDPFlows         int      `json:"tun_udp_flows"`
+	TUNFakeIPs          int      `json:"tun_fakeip_entries"`
+	TUNLastError        string   `json:"tun_last_error,omitempty"`
 	OAuthActive         bool     `json:"oauth_active"`
 	OAuthRemainingSec   int      `json:"oauth_remaining_sec"`
 	OAuthHostsCount     int      `json:"oauth_hosts_count"`
-	CleanBrowserCmd     string   `json:"clean_browser_cmd"`
-	CleanBrowserNote    string   `json:"clean_browser_note,omitempty"`
-	RecentLogs          []LogDTO `json:"recent_logs"`
+	CleanBrowserCmd     string            `json:"clean_browser_cmd"`
+	CleanBrowserNote    string            `json:"clean_browser_note,omitempty"`
+	EffectiveProfile    string            `json:"effective_profile,omitempty"`
+	PrismState          string            `json:"prism_state,omitempty"`
+	RegionHealth        map[string]string `json:"region_health,omitempty"`
+	ActiveIncident      *IncidentDTO      `json:"active_incident,omitempty"`
+	RecentLogs          []LogDTO          `json:"recent_logs"`
 }
 
 type logRing struct {
@@ -119,22 +132,55 @@ type Manager struct {
 	logs        *logRing
 	sandboxMode bool
 
-	mu                  sync.Mutex
-	running             bool
-	startedAt           time.Time
-	lastErr             string
-	oauthUntil          time.Time
-	cleanBrowserNote    string
-	systemProxyApplied  bool
-	usingLegacyKey      bool
-	legacyRunningNotice string
-	manifestVer         int64
-	manifestDoc         *core.ManifestDocument
+	lifecycleMu  sync.Mutex
+	lifecycleGen atomic.Uint64
+	applyLiveMu  sync.Mutex
+	proxySyncMu  sync.Mutex
+	elevatedOnce sync.Once
+	elevatedFlag bool
+
+	extDesyncMu         sync.Mutex
+	lastExtDesyncAt     time.Time
+	cachedExtDesync     string
+	detectDesyncFn      func() string
+	configureSysProxyFn func(pacURL string, httpPort int, allowLoopbackFallback bool) error
+	setAGProxyEnvFn     func(proxyURL string) error
+	rollbackSysProxyFn  func(clearEnv bool) error
+	nowFn               func() time.Time
+
+	mu                   sync.Mutex
+	running              bool
+	startedAt            time.Time
+	lastErr              string
+	tunLastErr           string
+	tunLastState         string
+	oauthUntil           time.Time
+	oauthManualStopUntil time.Time
+	cleanBrowserNote     string
+	systemProxyApplied   bool
+	liveProfile          string
+	liveRegion           string
+	usingLegacyKey       bool
+	legacyRunningNotice  string
+	manifestVer          int64
+	manifestDoc          *core.ManifestDocument
+
+	incidents     *IncidentDetector
+	pulseMu       sync.Mutex
+	regionHealth  map[string]regionHealthEntry
+	lastPulseAt   time.Time
+	pulseInFlight bool
 
 	resolver *core.DohResolver
 	mux      *core.MuxManager
 	proxySrv *core.LocalProxyServer
+	bgCtx    context.Context
 	bgCancel context.CancelFunc
+}
+
+type regionHealthEntry struct {
+	state     string // "ok" | "warn" | "fail"
+	expiresAt time.Time
 }
 
 // NewManager initializes an isolated Manager bound to store's directory (never touching v3.1.0 paths).
@@ -157,11 +203,18 @@ func NewManager(store *config.Store) *Manager {
 		initVer = doc.Ver
 	}
 	return &Manager{
-		store:       store,
-		logs:        newLogRing(200),
-		sandboxMode: sandbox,
-		manifestDoc: initDoc,
-		manifestVer: initVer,
+		store:               store,
+		logs:                newLogRing(200),
+		sandboxMode:         sandbox,
+		detectDesyncFn:      core.DetectExternalPacketDesyncTool,
+		configureSysProxyFn: core.ConfigureSystemProxy,
+		setAGProxyEnvFn:     core.SetAntigravityProxyEnv,
+		rollbackSysProxyFn:  core.RollbackSystemProxy,
+		nowFn:               time.Now,
+		manifestDoc:         initDoc,
+		manifestVer:         initVer,
+		incidents:           NewIncidentDetector(),
+		regionHealth:        make(map[string]regionHealthEntry),
 	}
 }
 
@@ -172,18 +225,103 @@ func (m *Manager) SetSandboxMode(v bool) {
 	m.mu.Unlock()
 }
 
+// IsSandbox reports whether offline sandbox mode is active.
+func (m *Manager) IsSandbox() bool {
+	m.mu.Lock()
+	v := m.sandboxMode
+	m.mu.Unlock()
+	return v
+}
+
+// RecordTUNError stores the latest TUN activation failure for honest UI/diagnostics reporting.
+func (m *Manager) RecordTUNError(state, msg string) {
+	m.mu.Lock()
+	m.lastErr = msg
+	m.tunLastErr = msg
+	m.tunLastState = state
+	m.mu.Unlock()
+	if msg != "" {
+		m.logs.Add("WARN", "Ошибка TUN", msg)
+	}
+}
+
+func (m *Manager) isElevated() bool {
+	m.elevatedOnce.Do(func() {
+		m.elevatedFlag = core.IsProcessElevated()
+	})
+	return m.elevatedFlag
+}
+
+func (m *Manager) configureSystemProxyGuarded(expectedGen uint64, pacURL string, port int) (bool, error) {
+	m.proxySyncMu.Lock()
+	defer m.proxySyncMu.Unlock()
+	if expectedGen != 0 && m.lifecycleGen.Load() != expectedGen {
+		return false, nil
+	}
+	m.mu.Lock()
+	running := m.running
+	sandbox := m.sandboxMode
+	m.mu.Unlock()
+	if sandbox || !running {
+		return false, nil
+	}
+	cfgFn := m.configureSysProxyFn
+	if cfgFn == nil {
+		cfgFn = core.ConfigureSystemProxy
+	}
+	if err := cfgFn(pacURL, port, false); err != nil {
+		return false, err
+	}
+	envFn := m.setAGProxyEnvFn
+	if envFn == nil {
+		envFn = core.SetAntigravityProxyEnv
+	}
+	if err := envFn(fmt.Sprintf("http://127.0.0.1:%d", port)); err != nil {
+		m.logs.Add("WARN", "Не удалось записать AG_LS_PROXY для Antigravity", err.Error())
+	}
+	return true, nil
+}
+
+func (m *Manager) rollbackSystemProxyGuarded() {
+	m.proxySyncMu.Lock()
+	defer m.proxySyncMu.Unlock()
+	m.mu.Lock()
+	sandbox := m.sandboxMode
+	m.mu.Unlock()
+	if sandbox {
+		return
+	}
+	rbFn := m.rollbackSysProxyFn
+	if rbFn == nil {
+		rbFn = core.RollbackSystemProxy
+	}
+	envFn := m.setAGProxyEnvFn
+	if envFn == nil {
+		envFn = core.SetAntigravityProxyEnv
+	}
+	_ = rbFn(false)
+	_ = envFn("")
+}
+
 // Start brings up the isolated local proxy, PWP-5/Phantom-TLS/Hydra-16 mux, and optional WinINet PAC.
 func (m *Manager) Start(ctx context.Context) (StatusDTO, error) {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+	return m.startLocked(ctx)
+}
+
+func (m *Manager) startLocked(ctx context.Context) (StatusDTO, error) {
 	m.mu.Lock()
 	if m.running && m.proxySrv != nil {
 		m.mu.Unlock()
 		return m.Status(), nil
 	}
 	sandbox := m.sandboxMode
+	resolver := m.resolver
 	m.mu.Unlock()
 
+	gen := m.lifecycleGen.Add(1)
 	cfg := m.store.Snapshot()
-	legacyNotice := detectLegacyV3RunningNotice()
 
 	engCfg := core.DefaultEngineConfig()
 	engCfg.HTTPPort = cfg.HTTPProxyPort
@@ -197,6 +335,8 @@ func (m *Manager) Start(ctx context.Context) (StatusDTO, error) {
 	if strings.TrimSpace(cfg.StickyRegion) != "" {
 		engCfg.PreferredRegion = cfg.StickyRegion
 	}
+	engCfg.FailClosedRegion = cfg.FailClosedRegion
+	engCfg.TransportProfile = cfg.Profile
 	engCfg.CustomProxy = append([]string(nil), cfg.CustomDomains...)
 	engCfg.Categories = map[string]bool{
 		"antigravity": true,
@@ -236,7 +376,9 @@ func (m *Manager) Start(ctx context.Context) (StatusDTO, error) {
 		manifestSrc = src
 	}
 
-	resolver := core.NewDohResolver(nil, nil)
+	if resolver == nil {
+		resolver = core.NewDohResolver(nil, nil)
+	}
 	muxMgr := core.NewMuxManager(engCfg, resolver)
 
 	proxySrv := core.NewLocalProxyServer(core.LocalProxyOptions{
@@ -244,17 +386,18 @@ func (m *Manager) Start(ctx context.Context) (StatusDTO, error) {
 		Mux:         muxMgr,
 		Resolver:    resolver,
 		Headless:    true,
-		ManifestVer: manifestVer,
-		ManifestSrc: manifestSrc,
+		ManifestVer:     manifestVer,
+		ManifestSrc:     manifestSrc,
+		OnOAuthHostSeen: m.AutoArmOAuthWindow,
 		OnRulesReloaded: func(updated *core.EngineConfig, rev uint64) {
 			m.mu.Lock()
-			applySys := !m.sandboxMode && m.systemProxyApplied
+			applySys := !m.sandboxMode && m.systemProxyApplied && m.running
 			srv := m.proxySrv
 			m.mu.Unlock()
 			if applySys && srv != nil {
 				port := srv.HTTPPort()
 				pacURL := fmt.Sprintf("http://127.0.0.1:%d/proxy.pac?r=%d", port, rev)
-				_ = core.ConfigureSystemProxy(pacURL, port, false)
+				_, _ = m.configureSystemProxyGuarded(gen, pacURL, port)
 			}
 		},
 	})
@@ -262,6 +405,7 @@ func (m *Manager) Start(ctx context.Context) (StatusDTO, error) {
 	if err := proxySrv.Start(); err != nil {
 		m.mu.Lock()
 		m.lastErr = err.Error()
+		m.resolver = resolver
 		m.mu.Unlock()
 		return m.Status(), err
 	}
@@ -270,13 +414,28 @@ func (m *Manager) Start(ctx context.Context) (StatusDTO, error) {
 	sysApplied := false
 	if cfg.ApplySystemProxy && !sandbox {
 		pacURL := fmt.Sprintf("http://127.0.0.1:%d/proxy.pac?r=%d", httpPort, proxySrv.PACRev())
-		if err := core.ConfigureSystemProxy(pacURL, httpPort, false); err != nil {
-			m.logs.Add("WARN", "Не удалось применить системный Smart PAC Windows", err.Error())
+		cfgFn := m.configureSysProxyFn
+		if cfgFn == nil {
+			cfgFn = core.ConfigureSystemProxy
+		}
+		envFn := m.setAGProxyEnvFn
+		if envFn == nil {
+			envFn = core.SetAntigravityProxyEnv
+		}
+		m.proxySyncMu.Lock()
+		errSys := cfgFn(pacURL, httpPort, false)
+		var errEnv error
+		if errSys == nil {
+			errEnv = envFn(fmt.Sprintf("http://127.0.0.1:%d", httpPort))
+		}
+		m.proxySyncMu.Unlock()
+		if errSys != nil {
+			m.logs.Add("WARN", "Не удалось применить системный Smart PAC Windows", errSys.Error())
 		} else {
 			sysApplied = true
-		}
-		if err := core.SetAntigravityProxyEnv(fmt.Sprintf("http://127.0.0.1:%d", httpPort)); err != nil {
-			m.logs.Add("WARN", "Не удалось записать AG_LS_PROXY для Antigravity", err.Error())
+			if errEnv != nil {
+				m.logs.Add("WARN", "Не удалось записать AG_LS_PROXY для Antigravity", errEnv.Error())
+			}
 		}
 	}
 
@@ -290,9 +449,13 @@ func (m *Manager) Start(ctx context.Context) (StatusDTO, error) {
 	m.running = true
 	m.startedAt = time.Now()
 	m.lastErr = ""
+	m.tunLastErr = ""
+	m.tunLastState = ""
 	m.systemProxyApplied = sysApplied
+	m.liveProfile = ""
+	m.liveRegion = ""
 	m.usingLegacyKey = usingLegacy
-	m.legacyRunningNotice = legacyNotice
+	m.legacyRunningNotice = ""
 	m.manifestVer = manifestVer
 	if manifestDoc != nil {
 		m.manifestDoc = manifestDoc
@@ -300,22 +463,40 @@ func (m *Manager) Start(ctx context.Context) (StatusDTO, error) {
 	m.resolver = resolver
 	m.mux = muxMgr
 	m.proxySrv = proxySrv
+	m.bgCtx = bgCtx
 	m.bgCancel = bgCancel
 	m.mu.Unlock()
 
 	if usingLegacy {
 		m.logs.Add("INFO", "Обнаружен ранний ключ v3.1.0", "Подхвачен в тихом режиме; при истечении автоматически перейдёт на бесплатный режим.")
 	}
-	if legacyNotice != "" {
-		m.logs.Add("INFO", "Обнаружен запущенный PixelTunnel v3", legacyNotice)
+	if !sandbox && httpPort != 17890 {
+		go func() {
+			if notice := detectLegacyV3RunningNotice(); notice != "" && bgCtx.Err() == nil {
+				m.mu.Lock()
+				if m.lifecycleGen.Load() == gen {
+					m.legacyRunningNotice = notice
+				}
+				m.mu.Unlock()
+				m.logs.Add("INFO", "Порт :17890 занят", notice)
+			}
+		}()
 	}
 	m.logs.Add("INFO", "Локальный обход v4 запущен", fmt.Sprintf("HTTP/PAC :%d · SOCKS5 :%d", httpPort, proxySrv.SOCKSPort()))
 
 	if !sandbox {
-		go m.backgroundConnectAndWatch(bgCtx, resolver, muxMgr, proxySrv, mOpts)
+		// Activate Wintun synchronously BEFORE WarmConnect so outbound sockets bind
+		// via PhysicalDialControl (IP_UNICAST_IF) from the very first dial.
 		if cfg.Mode == "tun" {
-			_ = m.ApplyMode("tun", cfg.FullTUN)
+			if tunErr := m.applyModeLocked("tun", cfg.FullTUN); tunErr != nil {
+				_, _ = m.store.SetMode("pac", false)
+				m.mu.Lock()
+				m.lastErr = tunErr.Error()
+				m.mu.Unlock()
+				m.logs.Add("WARN", "Не удалось запустить TUN при старте — откат на Smart PAC", tunErr.Error())
+			}
 		}
+		go m.backgroundConnectAndWatch(bgCtx, resolver, muxMgr, proxySrv, mOpts)
 	}
 
 	return m.Status(), nil
@@ -328,19 +509,26 @@ func (m *Manager) backgroundConnectAndWatch(
 	proxySrv *core.LocalProxyServer,
 	mOpts core.ManifestVerifierOptions,
 ) {
-	mCtx, mCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
-	doc, src, merr := core.FetchLatestManifest(mCtx, resolver, mOpts, "")
-	mCancel()
-	if merr == nil && doc != nil && ctx.Err() == nil {
-		proxySrv.UpdateManifestDoc(doc, src)
-		m.mu.Lock()
-		m.manifestDoc = doc
-		m.manifestVer = doc.Ver
-		m.mu.Unlock()
-		m.logs.Add("INFO", "Список серверов обновлён", fmt.Sprintf("v%d (%s)", doc.Ver, src))
-	} else if merr != nil && ctx.Err() == nil {
-		m.logs.Add("WARN", "Свежий манифест недоступен, используется встроенный", merr.Error())
-	}
+	// Start background manifest refresh asynchronously so WarmConnect begins on millisecond 0 using cached/embedded manifest.
+	go func() {
+		mCtx, mCancel := context.WithTimeout(ctx, 4*time.Second)
+		doc, src, merr := core.FetchLatestManifest(mCtx, resolver, mOpts, "")
+		mCancel()
+		if ctx.Err() != nil {
+			return
+		}
+		if merr == nil && doc != nil {
+			proxySrv.UpdateManifestDoc(doc, src)
+			m.mu.Lock()
+			m.manifestDoc = doc
+			m.manifestVer = doc.Ver
+			m.mu.Unlock()
+			m.logs.Add("INFO", "Список серверов обновлён", fmt.Sprintf("v%d (%s)", doc.Ver, src))
+			go muxMgr.TryUpgradeFromHydra16ToPhantomTLS()
+		} else if merr != nil {
+			m.logs.Add("WARN", "Свежий манифест недоступен, используется кэш/встроенный", merr.Error())
+		}
+	}()
 
 	if ctx.Err() != nil {
 		return
@@ -361,6 +549,13 @@ func (m *Manager) backgroundConnectAndWatch(
 		m.logs.Add("INFO", "Туннель подключён", fmt.Sprintf("%s · %s", snap.Protocol, snap.ActiveNode))
 	}
 
+	m.mu.Lock()
+	watchLegacy := m.usingLegacyKey
+	m.mu.Unlock()
+	if !watchLegacy {
+		return
+	}
+
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -368,11 +563,18 @@ func (m *Manager) backgroundConnectAndWatch(
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			m.mu.Lock()
+			stillLegacy := m.usingLegacyKey
+			m.mu.Unlock()
+			if !stillLegacy {
+				return
+			}
 			snap := muxMgr.Snapshot()
 			if m.HandleLicenseError(snap.LastLicenseError) {
 				wCtx3, wCancel3 := context.WithTimeout(ctx, 12*time.Second)
 				_ = muxMgr.WarmConnect(wCtx3)
 				wCancel3()
+				return
 			}
 		}
 	}
@@ -410,20 +612,33 @@ func (m *Manager) HandleLicenseError(errText string) bool {
 
 // Stop tears down TUN, rolls back WinINet proxy cleanly if applied, and closes the local proxy.
 func (m *Manager) Stop() (StatusDTO, error) {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+	return m.stopLocked()
+}
+
+func (m *Manager) stopLocked() (StatusDTO, error) {
+	m.lifecycleGen.Add(1)
 	m.mu.Lock()
 	cancel := m.bgCancel
 	srv := m.proxySrv
 	mux := m.mux
+	res := m.resolver
 	wasSys := m.systemProxyApplied
 	sandbox := m.sandboxMode
 	m.running = false
 	m.startedAt = time.Time{}
 	m.oauthUntil = time.Time{}
 	m.systemProxyApplied = false
+	m.liveProfile = ""
+	m.liveRegion = ""
+	m.tunLastErr = ""
+	m.tunLastState = ""
+	m.bgCtx = nil
 	m.bgCancel = nil
 	m.proxySrv = nil
 	m.mux = nil
-	m.resolver = nil
+	// Keep m.resolver persistent across reconnects (only drop idle sockets).
 	m.mu.Unlock()
 
 	if cancel != nil {
@@ -436,16 +651,45 @@ func (m *Manager) Stop() (StatusDTO, error) {
 	if mux != nil {
 		mux.Close()
 	}
+	if res != nil {
+		res.CloseIdleConnections()
+	}
 	if wasSys && !sandbox {
-		_ = core.RollbackSystemProxy(false)
-		_ = core.SetAntigravityProxyEnv("")
+		m.rollbackSystemProxyGuarded()
 	}
 	m.logs.Add("INFO", "Обход и локальный прокси остановлены", "")
 	return m.Status(), nil
 }
 
-// ApplyLiveSettings pushes custom domains, Sticky Region, profile, and OAuth hosts to the running core engine.
+// ClearLiveOverrides resets uncommitted trial profile/region overrides before applying persisted store settings.
+func (m *Manager) ClearLiveOverrides(clearProfile, clearRegion bool) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	if clearProfile {
+		m.liveProfile = ""
+	}
+	if clearRegion {
+		m.liveRegion = ""
+	}
+	m.mu.Unlock()
+}
+
+// ApplyLiveSettings pushes custom domains, Sticky Region, FailClosed policy, profile, and OAuth hosts to the running engine.
 func (m *Manager) ApplyLiveSettings() {
+	m.applyLiveSettingsInternal(false)
+}
+
+// applyLivePACAndProxyOnly syncs PAC rules, custom domains, OAuth hosts, and system proxy without overwriting uncommitted Mux transport/region trials.
+func (m *Manager) applyLivePACAndProxyOnly() {
+	m.applyLiveSettingsInternal(true)
+}
+
+func (m *Manager) applyLiveSettingsInternal(preserveLiveOverrides bool) {
+	m.applyLiveMu.Lock()
+	defer m.applyLiveMu.Unlock()
+
 	cfg := m.store.Snapshot()
 
 	m.mu.Lock()
@@ -453,6 +697,9 @@ func (m *Manager) ApplyLiveSettings() {
 	running := m.running
 	sandbox := m.sandboxMode
 	wasSys := m.systemProxyApplied
+	liveProf := m.liveProfile
+	liveReg := m.liveRegion
+	gen := m.lifecycleGen.Load()
 	var oauthHosts []string
 	var oauthTTL time.Duration
 	if !m.oauthUntil.IsZero() {
@@ -466,24 +713,41 @@ func (m *Manager) ApplyLiveSettings() {
 	}
 	m.mu.Unlock()
 
-	if !running || srv == nil {
+	if !running || srv == nil || m.lifecycleGen.Load() != gen {
 		return
 	}
-	rev := srv.ApplyRuntimeSettings(cfg.CustomDomains, cfg.StickyRegion, dpiProfileFor(cfg.Profile), oauthHosts, oauthTTL)
+	effProf := cfg.Profile
+	if liveProf != "" {
+		effProf = liveProf
+	}
+	effReg := cfg.StickyRegion
+	if liveReg != "" {
+		effReg = liveReg
+	}
+	_ = preserveLiveOverrides
+	rev := srv.ApplyRuntimeSettingsStruct(core.RuntimeSettingsUpdate{
+		CustomDomains:    cfg.CustomDomains,
+		PreferredRegion:  effReg,
+		FailClosedRegion: &cfg.FailClosedRegion,
+		TransportProfile: effProf,
+		DPIProfile:       dpiProfileFor(effProf),
+		TempDomains:      oauthHosts,
+		TempTTL:          oauthTTL,
+	})
 
 	if !sandbox {
 		if cfg.ApplySystemProxy && !wasSys {
 			port := srv.HTTPPort()
 			pacURL := fmt.Sprintf("http://127.0.0.1:%d/proxy.pac?r=%d", port, rev)
-			if err := core.ConfigureSystemProxy(pacURL, port, false); err == nil {
+			if applied, err := m.configureSystemProxyGuarded(gen, pacURL, port); err == nil && applied {
 				m.mu.Lock()
-				m.systemProxyApplied = true
+				if m.lifecycleGen.Load() == gen && m.running {
+					m.systemProxyApplied = true
+				}
 				m.mu.Unlock()
 			}
-			_ = core.SetAntigravityProxyEnv(fmt.Sprintf("http://127.0.0.1:%d", port))
 		} else if !cfg.ApplySystemProxy && wasSys {
-			_ = core.RollbackSystemProxy(false)
-			_ = core.SetAntigravityProxyEnv("")
+			m.rollbackSystemProxyGuarded()
 			m.mu.Lock()
 			m.systemProxyApplied = false
 			m.mu.Unlock()
@@ -497,37 +761,82 @@ func (m *Manager) ForceReapplySystemProxy() error {
 	running := m.running
 	sandbox := m.sandboxMode
 	srv := m.proxySrv
+	gen := m.lifecycleGen.Load()
 	m.mu.Unlock()
 	if !running || srv == nil || sandbox {
 		return nil
 	}
 	port := srv.HTTPPort()
 	pacURL := fmt.Sprintf("http://127.0.0.1:%d/proxy.pac?r=%d", port, srv.PACRev())
-	if err := core.ConfigureSystemProxy(pacURL, port, false); err != nil {
+	applied, err := m.configureSystemProxyGuarded(gen, pacURL, port)
+	if err != nil {
 		return err
 	}
-	_ = core.SetAntigravityProxyEnv(fmt.Sprintf("http://127.0.0.1:%d", port))
-	m.mu.Lock()
-	m.systemProxyApplied = true
-	m.mu.Unlock()
-	m.logs.Add("INFO", "Системный прокси и AG_LS_PROXY переприменены", fmt.Sprintf(":%d", port))
+	if applied {
+		m.mu.Lock()
+		if m.lifecycleGen.Load() == gen && m.running {
+			m.systemProxyApplied = true
+		}
+		m.mu.Unlock()
+		m.logs.Add("INFO", "Системный прокси и AG_LS_PROXY переприменены", fmt.Sprintf(":%d", port))
+	}
 	return nil
 }
 
-// ReconnectForProfile restarts the active tunnel when the PWP-5 transport profile changes.
-func (m *Manager) ReconnectForProfile(ctx context.Context, profile string) error {
+// SwitchTransportProfile hot-swaps the active PWP-5 transport profile ("auto", "stealth", "ip-bypass")
+// without tearing down LocalProxyServer, WinINet, TUN, or DoH.
+func (m *Manager) SwitchTransportProfile(ctx context.Context, profile string) error {
 	m.mu.Lock()
 	running := m.running
 	sandbox := m.sandboxMode
+	mux := m.mux
+	m.liveProfile = strings.ToLower(strings.TrimSpace(profile))
 	m.mu.Unlock()
-	if !running || sandbox {
-		m.ApplyLiveSettings()
+
+	m.applyLivePACAndProxyOnly()
+	if !running || sandbox || mux == nil {
 		return nil
 	}
-	m.logs.Add("INFO", "Смена профиля PWP-5", profile)
-	_, _ = m.Stop()
-	_, err := m.Start(ctx)
-	return err
+	m.logs.Add("INFO", "Бесшовное переключение профиля DPI", profile)
+	return mux.SwitchTransportProfile(ctx, profile, core.DPIProfile(dpiProfileFor(profile)))
+}
+
+// SwitchRegion cleanly switches the live exit region using Make-Before-Break draining (or Hard Cut for OAuth/403).
+func (m *Manager) SwitchRegion(ctx context.Context, region string, hardCut bool) error {
+	cfg := m.store.Snapshot()
+	m.mu.Lock()
+	running := m.running
+	sandbox := m.sandboxMode
+	mux := m.mux
+	m.liveRegion = strings.TrimSpace(region)
+	m.mu.Unlock()
+
+	m.applyLivePACAndProxyOnly()
+	if !running || sandbox || mux == nil {
+		return nil
+	}
+	m.logs.Add("INFO", "Переключение региона выхода", fmt.Sprintf("%s (failClosed=%v)", region, cfg.FailClosedRegion))
+	return mux.SwitchRegion(ctx, region, cfg.FailClosedRegion, hardCut)
+}
+
+// OnSystemResume wakes active tunnel carriers asynchronously on Windows resume/power wake events.
+func (m *Manager) OnSystemResume(reason string) {
+	m.mu.Lock()
+	running := m.running
+	sandbox := m.sandboxMode
+	mux := m.mux
+	m.mu.Unlock()
+	if !running || sandbox || mux == nil {
+		return
+	}
+	go func() {
+		_, _ = mux.TriggerInstantWake(reason)
+	}()
+}
+
+// ReconnectForProfile switches transport profile without dropping listeners or TUN.
+func (m *Manager) ReconnectForProfile(ctx context.Context, profile string) error {
+	return m.SwitchTransportProfile(ctx, profile)
 }
 
 // IsLocalPortFree reports whether 127.0.0.1:port can be bound.
@@ -545,39 +854,67 @@ func IsLocalPortFree(port int) bool {
 
 // ApplyMode toggles Windows Wintun TUN live when the engine is running.
 func (m *Manager) ApplyMode(mode string, fullTUN bool) error {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+	return m.applyModeLocked(mode, fullTUN)
+}
+
+func (m *Manager) applyModeLocked(mode string, fullTUN bool) error {
 	m.mu.Lock()
 	running := m.running
 	sandbox := m.sandboxMode
 	srv := m.proxySrv
 	m.mu.Unlock()
 
-	if !running || srv == nil {
-		return nil
-	}
 	enable := strings.EqualFold(strings.TrimSpace(mode), "tun")
 	if sandbox {
+		m.mu.Lock()
+		m.tunLastErr = ""
+		m.tunLastState = ""
+		m.mu.Unlock()
 		return nil
 	}
 	if enable && !core.IsProcessElevated() {
 		msg := "Для системного TUN-адаптера запустите PixelTunnel v4 от имени Администратора."
 		m.mu.Lock()
 		m.lastErr = msg
+		m.tunLastErr = msg
+		m.tunLastState = "admin_required"
 		m.mu.Unlock()
 		m.logs.Add("WARN", "TUN требует прав Администратора", msg)
 		return fmt.Errorf("%s", msg)
 	}
+	if !running || srv == nil {
+		if !enable && srv != nil {
+			_ = srv.SetTUNEnabled(false, false)
+		}
+		m.mu.Lock()
+		m.lastErr = ""
+		m.tunLastErr = ""
+		m.tunLastState = ""
+		m.mu.Unlock()
+		return nil
+	}
 	if err := srv.SetTUNEnabled(enable, fullTUN); err != nil {
+		tunState := "error"
+		if !core.IsProcessElevated() {
+			tunState = "admin_required"
+		}
 		m.mu.Lock()
 		m.lastErr = err.Error()
+		m.tunLastErr = err.Error()
+		m.tunLastState = tunState
 		m.mu.Unlock()
 		m.logs.Add("WARN", "Не удалось изменить режим TUN", err.Error())
 		return err
 	}
 	m.mu.Lock()
 	m.lastErr = ""
+	m.tunLastErr = ""
+	m.tunLastState = ""
 	m.mu.Unlock()
 	if enable {
-		m.logs.Add("INFO", "Системный TUN активен", "wintun.dll запущен")
+		m.logs.Add("INFO", "Системный TUN активен", fmt.Sprintf("wintun.dll запущен (%s)", core.TUNAdapterName))
 	} else {
 		m.logs.Add("INFO", "Переключено на Smart PAC", "")
 	}
@@ -593,21 +930,75 @@ func (m *Manager) RefreshPAC() {
 func (m *Manager) StartOAuthWindow() StatusDTO {
 	m.mu.Lock()
 	m.oauthUntil = time.Now().Add(OAuthWindowDuration)
+	m.oauthManualStopUntil = time.Time{}
 	m.mu.Unlock()
 	m.ApplyLiveSettings()
 	m.logs.Add("INFO", "Окно «Чистый OAuth 3 мин» активно", fmt.Sprintf("%d хостов OAuth/Turnstile", len(pac.DefaultOAuthTurnstileHosts)))
 	return m.Status()
 }
 
-// StopOAuthWindow closes the Clean OAuth window early.
+// StopOAuthWindow closes the Clean OAuth window early and enforces a 60s auto-arm cooldown.
 func (m *Manager) StopOAuthWindow() StatusDTO {
 	m.mu.Lock()
 	m.oauthUntil = time.Time{}
+	m.oauthManualStopUntil = time.Now().Add(60 * time.Second)
 	m.cleanBrowserNote = ""
 	m.mu.Unlock()
 	m.ApplyLiveSettings()
 	m.logs.Add("INFO", "Окно «Чистый OAuth» закрыто", "")
 	return m.Status()
+}
+
+// AutoArmOAuthWindow silently arms or refreshes the 3-minute Clean OAuth window when OAuth/challenge hosts are observed.
+func (m *Manager) AutoArmOAuthWindow(host, proc string) {
+	if m == nil {
+		return
+	}
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "" {
+		return
+	}
+	// Shared Google hosts (accounts.google.com / accounts.youtube.com) require an AI/IDE process caller so Gmail/YouTube never triggers OAuth mode.
+	if isSharedGoogleOAuthHost(h) && !core.IsAIProcessName(proc) {
+		return
+	}
+	now := m.now()
+	m.mu.Lock()
+	if !m.running {
+		m.mu.Unlock()
+		return
+	}
+	if !m.oauthManualStopUntil.IsZero() && now.Before(m.oauthManualStopUntil) {
+		m.mu.Unlock()
+		return
+	}
+	if !m.oauthUntil.IsZero() && m.oauthUntil.Sub(now) > 150*time.Second {
+		m.mu.Unlock()
+		return
+	}
+	m.oauthUntil = now.Add(OAuthWindowDuration)
+	hasSrv := m.proxySrv != nil
+	gen := m.lifecycleGen.Load()
+	bgCtx := m.bgCtx
+	m.mu.Unlock()
+
+	m.logs.Add("INFO", "Авто-активация окна «Чистый OAuth 3 мин»", fmt.Sprintf("%s (%s)", h, proc))
+	if hasSrv {
+		go func(expectedGen uint64, lifecycleCtx context.Context) {
+			if m.lifecycleGen.Load() != expectedGen {
+				return
+			}
+			if lifecycleCtx != nil && lifecycleCtx.Err() != nil {
+				return
+			}
+			m.ApplyLiveSettings()
+		}(gen, bgCtx)
+	}
+}
+
+func isSharedGoogleOAuthHost(host string) bool {
+	return host == "accounts.google.com" || strings.HasSuffix(host, ".accounts.google.com") ||
+		host == "accounts.youtube.com" || strings.HasSuffix(host, ".accounts.youtube.com")
 }
 
 // LaunchCleanOAuthBrowser activates the 3-min Clean OAuth window and opens an isolated --disable-quic Edge/Chrome window.
@@ -693,9 +1084,18 @@ func (m *Manager) BypassHosts() []string {
 	m.mu.Lock()
 	mux := m.mux
 	m.mu.Unlock()
-	out := []string{"185.103.103.162", "46.8.112.107"}
+	var snap core.MuxManagerSnapshot
+	hasSnap := false
 	if mux != nil {
-		snap := mux.Snapshot()
+		snap = mux.Snapshot()
+		hasSnap = true
+	}
+	return bypassHostsFromSnapshot(hasSnap, snap)
+}
+
+func bypassHostsFromSnapshot(hasSnap bool, snap core.MuxManagerSnapshot) []string {
+	out := []string{"185.103.103.162", "46.8.112.107"}
+	if hasSnap {
 		for _, n := range snap.Nodes {
 			if n.Host != "" {
 				out = append(out, n.Host)
@@ -714,6 +1114,8 @@ func (m *Manager) Status() StatusDTO {
 	running := m.running
 	startedAt := m.startedAt
 	lastErr := m.lastErr
+	mgrTunLastErr := m.tunLastErr
+	mgrTunLastState := m.tunLastState
 	sysApplied := m.systemProxyApplied
 	manifestVer := m.manifestVer
 	manifestDoc := m.manifestDoc
@@ -721,6 +1123,7 @@ func (m *Manager) Status() StatusDTO {
 	cleanNote := m.cleanBrowserNote
 	mux := m.mux
 	srv := m.proxySrv
+	bgCtx := m.bgCtx
 	oauthRemaining := 0
 	oauthActive := false
 	if !m.oauthUntil.IsZero() {
@@ -734,10 +1137,13 @@ func (m *Manager) Status() StatusDTO {
 	}
 	m.mu.Unlock()
 
-	clamped16KB := false
+	var muxSnap core.MuxManagerSnapshot
+	hasMuxSnap := false
 	if mux != nil {
-		clamped16KB = mux.Snapshot().Clamped16KB
+		muxSnap = mux.Snapshot()
+		hasMuxSnap = true
 	}
+	clamped16KB := hasMuxSnap && muxSnap.Clamped16KB
 	availableRegions := buildAvailableRegions(manifestDoc, clamped16KB)
 
 	state := "disconnected"
@@ -754,25 +1160,24 @@ func (m *Manager) Status() StatusDTO {
 		if !startedAt.IsZero() {
 			uptime = int64(time.Since(startedAt).Seconds())
 		}
-		if mux != nil {
-			ms := mux.Snapshot()
-			if ms.Connected {
+		if hasMuxSnap {
+			if muxSnap.Connected {
 				state = "connected"
-				if ms.Protocol != "" {
-					activeTransport = ms.Protocol
+				if muxSnap.Protocol != "" {
+					activeTransport = muxSnap.Protocol
 				}
-				activeNode = ms.ActiveNode
+				activeNode = muxSnap.ActiveNode
 				if connReg := inferConnectedRegionLabel(activeNode, manifestDoc); connReg != "" {
 					activeRegion = connReg
 				}
-				if ms.PingMs > 0 {
-					rtt = ms.PingMs
+				if muxSnap.PingMs > 0 {
+					rtt = muxSnap.PingMs
 				}
-			} else if ms.LastConnectError != "" && lastErr == "" {
-				lastErr = ms.LastConnectError
+			} else if muxSnap.LastConnectError != "" && lastErr == "" {
+				lastErr = muxSnap.LastConnectError
 			}
-			tx += ms.BytesUp
-			rx += ms.BytesDown
+			tx += muxSnap.BytesUp
+			rx += muxSnap.BytesDown
 		}
 		if srv != nil {
 			stx, srx, _ := srv.ByteCounters()
@@ -790,15 +1195,125 @@ func (m *Manager) Status() StatusDTO {
 		pacURL = fmt.Sprintf("http://127.0.0.1:%d/proxy.pac", httpPort)
 	}
 
-	wintunStatus := "%LOCALAPPDATA%\\PixelTunnel_v4 (wintun.dll, только при включении TUN)"
-	if cfg.Mode == "tun" {
-		wintunStatus = "Системный TUN выбран (требуется запуск от имени Администратора)"
+	isElevated := m.isElevated()
+	tunActive := false
+	tunState := "stopped"
+	tunAdapterName := core.TUNAdapterName
+	tunTCPFlows := 0
+	tunUDPFlows := 0
+	tunFakeIPs := 0
+	tunLastErr := mgrTunLastErr
+
+	if srv != nil {
+		ts := srv.TUNStatus()
+		tunActive = ts.Active
+		if strings.TrimSpace(ts.AdapterName) != "" {
+			tunAdapterName = ts.AdapterName
+		}
+		tunTCPFlows = ts.TCPFlows
+		tunUDPFlows = ts.UDPFlows
+		tunFakeIPs = ts.FakeIPEntries
+		switch {
+		case ts.Active:
+			tunState = "active"
+			tunLastErr = ""
+		case ts.Status == "admin_required":
+			tunState = "admin_required"
+			if ts.LastError != "" {
+				tunLastErr = ts.LastError
+			}
+		case ts.Status == "error" || ts.Status == "unsupported":
+			if strings.EqualFold(cfg.Mode, "tun") || tunLastErr != "" {
+				tunState = "error"
+				if ts.LastError != "" {
+					tunLastErr = ts.LastError
+				}
+			}
+		default:
+			tunState = "stopped"
+			if ts.LastError != "" && tunLastErr == "" && strings.EqualFold(cfg.Mode, "tun") {
+				tunLastErr = ts.LastError
+			}
+		}
+	}
+	if !tunActive {
+		if mgrTunLastState != "" && (tunState == "stopped" || tunState == "") {
+			tunState = mgrTunLastState
+		}
+		if !isElevated && strings.EqualFold(cfg.Mode, "tun") && tunState == "stopped" {
+			tunState = "admin_required"
+		}
+		if tunLastErr != "" && tunState == "stopped" {
+			if !isElevated {
+				tunState = "admin_required"
+			} else {
+				tunState = "error"
+			}
+		}
+	}
+
+	wintunStatus := fmt.Sprintf("Остановлен (%s · драйвер wintun готов)", tunAdapterName)
+	switch {
+	case tunActive:
+		wintunStatus = fmt.Sprintf("Активен (%s · TCP:%d · UDP:%d · IP:%d)", tunAdapterName, tunTCPFlows, tunUDPFlows, tunFakeIPs)
+	case tunState == "admin_required":
+		wintunStatus = "Нужны права Администратора (UAC) для драйвера wintun"
+	case tunState == "error" && tunLastErr != "":
+		wintunStatus = fmt.Sprintf("Ошибка Wintun: %s", tunLastErr)
+	case !isElevated:
+		wintunStatus = fmt.Sprintf("Остановлен (%s · для TUN нужны права Администратора)", tunAdapterName)
 	}
 
 	effectiveSticky := cfg.StickyRegion
 	if effectiveSticky != "auto" && !hasRegionCode(availableRegions, effectiveSticky) {
 		effectiveSticky = "auto"
 	}
+
+	activeRegCode := inferRegionCodeFromText(activeRegion, activeNode)
+	if activeRegCode == "" && effectiveSticky != "auto" {
+		activeRegCode = strings.ToUpper(strings.TrimSpace(effectiveSticky))
+	}
+	if state == "connected" && activeRegCode != "" && bgCtx != nil {
+		m.maybeRefreshAIPulse(bgCtx, activeRegCode)
+	}
+	regHealth := m.snapshotRegionHealth()
+	activeHealth := regHealth[activeRegCode]
+	altRegCode := ""
+	for _, r := range availableRegions {
+		c := strings.ToUpper(strings.TrimSpace(r.Code))
+		if c == "" || c == "AUTO" || c == activeRegCode || regHealth[c] == "fail" {
+			continue
+		}
+		altRegCode = c
+		break
+	}
+	extDesync := m.detectExternalDesyncCached()
+	lastRegErr := m.LastRegionError()
+	var activeInc *IncidentDTO
+	if m.incidents != nil {
+		var radarEntries []core.RouteRadarEntry
+		if srv != nil && srv.Radar() != nil {
+			radarEntries = srv.Radar().List(80)
+		}
+		activeInc = m.incidents.Evaluate(IncidentInput{
+			Connected:          state == "connected",
+			SandboxMode:        m.IsSandbox(),
+			Mode:               cfg.Mode,
+			ExternalDesyncTool: extDesync,
+			FailClosedRegion:   cfg.FailClosedRegion,
+			LastRegionError:    lastRegErr,
+			HTTPPort:           httpPort,
+			SOCKSPort:          socksPort,
+			ActiveRegionCode:   activeRegCode,
+			ActiveRegionHealth: activeHealth,
+			AltRegionCode:      altRegCode,
+			CustomDomains:      cfg.CustomDomains,
+			BypassHosts:        bypassHostsFromSnapshot(hasMuxSnap, muxSnap),
+			RadarEntries:       radarEntries,
+		})
+	}
+	effProf := m.EffectiveProfileLabel(cfg.Profile, activeTransport)
+	prismState := computePrismState(state, cfg.Mode, cfg.Profile, activeTransport, clamped16KB, tunLastErr, lastRegErr, activeInc)
 
 	return StatusDTO{
 		State:               state,
@@ -821,15 +1336,27 @@ func (m *Manager) Status() StatusDTO {
 		SOCKS5Addr:          fmt.Sprintf("127.0.0.1:%d", socksPort),
 		SystemProxyApplied:  sysApplied,
 		ManifestVersion:     manifestVer,
-		ExternalDesyncTool:  core.DetectExternalPacketDesyncTool(),
+		ExternalDesyncTool:  extDesync,
 		LegacyRunningNotice: legacyNotice,
 		LastError:           lastErr,
 		WintunStatus:        wintunStatus,
+		IsElevated:          isElevated,
+		TUNActive:           tunActive,
+		TUNState:            tunState,
+		TUNAdapterName:      tunAdapterName,
+		TUNTCPFlows:         tunTCPFlows,
+		TUNUDPFlows:         tunUDPFlows,
+		TUNFakeIPs:          tunFakeIPs,
+		TUNLastError:        tunLastErr,
 		OAuthActive:         oauthActive,
 		OAuthRemainingSec:   oauthRemaining,
 		OAuthHostsCount:     len(pac.DefaultOAuthTurnstileHosts),
 		CleanBrowserCmd:     buildCleanBrowserCmd(httpPort),
 		CleanBrowserNote:    cleanNote,
+		EffectiveProfile:    effProf,
+		PrismState:          prismState,
+		RegionHealth:        regHealth,
+		ActiveIncident:      activeInc,
 		RecentLogs:          m.logs.Snapshot(25),
 	}
 }
@@ -925,12 +1452,15 @@ func ProbeLiveUpstream(ctx context.Context) map[string]any {
 func boolPtr(v bool) *bool { return &v }
 
 func detectLegacyV3RunningNotice() string {
-	conn, err := net.DialTimeout("tcp", "127.0.0.1:17890", 150*time.Millisecond)
+	if pid, exe := core.FindTCPPortOwner(17890); exe != "" {
+		return fmt.Sprintf("Порт :17890 занят процессом %s (PID %d). Новый v4 запущен на :17900/:17898 и не мешает ему.", exe, pid)
+	}
+	conn, err := net.DialTimeout("tcp", "127.0.0.1:17890", 100*time.Millisecond)
 	if err != nil {
 		return ""
 	}
 	_ = conn.Close()
-	return "Обнаружен работающий PixelTunnel v3 (:17890). Новый v4 запущен на отдельных портах :17900/:17898 и не мешает старому."
+	return "Порт :17890 занят другой программой. Новый v4 запущен на отдельных портах :17900/:17898 и не мешает ей."
 }
 
 func dpiProfileFor(profile string) int {
@@ -947,12 +1477,325 @@ func dpiProfileFor(profile string) int {
 func transportLabelForProfile(profile string) string {
 	switch profile {
 	case "stealth":
-		return "Hydra-16 v2 (подключение…)"
+		return "Анти-16КБ · Hydra-16 (подключение…)"
 	case "ip-bypass":
-		return "Phantom-TLS (подключение…)"
+		return "Резерв CF · Hydra-16 (подключение…)"
 	default:
-		return "PWP-5 Direct (подключение…)"
+		return "PWP-5 Авто (подключение…)"
 	}
+}
+
+// EffectiveProfileLabel returns a concise human-readable transport summary for headers and telemetry.
+func (m *Manager) EffectiveProfileLabel(profile, activeTransport string) string {
+	switch strings.ToLower(strings.TrimSpace(profile)) {
+	case "stealth":
+		return "Анти-16КБ · Hydra-16"
+	case "ip-bypass":
+		return "Резерв CF · Hydra-16"
+	default:
+		low := strings.ToLower(activeTransport)
+		switch {
+		case strings.Contains(low, "hydra"):
+			return "Авто → Анти-16КБ"
+		case strings.Contains(low, "phantom"):
+			return "Авто → Phantom-TLS"
+		case strings.Contains(low, "pwp5-mux") || strings.Contains(low, "mux"):
+			return "Авто → Direct Mux"
+		default:
+			return "Авто"
+		}
+	}
+}
+
+// ClockOffsetSec returns PWP-5 clock skew relative to upstream servers in seconds.
+func (m *Manager) ClockOffsetSec() int64 {
+	m.mu.Lock()
+	mux := m.mux
+	m.mu.Unlock()
+	if mux == nil {
+		return 0
+	}
+	return mux.Snapshot().ClockOffsetSec
+}
+
+// DiagSnapshot returns live PWP-5/Hydra-16/DPIAutoTuner telemetry for diagnostics and Support Passport.
+func (m *Manager) DiagSnapshot() core.PWP5DiagSnapshot {
+	m.mu.Lock()
+	mux := m.mux
+	m.mu.Unlock()
+	if mux == nil {
+		return core.PWP5DiagSnapshot{DPITrace: []string{}, PhantomNegCached: []string{}}
+	}
+	return mux.DiagSnapshot()
+}
+
+// RunDiagMatrix executes the core 3-node multi-carrier probe matrix when connected or configured.
+func (m *Manager) RunDiagMatrix(ctx context.Context) core.DiagMatrixReport {
+	m.mu.Lock()
+	mux := m.mux
+	res := m.resolver
+	doc := m.manifestDoc
+	m.mu.Unlock()
+	if mux == nil {
+		return core.DiagMatrixReport{}
+	}
+	cfg := core.DefaultEngineConfig()
+	if doc != nil {
+		core.ApplyManifestToConfig(cfg, doc)
+	}
+	return mux.RunDiagMatrix(ctx, cfg, res, nil)
+}
+
+// QueryAIPulse returns cached or live server-side AI reachability telemetry from XRayRunner.
+func (m *Manager) QueryAIPulse(ctx context.Context) *core.AIPulseResponse {
+	m.mu.Lock()
+	srv := m.proxySrv
+	m.mu.Unlock()
+	if srv == nil || srv.XRay() == nil {
+		return nil
+	}
+	return srv.XRay().QueryAIPulse(ctx)
+}
+
+// RadarStats returns aggregate RouteRadar counters (never exposing full user browsing history in reports).
+func (m *Manager) RadarStats() (total, direct, proxied, suspectedBlocked int, blockedHosts []string) {
+	m.mu.Lock()
+	srv := m.proxySrv
+	m.mu.Unlock()
+	if srv == nil || srv.Radar() == nil {
+		return 0, 0, 0, 0, nil
+	}
+	entries := srv.Radar().List(100)
+	seen := make(map[string]bool)
+	for _, e := range entries {
+		total++
+		if strings.EqualFold(e.Action, "PROXY") {
+			proxied++
+		} else {
+			direct++
+		}
+		if e.SuspectedBlocked {
+			suspectedBlocked++
+			if h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(e.Domain), ".")); h != "" && !seen[h] {
+				seen[h] = true
+				blockedHosts = append(blockedHosts, h)
+			}
+		}
+	}
+	return total, direct, proxied, suspectedBlocked, blockedHosts
+}
+
+// RadarEntries returns up to limit recent RouteRadar entries for local incident detection.
+func (m *Manager) RadarEntries(limit int) []core.RouteRadarEntry {
+	m.mu.Lock()
+	srv := m.proxySrv
+	m.mu.Unlock()
+	if srv == nil || srv.Radar() == nil {
+		return nil
+	}
+	return srv.Radar().List(limit)
+}
+
+// RecordRadarEvent appends a RouteRadar entry on the running LocalProxyServer.
+func (m *Manager) RecordRadarEvent(ent core.RouteRadarEntry) {
+	m.mu.Lock()
+	srv := m.proxySrv
+	m.mu.Unlock()
+	if srv != nil && srv.Radar() != nil {
+		srv.Radar().Record(ent)
+	}
+}
+
+// RecentXRayEvents returns up to limit formatted recent XRayEventBus events.
+func (m *Manager) RecentXRayEvents(limit int) []string {
+	m.mu.Lock()
+	mux := m.mux
+	m.mu.Unlock()
+	if mux == nil || mux.EventsBus() == nil {
+		return nil
+	}
+	evs := mux.EventsBus().Recent()
+	if limit > 0 && len(evs) > limit {
+		evs = evs[len(evs)-limit:]
+	}
+	out := make([]string, 0, len(evs))
+	for _, ev := range evs {
+		out = append(out, fmt.Sprintf("[%s] %s/%s: %s", ev.Kind, ev.Carrier, ev.Node, ev.Detail))
+	}
+	return out
+}
+
+// LastRegionError returns the most recent FailClosedRegion error message from MuxManager.
+func (m *Manager) LastRegionError() string {
+	m.mu.Lock()
+	mux := m.mux
+	m.mu.Unlock()
+	if mux == nil {
+		return ""
+	}
+	return mux.LastRegionError()
+}
+
+// RecentLogs returns formatted engine log strings up to limit.
+func (m *Manager) RecentLogs(limit int) []string {
+	entries := m.logs.Snapshot(limit)
+	out := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if e.Detail != "" {
+			out = append(out, fmt.Sprintf("%s [%s] %s (%s)", e.Time, e.Level, e.Msg, e.Detail))
+		} else {
+			out = append(out, fmt.Sprintf("%s [%s] %s", e.Time, e.Level, e.Msg))
+		}
+	}
+	return out
+}
+
+// ClearNegativeCachesForNetFP clears negative transport caches for the current network.
+func (m *Manager) ClearNegativeCachesForNetFP() {
+	m.mu.Lock()
+	mux := m.mux
+	m.mu.Unlock()
+	if mux != nil {
+		mux.ClearNegativeCachesForNetFP()
+	}
+}
+
+// Clamped16KB reports whether the live PWP-5 multiplexer observed TSPU 16KB clamping.
+func (m *Manager) Clamped16KB() bool {
+	m.mu.Lock()
+	mux := m.mux
+	m.mu.Unlock()
+	if mux == nil {
+		return false
+	}
+	return mux.Snapshot().Clamped16KB
+}
+
+// DismissIncident temporarily hides the given Ghost-Bar incident alert for 15 minutes.
+func (m *Manager) DismissIncident(id string) {
+	if m != nil && m.incidents != nil {
+		m.incidents.Dismiss(id)
+	}
+}
+
+func (m *Manager) now() time.Time {
+	if m != nil && m.nowFn != nil {
+		return m.nowFn()
+	}
+	return time.Now()
+}
+
+func (m *Manager) detectExternalDesyncCached() string {
+	if m == nil || m.IsSandbox() {
+		return ""
+	}
+	const cacheTTL = 20 * time.Second
+	now := m.now()
+	m.extDesyncMu.Lock()
+	defer m.extDesyncMu.Unlock()
+	if !m.lastExtDesyncAt.IsZero() && now.Sub(m.lastExtDesyncAt) < cacheTTL {
+		return m.cachedExtDesync
+	}
+	fn := m.detectDesyncFn
+	if fn == nil {
+		fn = core.DetectExternalPacketDesyncTool
+	}
+	m.cachedExtDesync = fn()
+	m.lastExtDesyncAt = now
+	return m.cachedExtDesync
+}
+
+func (m *Manager) maybeRefreshAIPulse(parentCtx context.Context, regionCode string) {
+	if parentCtx == nil || parentCtx.Err() != nil {
+		return
+	}
+	reg := strings.ToUpper(strings.TrimSpace(regionCode))
+	if reg == "" || reg == "AUTO" || m.IsSandbox() {
+		return
+	}
+	now := m.now()
+	m.pulseMu.Lock()
+	if m.pulseInFlight || (!m.lastPulseAt.IsZero() && now.Sub(m.lastPulseAt) < 5*time.Minute) {
+		m.pulseMu.Unlock()
+		return
+	}
+	m.pulseInFlight = true
+	m.lastPulseAt = now
+	m.pulseMu.Unlock()
+
+	go func(lifeCtx context.Context, targetReg string) {
+		defer func() {
+			m.pulseMu.Lock()
+			m.pulseInFlight = false
+			m.pulseMu.Unlock()
+		}()
+		ctx, cancel := context.WithTimeout(lifeCtx, 4*time.Second)
+		resp := m.QueryAIPulse(ctx)
+		cancel()
+		if resp == nil || lifeCtx.Err() != nil {
+			return
+		}
+		state := "ok"
+		for _, p := range resp.Providers {
+			if p.HTTPCode == 403 || p.HTTPCode == 451 || strings.EqualFold(p.Status, "down") {
+				state = "fail"
+				break
+			}
+			if strings.EqualFold(p.Status, "degraded") {
+				state = "warn"
+			}
+		}
+		if !resp.OK && state == "ok" {
+			state = "warn"
+		}
+		m.pulseMu.Lock()
+		if m.regionHealth == nil {
+			m.regionHealth = make(map[string]regionHealthEntry)
+		}
+		m.regionHealth[targetReg] = regionHealthEntry{
+			state:     state,
+			expiresAt: m.now().Add(10 * time.Minute),
+		}
+		m.pulseMu.Unlock()
+	}(parentCtx, reg)
+}
+
+func (m *Manager) snapshotRegionHealth() map[string]string {
+	now := time.Now()
+	m.pulseMu.Lock()
+	defer m.pulseMu.Unlock()
+	if len(m.regionHealth) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(m.regionHealth))
+	for k, v := range m.regionHealth {
+		if now.Before(v.expiresAt) {
+			out[k] = v.state
+		} else {
+			delete(m.regionHealth, k)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func computePrismState(state, mode, profile, activeTransport string, clamped16KB bool, tunLastErr, lastRegErr string, inc *IncidentDTO) string {
+	switch state {
+	case "disconnected", "":
+		return "idle"
+	case "connecting":
+		return "sync"
+	}
+	if (inc != nil && inc.Severity == "critical") || (strings.EqualFold(mode, "tun") && strings.TrimSpace(tunLastErr) != "") || strings.TrimSpace(lastRegErr) != "" {
+		return "warn"
+	}
+	tLow := strings.ToLower(activeTransport)
+	if clamped16KB || (strings.EqualFold(profile, "auto") && (strings.Contains(tLow, "hydra") || strings.Contains(tLow, "cf"))) {
+		return "heal"
+	}
+	return "live"
 }
 
 func buildCleanBrowserCmd(httpPort int) string {

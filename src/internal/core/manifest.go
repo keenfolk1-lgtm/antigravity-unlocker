@@ -658,7 +658,7 @@ func newManifestHTTPClient(resolver *DohResolver, forcedSNI, decoySNI string) (*
 			SNI:            sni,
 			Profile:        "chrome",
 			DPIProfile:     DPIProfileTlsRecordSplit,
-			EnableSplit:    true,
+			EnableSplit:    DetectExternalPacketDesyncTool() == "",
 			ForceHTTP1ALPN: true,
 			ConnectTimeout: 1800 * time.Millisecond,
 			DialControl:    ctrl,
@@ -714,6 +714,9 @@ func FetchLatestManifest(ctx context.Context, resolver *DohResolver, opts Manife
 
 	urls := defaultManifestURLs(githubURL, opts.EdgeURLs)
 
+	raceCtx, raceCancel := context.WithCancel(ctx)
+	defer raceCancel()
+
 	// Collect all fetch tasks (HTTP URLs + DoH TXT) and run them in parallel.
 	tasks := make([]func() fetchResult, 0, len(urls)+1)
 
@@ -723,8 +726,8 @@ func FetchLatestManifest(ctx context.Context, resolver *DohResolver, opts Manife
 	for _, item := range urls {
 		item := item // capture
 		tasks = append(tasks, func() fetchResult {
-			if ctx.Err() != nil {
-				return fetchResult{err: ctx.Err()}
+			if raceCtx.Err() != nil {
+				return fetchResult{err: raceCtx.Err()}
 			}
 			u, perr := url.Parse(item.url)
 			if perr != nil {
@@ -738,7 +741,7 @@ func FetchLatestManifest(ctx context.Context, resolver *DohResolver, opts Manife
 				return fetchResult{err: fmt.Errorf("skipping failed host %s", hostKey)}
 			}
 
-			reqCtx, reqCancel := context.WithTimeout(ctx, 2200*time.Millisecond)
+			reqCtx, reqCancel := context.WithTimeout(raceCtx, 2200*time.Millisecond)
 			defer reqCancel()
 			req, rerr := http.NewRequestWithContext(reqCtx, http.MethodGet, item.url, nil)
 			if rerr != nil {
@@ -755,9 +758,9 @@ func FetchLatestManifest(ctx context.Context, resolver *DohResolver, opts Manife
 			}
 
 			resp, derr := c.Do(req)
-			if derr != nil && isDirectEdgeIP && !isRawTCPDialError(derr) && !isLoopbackHostOrIP(u.Hostname()) && ctx.Err() == nil {
+			if derr != nil && isDirectEdgeIP && !isRawTCPDialError(derr) && !isLoopbackHostOrIP(u.Hostname()) && raceCtx.Err() == nil {
 				reqCancel()
-				reqCtx2, reqCancel2 := context.WithTimeout(ctx, 2200*time.Millisecond)
+				reqCtx2, reqCancel2 := context.WithTimeout(raceCtx, 2200*time.Millisecond)
 				defer reqCancel2()
 				if req2, rerr2 := http.NewRequestWithContext(reqCtx2, http.MethodGet, item.url, nil); rerr2 == nil {
 					req2.Host = item.sni
@@ -789,10 +792,10 @@ func FetchLatestManifest(ctx context.Context, resolver *DohResolver, opts Manife
 	// DoH TXT task
 	if resolver != nil {
 		tasks = append(tasks, func() fetchResult {
-			if ctx.Err() != nil {
-				return fetchResult{err: ctx.Err()}
+			if raceCtx.Err() != nil {
+				return fetchResult{err: raceCtx.Err()}
 			}
-			txts, terr := resolver.LookupTXT(ctx, DefaultDohTXTDomain)
+			txts, terr := resolver.LookupTXT(raceCtx, DefaultDohTXTDomain)
 			if terr != nil {
 				return fetchResult{err: terr}
 			}
@@ -816,39 +819,71 @@ func FetchLatestManifest(ctx context.Context, resolver *DohResolver, opts Manife
 		})
 	}
 
-	// Run all tasks in parallel and collect results.
+	// Run all tasks in parallel and collect results with B3-safe grace window.
+	currentVer := int64(0)
+	if opts.VersionFilePath != "" {
+		currentVer = ReadPersistedManifestVersion(opts.VersionFilePath)
+	}
 	resultCh := make(chan fetchResult, len(tasks))
 	for _, task := range tasks {
 		task := task
 		go func() { resultCh <- task() }()
 	}
 
-	// Collect all results, pick the one with the highest valid ver.
 	var bestDoc *ManifestDocument
 	var bestEnv, bestSrc string
 	var lastErr error
-	for i := 0; i < len(tasks); i++ {
-		r := <-resultCh
-		if r.err != nil {
+	var graceTimer *time.Timer
+	var graceC <-chan time.Time
+	defer func() {
+		if graceTimer != nil {
+			graceTimer.Stop()
+		}
+	}()
+
+collectLoop:
+	for remaining := len(tasks); remaining > 0; {
+		select {
+		case <-ctx.Done():
 			if lastErr == nil {
-				lastErr = r.err
+				lastErr = ctx.Err()
 			}
-			continue
-		}
-		if r.doc == nil {
-			continue
-		}
-		if !manifestHasUsableSecret(r.doc) {
-			if bestDoc == nil {
+			break collectLoop
+		case <-graceC:
+			break collectLoop
+		case r := <-resultCh:
+			remaining--
+			if r.err != nil {
+				if lastErr == nil {
+					lastErr = r.err
+				}
+				continue
+			}
+			if r.doc == nil {
+				continue
+			}
+			if !manifestHasUsableSecret(r.doc) {
+				if bestDoc == nil {
+					bestDoc, bestEnv, bestSrc = r.doc, r.env, r.src
+				}
+				continue
+			}
+			if bestDoc == nil || !manifestHasUsableSecret(bestDoc) || r.doc.Ver > bestDoc.Ver ||
+				(r.doc.Ver == bestDoc.Ver && manifestSourceRank(r.src, r.doc) > manifestSourceRank(bestSrc, bestDoc)) {
 				bestDoc, bestEnv, bestSrc = r.doc, r.env, r.src
 			}
-			continue
-		}
-		if bestDoc == nil || !manifestHasUsableSecret(bestDoc) || r.doc.Ver > bestDoc.Ver ||
-			(r.doc.Ver == bestDoc.Ver && manifestSourceRank(r.src, r.doc) > manifestSourceRank(bestSrc, bestDoc)) {
-			bestDoc, bestEnv, bestSrc = r.doc, r.env, r.src
+			// Exit early only on strictly newer signed manifest with usable secret, or start a 400ms grace window
+			// so faster stale mirrors never suppress fresher Edge/DoH manifests.
+			if currentVer > 0 && bestDoc.Ver > currentVer {
+				break collectLoop
+			}
+			if graceTimer == nil {
+				graceTimer = time.NewTimer(400 * time.Millisecond)
+				graceC = graceTimer.C
+			}
 		}
 	}
+	raceCancel()
 
 	if bestDoc == nil {
 		return nil, "", lastErr

@@ -6,6 +6,13 @@ import (
 	"time"
 )
 
+// RootCause describes one ranked cause detected during causal evaluation.
+type RootCause struct {
+	ID       string `json:"id"`
+	Severity string `json:"severity"` // "ok" | "warn" | "critical"
+	Headline string `json:"headline"`
+}
+
 // NodeStatus represents one step in the 5-node diagnostic scanner.
 type NodeStatus struct {
 	ID        string `json:"id"`
@@ -15,12 +22,15 @@ type NodeStatus struct {
 	Summary   string `json:"summary"`
 }
 
-// AdviceCard describes an actionable remediation card in Russian.
+// AdviceCard describes an actionable remediation card in Russian with an optional 1-click Action.
 type AdviceCard struct {
-	ID     string `json:"id"`
-	Title  string `json:"title"`
-	Detail string `json:"detail"`
-	Action string `json:"action,omitempty"`
+	ID          string `json:"id"`
+	Severity    string `json:"severity,omitempty"` // "critical" | "warn" | "info"
+	Title       string `json:"title"`
+	Detail      string `json:"detail"`
+	ButtonLabel string `json:"button_label,omitempty"`
+	Action      string `json:"action,omitempty"`
+	External    bool   `json:"external,omitempty"`
 }
 
 // ServiceCheck describes a single upstream service reachability check through the proxy.
@@ -30,12 +40,15 @@ type ServiceCheck struct {
 	OK        bool   `json:"ok"`
 	Status    int    `json:"status"`
 	LatencyMs int64  `json:"latency_ms"`
+	GeoBlock  bool   `json:"geo_block,omitempty"`
 	Detail    string `json:"detail"`
 }
 
-// CausalReport is the Diagnostics 3.0 output.
+// CausalReport is the Diagnostics output across all 5 chain nodes, root causes, and actionable advice.
 type CausalReport struct {
 	RootCauseID string            `json:"root_cause_id"`
+	RootCauses  []RootCause       `json:"root_causes,omitempty"`
+	Symptom     string            `json:"symptom,omitempty"`
 	Severity    string            `json:"severity"` // "ok" | "warn" | "critical"
 	Headline    string            `json:"headline"`
 	Explanation string            `json:"explanation"`
@@ -49,49 +62,95 @@ type CausalReport struct {
 
 // SignalSnapshot captures raw probe observations for deterministic causal evaluation.
 type SignalSnapshot struct {
-	InternetReachable bool
-	NetLatencyMs      int64
-	ForeignTUNActive  bool
-	ForeignTUNName    string
-	PACReachable        bool
-	PACLatencyMs        int64
-	PACPort             int
-	SOCKSPort           int
-	EngineState         string // "disconnected" | "preview" | "connected" | "error"
-	ActiveTransport     string
-	ClockSkewWarning    bool
-	TSPU16KBSuspected   bool
-	AIReachable         bool
-	AILatencyMs         int64
-	AIProbeSummary      string
-	IneligibleTiers     int
-	ApplySystemProxy    bool
-	Mode                string
-	ExternalDesyncTool  string
-	SystemAutoConfigURL string
-	AGLSProxyEnv        string
-	PACMismatch         bool
-	AGEnvMissing        bool
-	TUNZapretConflict   bool
-	AntigravityFailed   bool
-	Services            []ServiceCheck
+	Symptom               string
+	InternetReachable     bool
+	NetLatencyMs          int64
+	CaptivePortalDetected bool
+	ForeignTUNActive      bool
+	ForeignTUNName        string
+	PACReachable          bool
+	PACLatencyMs          int64
+	PACPort               int
+	SOCKSPort             int
+	EngineState           string // "disconnected" | "connecting" | "preview" | "connected" | "error"
+	ActiveTransport       string
+	ActiveRegion          string
+	AvailableRegions      []string
+	ClockSkewWarning      bool
+	ClockOffsetSec        int64
+	TSPU16KBSuspected     bool
+	Clamped16KB           bool
+	DPIStrategy           string
+	AIReachable           bool
+	AILatencyMs           int64
+	AIProbeSummary        string
+	AIGeoBlocked          bool
+	AIPulseDegraded       bool
+	IneligibleTiers       int
+	ApplySystemProxy      bool
+	Mode                  string
+	ExternalDesyncTool    string
+	SystemAutoConfigURL   string
+	ProxyEnable           uint32
+	ProxyServer           string
+	ManualProxyConflict   bool
+	AGLSProxyEnv          string
+	PACMismatch           bool
+	AGEnvMissing          bool
+	TUNZapretConflict     bool
+	TUNActive             bool
+	TUNAdapterName        string
+	TUNAdapterUp          bool
+	TUNProbeRan           bool
+	TUNLastError          string
+	IsElevated            bool
+	TUNDirectIP           string
+	TUNDirectIPLatMs      int64
+	TUNDirectIPErr        string
+	IPv6LeakDetected      bool
+	Port17890Owner        string
+	HostsAnomalies        []string
+	AVMitmIssuer          string
+	IDELeakedCount        int
+	IDELeakedProc         string
+	TelegramSOCKSOK       bool
+	TelegramSOCKSChecked  bool
+	AntigravityFailed     bool
+	SiteHost              string
+	SiteInProxy           bool
+	SiteFailed            bool
+	Services              []ServiceCheck
 }
 
-// EvaluateCausality computes the single primary root cause and 5-node scanner state.
+func firstAlternativeRegion(active string, avail []string) string {
+	act := strings.ToUpper(strings.TrimSpace(active))
+	for _, r := range avail {
+		up := strings.ToUpper(strings.TrimSpace(r))
+		if up != "" && up != "AUTO" && up != act {
+			return up
+		}
+	}
+	if act == "AT" {
+		return "NL"
+	}
+	return "AT"
+}
+
+// EvaluateCausality computes ordered RootCauses, primary root cause, 5-node status, and AdviceCards.
 func EvaluateCausality(s SignalSnapshot) CausalReport {
 	nodes := []NodeStatus{
 		buildNetNode(s),
 		buildTransportNode(s),
-		buildPACNode(s),
+		buildRouteNode(s),
 		buildAccountHygieneNode(s),
 		buildAINode(s),
 	}
 
-	pacReg := strings.TrimSpace(s.SystemAutoConfigURL)
+	pacReg := RedactSensitiveURL(strings.TrimSpace(s.SystemAutoConfigURL))
 	if pacReg == "" {
 		pacReg = "не задан"
 	}
-	agEnv := strings.TrimSpace(s.AGLSProxyEnv)
+	agEnv := RedactSensitiveURL(strings.TrimSpace(s.AGLSProxyEnv))
 	if agEnv == "" {
 		agEnv = "не задан"
 	}
@@ -107,152 +166,493 @@ func EvaluateCausality(s SignalSnapshot) CausalReport {
 	if s.PACPort > 0 || s.SOCKSPort > 0 {
 		portsStr = fmt.Sprintf("HTTP :%d / SOCKS5 :%d", s.PACPort, s.SOCKSPort)
 	}
+	tunAdapter := strings.TrimSpace(s.TUNAdapterName)
+	if tunAdapter == "" {
+		tunAdapter = "PixelTunnel v4"
+	}
+
+	sysInfo := map[string]string{
+		"pac_registry":    pacReg,
+		"ag_ls_proxy":     agEnv,
+		"ports":           portsStr,
+		"mode":            modeStr,
+		"external_desync": desync,
+		"is_elevated":     fmt.Sprintf("%v", s.IsElevated),
+		"tun_active":      fmt.Sprintf("%v", s.TUNActive),
+		"tun_adapter":     tunAdapter,
+		"clock_skew_sec":  fmt.Sprintf("%d", s.ClockOffsetSec),
+		"clamped_16kb":    fmt.Sprintf("%v", s.Clamped16KB),
+		"ipv6_leak":       fmt.Sprintf("%v", s.IPv6LeakDetected),
+		"ineligible_tiers": fmt.Sprintf("%d", s.IneligibleTiers),
+	}
+	if s.Port17890Owner != "" {
+		sysInfo["port_17890_owner"] = s.Port17890Owner
+	}
+	if s.ManualProxyConflict && s.ProxyServer != "" {
+		sysInfo["manual_proxy"] = RedactSensitiveURL(s.ProxyServer)
+	}
+	if s.AVMitmIssuer != "" {
+		sysInfo["av_mitm"] = s.AVMitmIssuer
+	}
+	if len(s.HostsAnomalies) > 0 {
+		sysInfo["hosts_anomalies"] = strings.Join(s.HostsAnomalies, "; ")
+	}
+	if s.IDELeakedCount > 0 {
+		sysInfo["ide_leaked_sockets"] = fmt.Sprintf("%d (%s)", s.IDELeakedCount, s.IDELeakedProc)
+	}
+	if s.TUNProbeRan {
+		sysInfo["tun_adapter_up"] = fmt.Sprintf("%v", s.TUNAdapterUp)
+	}
+	if s.TUNDirectIP != "" {
+		sysInfo["tun_direct_ip"] = s.TUNDirectIP
+	} else if s.TUNDirectIPErr != "" {
+		sysInfo["tun_direct_ip"] = "err: " + s.TUNDirectIPErr
+	}
+	if strings.TrimSpace(s.TUNLastError) != "" {
+		sysInfo["tun_last_error"] = strings.TrimSpace(s.TUNLastError)
+	}
 
 	rep := CausalReport{
-		Severity: "ok",
-		Actions:  []AdviceCard{},
-		Nodes:    nodes,
-		Services: append([]ServiceCheck(nil), s.Services...),
-		SystemInfo: map[string]string{
-			"pac_registry":    pacReg,
-			"ag_ls_proxy":     agEnv,
-			"ports":           portsStr,
-			"mode":            modeStr,
-			"external_desync": desync,
-		},
+		Symptom:     s.Symptom,
+		Severity:    "ok",
+		Actions:     []AdviceCard{},
+		Nodes:       nodes,
+		Services:    append([]ServiceCheck(nil), s.Services...),
+		SystemInfo:  sysInfo,
 		GeneratedAt: time.Now().Format("2006-01-02 15:04:05"),
 	}
 
-	switch {
-	case !s.InternetReachable:
-		rep.RootCauseID = "CAUSE_NO_INTERNET"
-		rep.Severity = "critical"
-		rep.Headline = "Нет базового доступа в сеть"
-		rep.Explanation = "Локальный сетевой интерфейс не отвечает. Проверьте Wi-Fi/кабель или сторонние файрволы до запуска обхода."
-		rep.Actions = append(rep.Actions, AdviceCard{
-			ID:     "check_nic",
-			Title:  "Проверьте подключение к интернету",
-			Detail: "Убедитесь, что открываются локальные сайты (.ru) без прокси, затем повторите диагностику.",
-		})
+	var causes []RootCause
+	var primaryExpl string
 
-	case s.ForeignTUNActive:
-		rep.RootCauseID = "CAUSE_FOREIGN_TUN"
-		rep.Severity = "warn"
-		rep.Headline = fmt.Sprintf("Обнаружен сторонний TUN-адаптер (%s)", s.ForeignTUNName)
-		rep.Explanation = "Другой VPN или системный перехватчик маршрутизирует трафик в свой интерфейс и может конфликтовать с режимом TUN."
-		rep.Actions = append(rep.Actions, AdviceCard{
-			ID:     "disable_foreign_vpn",
-			Title:  "Отключите сторонний VPN на время работы",
-			Detail: "Либо используйте режим Smart PAC (без TUN), чтобы не создавать конфликт таблиц маршрутизации.",
-		})
+	addCause := func(id, sev, head, expl string, card *AdviceCard) {
+		causes = append(causes, RootCause{ID: id, Severity: sev, Headline: head})
+		if rep.RootCauseID == "" {
+			rep.RootCauseID = id
+			rep.Severity = sev
+			rep.Headline = head
+			primaryExpl = expl
+		}
+		if card != nil && len(rep.Actions) < 4 {
+			dup := false
+			for _, ex := range rep.Actions {
+				if ex.ID == card.ID {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				rep.Actions = append(rep.Actions, *card)
+			}
+		}
+	}
 
-	case s.ClockSkewWarning:
-		rep.RootCauseID = "CAUSE_CLOCK_SKEW"
-		rep.Severity = "critical"
-		rep.Headline = "Возможен сбой системного времени"
-		rep.Explanation = "При расхождении часов более 3 минут TLS 1.3 и токены PWP-5 не проходят проверку подлинности."
-		rep.Actions = append(rep.Actions, AdviceCard{
-			ID:     "sync_clock",
-			Title:  "Синхронизируйте время Windows",
-			Detail: "Откройте Параметры -> Время и язык -> Синхронизировать.",
-		})
+	isDisconnected := s.EngineState == "disconnected"
+	altRegion := firstAlternativeRegion(s.ActiveRegion, s.AvailableRegions)
 
-	case !s.PACReachable && s.EngineState != "disconnected":
-		rep.RootCauseID = "CAUSE_PAC_UNREACHABLE"
-		rep.Severity = "critical"
-		rep.Headline = "Локальный Smart PAC сервер не отвечает"
-		rep.Explanation = fmt.Sprintf("Порт 127.0.0.1:%d недоступен. Перезапустите обход или проверьте, не занят ли порт.", s.PACPort)
-		rep.Actions = append(rep.Actions, AdviceCard{
-			ID:     "restart_pac",
-			Title:  "Перезапустите туннель",
-			Detail: "Остановите и заново включите обход на главном экране.",
-		})
+	if s.CaptivePortalDetected {
+		addCause("CAUSE_CAPTIVE_PORTAL", "critical",
+			"Сеть требует авторизации (Wi-Fi портал)",
+			"Публичный Wi-Fi перехватывает HTTP-запросы и просит вход на странице провайдера. Откройте браузер и пройдите авторизацию сети.",
+			&AdviceCard{
+				ID:          "captive_portal",
+				Severity:    "critical",
+				Title:       "Авторизуйтесь в Wi-Fi сети",
+				Detail:      "Откройте любую страницу без HTTPS (например http://neverssl.com) и подтвердите доступ.",
+				External:    true,
+			})
+	}
+	if !s.InternetReachable {
+		addCause("CAUSE_NO_INTERNET", "critical",
+			"Нет базового доступа в сеть",
+			"Локальный сетевой интерфейс не отвечает. Проверьте Wi-Fi/кабель или сторонние файрволы до запуска обхода.",
+			&AdviceCard{
+				ID:       "check_nic",
+				Severity: "critical",
+				Title:    "Проверьте подключение к интернету",
+				Detail:   "Убедитесь, что открываются .ru сайты без прокси, затем повторите проверку.",
+				External: true,
+			})
+	}
+	if s.ForeignTUNActive {
+		addCause("CAUSE_FOREIGN_TUN", "warn",
+			fmt.Sprintf("Обнаружен сторонний TUN-адаптер (%s)", s.ForeignTUNName),
+			"Другой VPN или системный перехватчик маршрутизирует трафик в свой интерфейс и может конфликтовать с обходом.",
+			&AdviceCard{
+				ID:          "disable_foreign_vpn",
+				Severity:    "warn",
+				Title:       "Закройте сторонний VPN или перейдите на PAC",
+				Detail:      fmt.Sprintf("Адаптер %s может перехватывать трафик мимо PixelTunnel.", s.ForeignTUNName),
+				ButtonLabel: "Режим PAC",
+				Action:      "mode_pac",
+			})
+	}
+	if s.ClockSkewWarning {
+		addCause("CAUSE_CLOCK_SKEW", "critical",
+			fmt.Sprintf("Сбиты часы Windows (%+d сек)", s.ClockOffsetSec),
+			"Окно рукопожатия PWP-5 — 90 секунд. При расхождении часов токен сессии отклоняется сервером.",
+			&AdviceCard{
+				ID:          "sync_clock",
+				Severity:    "critical",
+				Title:       "Синхронизируйте системное время",
+				Detail:      "Параметры Windows → Время и язык → Синхронизировать сейчас.",
+				ButtonLabel: "Время Windows",
+				Action:      "open_win_time",
+			})
+	}
+	if s.ManualProxyConflict {
+		addCause("CAUSE_MANUAL_PROXY_CONFLICT", "critical",
+			"В Windows включён ручной прокси",
+			fmt.Sprintf("ProxyEnable=1 (%s) перекрывает Smart PAC — приложения стучатся в сторонний или мёртвый прокси.", RedactSensitiveURL(s.ProxyServer)),
+			&AdviceCard{
+				ID:          "fix_manual_proxy",
+				Severity:    "critical",
+				Title:       "Сбросить ручной прокси Windows",
+				Detail:      "«Починить автоматически» переключит Windows на чистый Smart PAC v4.",
+				ButtonLabel: "Починить",
+				Action:      "autofix",
+			})
+	}
+	if !s.PACReachable && !isDisconnected {
+		addCause("CAUSE_PAC_UNREACHABLE", "critical",
+			"Локальный Smart PAC сервер не отвечает",
+			fmt.Sprintf("Порт 127.0.0.1:%d недоступен. Перезапустите обход или проверьте порт.", s.PACPort),
+			&AdviceCard{
+				ID:          "restart_pac",
+				Severity:    "critical",
+				Title:       "Перезапустить контур обхода",
+				Detail:      "Перепривяжет локальные порты 127.0.0.1 и восстановит PAC.",
+				ButtonLabel: "Починить",
+				Action:      "autofix",
+			})
+	}
+	if s.PACMismatch {
+		addCause("CAUSE_PAC_MISMATCH", "critical",
+			"Системный прокси Windows смотрит не на порт v4",
+			fmt.Sprintf("В реестре прописано %q вместо 127.0.0.1:%d — браузеры и IDE идут мимо обхода.", pacReg, s.PACPort),
+			&AdviceCard{
+				ID:          "fix_pac_reg",
+				Severity:    "critical",
+				Title:       "Переприменить системный Smart PAC",
+				Detail:      "Обновит AutoConfigURL в реестре на активный порт v4.",
+				ButtonLabel: "Починить",
+				Action:      "autofix",
+			})
+	}
+	if s.TUNZapretConflict {
+		addCause("CAUSE_TUN_ZAPRET_CONFLICT", "warn",
+			fmt.Sprintf("Конфликт режима TUN с %s", s.ExternalDesyncTool),
+			"TUN перехватывает пакеты в виртуальный адаптер мимо zapret — сайты и YouTube могут зависать. Перейдите на Smart PAC + SOCKS5 для Telegram.",
+			&AdviceCard{
+				ID:          "disable_tun_zapret",
+				Severity:    "warn",
+				Title:       "Переключитесь на Smart PAC",
+				Detail:      "Smart PAC не конфликтует с zapret и включает обход точечно для AI и IDE.",
+				ButtonLabel: "Включить PAC",
+				Action:      "mode_pac",
+			})
+	}
+	if strings.EqualFold(s.Mode, "tun") && !isDisconnected && !s.TUNActive && !s.IsElevated {
+		addCause("CAUSE_TUN_ADMIN_REQUIRED", "critical",
+			"Режим TUN не запущен: требуются права Администратора",
+			"Драйвер Wintun не может создать адаптер без UAC-элевации. Запустите от имени Администратора или верните Smart PAC.",
+			&AdviceCard{
+				ID:          "elevate_tun_uac",
+				Severity:    "critical",
+				Title:       "Запросить права Администратора (UAC)",
+				Detail:      "Либо перейдите на Smart PAC, которому права Администратора не нужны.",
+				ButtonLabel: "Запросить UAC",
+				Action:      "elevate_tun",
+			})
+	}
+	if strings.EqualFold(s.Mode, "tun") && !isDisconnected && !s.TUNActive && s.IsElevated {
+		expl := fmt.Sprintf("Адаптер %s не активен, хотя выбран режим TUN.", tunAdapter)
+		if strings.TrimSpace(s.TUNLastError) != "" {
+			expl = fmt.Sprintf("Адаптер %s не поднялся: %s.", tunAdapter, strings.TrimSpace(s.TUNLastError))
+		}
+		addCause("CAUSE_TUN_INACTIVE", "critical",
+			"Системный TUN-адаптер Wintun не активен",
+			expl,
+			&AdviceCard{
+				ID:          "restart_tun",
+				Severity:    "critical",
+				Title:       "Переключиться на Smart PAC или починить TUN",
+				Detail:      "Проверьте, не блокирует ли антивирус драйвер wintun.dll.",
+				ButtonLabel: "Починить",
+				Action:      "autofix",
+			})
+	}
+	if strings.EqualFold(s.Mode, "tun") && !isDisconnected && s.TUNActive && s.TUNProbeRan && !s.TUNAdapterUp {
+		addCause("CAUSE_TUN_ADAPTER_DOWN", "critical",
+			fmt.Sprintf("Сетевой интерфейс %s не поднят в Windows", tunAdapter),
+			"Ядро считает TUN включённым, но ОС не видит интерфейс UP. Перезапустите обход.",
+			&AdviceCard{
+				ID:          "restart_tun_adapter",
+				Severity:    "critical",
+				Title:       "Перезапустить адаптер TUN",
+				Detail:      "Сбросит и пересоздаст виртуальный интерфейс Wintun.",
+				ButtonLabel: "Починить",
+				Action:      "autofix",
+			})
+	}
+	if s.IPv6LeakDetected && s.TUNActive {
+		addCause("CAUSE_TUN_IPV6_LEAK", "warn",
+			"Обнаружена утечка IPv6 мимо TUN",
+			"Провайдер выдаёт рабочий IPv6, но TUN перехватывает только IPv4 — браузер может ходить напрямую в РФ по AAAA.",
+			&AdviceCard{
+				ID:          "tun_ipv6_pac",
+				Severity:    "warn",
+				Title:       "Перейти на Smart PAC или отключить IPv6",
+				Detail:      "Smart PAC перехватывает домены целиком (включая AAAA-резолв на узле выхода).",
+				ButtonLabel: "Режим PAC",
+				Action:      "mode_pac",
+			})
+	}
+	if s.AVMitmIssuer != "" {
+		addCause("CAUSE_AV_SSL_MITM", "warn",
+			fmt.Sprintf("HTTPS-проверка антивируса (%s)", s.AVMitmIssuer),
+			"Антивирус подменяет TLS-сертификаты и может ломать uTLS/handshake. Добавьте папку PixelTunnel v4 в исключения.",
+			&AdviceCard{
+				ID:          "av_exclude_exe",
+				Severity:    "warn",
+				Title:       "Добавьте .exe в исключения антивируса",
+				Detail:      "Откройте расположение PixelTunnel_v4.exe и добавьте его в доверенные программы.",
+				ButtonLabel: "Открыть папку",
+				Action:      "reveal_exe",
+				External:    true,
+			})
+	}
+	if len(s.HostsAnomalies) > 0 {
+		addCause("CAUSE_HOSTS_OVERRIDE", "warn",
+			"Переопределение AI-доменов в файле hosts",
+			fmt.Sprintf("В System32\\drivers\\etc\\hosts найдены записи (%d) для AI/IDE доменов — они обходят Smart PAC.", len(s.HostsAnomalies)),
+			&AdviceCard{
+				ID:          "hosts_check",
+				Severity:    "warn",
+				Title:       "Очистите лишние записи в файле hosts",
+				Detail:      "Откройте папку etc и удалите устаревшие IP для googleapis.com/anthropic.com/openai.com.",
+				ButtonLabel: "Папка hosts",
+				Action:      "open_hosts_dir",
+				External:    true,
+			})
+	}
+	if s.AGEnvMissing {
+		addCause("CAUSE_AG_ENV_MISSING", "warn",
+			"Antigravity IDE не привязан к локальному прокси (AG_LS_PROXY)",
+			"Переменная AG_LS_PROXY не указывает на порт v4. Нажмите «Починить» и перезапустите IDE.",
+			&AdviceCard{
+				ID:          "restart_ag_proxy",
+				Severity:    "warn",
+				Title:       "Записать AG_LS_PROXY и перезапустить IDE",
+				Detail:      "После починки закройте и откройте Antigravity, чтобы подхватить прокси.",
+				ButtonLabel: "Починить",
+				Action:      "autofix",
+			})
+	}
+	if shouldFlagIDELeak(s) {
+		procLbl := s.IDELeakedProc
+		if procLbl == "" {
+			procLbl = "Antigravity IDE"
+		}
+		addCause("CAUSE_IDE_LAUNCHED_BEFORE_TUNNEL", "warn",
+			fmt.Sprintf("%s открыт в обход прокси (%d сок.)", procLbl, s.IDELeakedCount),
+			"IDE запущена до включения туннеля и шлёт запросы напрямую с РФ IP. Закройте и откройте IDE заново.",
+			&AdviceCard{
+				ID:       "restart_ide_notice",
+				Severity: "warn",
+				Title:    fmt.Sprintf("Перезапустите %s вручную", procLbl),
+				Detail:   "Мы никогда не убиваем процессы IDE сами — просто закройте окно и откройте снова.",
+				External: true,
+			})
+	}
+	if s.AIGeoBlocked {
+		addCause("CAUSE_AI_GEOBLOCK_403", "critical",
+			fmt.Sprintf("Текущая страна (%s) получила 403 от AI", nonEmptyStr(s.ActiveRegion, "выход")),
+			"Сервис отклонил запрос по региону выхода (HTTP 403/451). Переключите страну выхода или запустите «Починить автоматически».",
+			&AdviceCard{
+				ID:          "switch_region_403",
+				Severity:    "critical",
+				Title:       fmt.Sprintf("Сменить страну на %s", altRegion),
+				Detail:      "Безопасно перенесёт AI-запросы на альтернативную страну выхода.",
+				ButtonLabel: fmt.Sprintf("Страна %s", altRegion),
+				Action:      "switch_region:" + altRegion,
+			})
+	}
+	if s.AntigravityFailed && !isDisconnected && !s.AIGeoBlocked {
+		addCause("CAUSE_ANTIGRAVITY_BLOCKED", "critical",
+			"Antigravity API не отвечает через обход",
+			"Проверка cloudcode-pa.googleapis.com через прокси не прошла. Запустите автопочинку или переключите профиль.",
+			&AdviceCard{
+				ID:          "autofix_antigravity",
+				Severity:    "critical",
+				Title:       "Запустить замкнутую автопочинку",
+				Detail:      "Проверит реестр, сбросит кэши и подберёт рабочий транспорт (Авто → Анти-16КБ → CF).",
+				ButtonLabel: "Починить",
+				Action:      "autofix",
+			})
+	}
+	if s.SiteFailed && !isDisconnected {
+		siteLbl := nonEmptyStr(s.SiteHost, "целевой сайт")
+		if !s.AIGeoBlocked {
+			card := &AdviceCard{
+				ID:          "site_open_domains",
+				Severity:    "critical",
+				Title:       "Открыть «Домены» и проверить сайт",
+				Detail:      fmt.Sprintf("Проверьте %s и companion-домены (API/CDN/Auth) во вкладке «Домены».", siteLbl),
+				ButtonLabel: "Домены",
+				Action:      "open_domains",
+			}
+			expl := fmt.Sprintf("Проверка %s через локальный прокси не прошла. Проверьте домен и его companion-зависимости во вкладке «Домены».", siteLbl)
+			if s.SiteHost != "" && !s.SiteInProxy {
+				expl = fmt.Sprintf("Домен %s сейчас не входит в Smart PAC (идёт напрямую) и не отвечает. Добавьте его в обход в один клик.", s.SiteHost)
+				card = &AdviceCard{
+					ID:          "site_add_domain",
+					Severity:    "critical",
+					Title:       fmt.Sprintf("Добавить %s в обход", s.SiteHost),
+					Detail:      "Домен сейчас идёт DIRECT мимо туннеля — добавление направит его через обход.",
+					ButtonLabel: "+ В обход",
+					Action:      "add_domain:" + s.SiteHost,
+				}
+			}
+			addCause("CAUSE_SITE_BLOCKED", "critical",
+				fmt.Sprintf("Сайт %s не открывается", siteLbl),
+				expl,
+				card)
+		}
+		if len(rep.Actions) < 4 {
+			extra := AdviceCard{
+				ID:          "site_open_domains",
+				Severity:    "warn",
+				Title:       "Открыть «Домены» для подбора API/CDN",
+				Detail:      "Некоторые сайты требуют добавить также связанные домены авторизации и CDN.",
+				ButtonLabel: "Домены",
+				Action:      "open_domains",
+			}
+			if s.AIGeoBlocked && s.SiteHost != "" && !s.SiteInProxy {
+				extra = AdviceCard{
+					ID:          "site_add_domain",
+					Severity:    "warn",
+					Title:       fmt.Sprintf("Добавить %s в обход", s.SiteHost),
+					Detail:      "Закрепит домен в пользовательском списке обхода Smart PAC.",
+					ButtonLabel: "+ В обход",
+					Action:      "add_domain:" + s.SiteHost,
+				}
+			}
+			dup := false
+			for _, ex := range rep.Actions {
+				if ex.ID == extra.ID {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				rep.Actions = append(rep.Actions, extra)
+			}
+		}
+	}
+	// Crucial bugfix: disconnected tunnel MUST take precedence over direct TSPU 16KB failure!
+	if isDisconnected {
+		addCause("CAUSE_IDLE", "ok",
+			"Готов к запуску (туннель остановлен)",
+			"Базовая сеть проверена. Включите обход на главном экране или кнопкой «Включить».",
+			&AdviceCard{
+				ID:          "connect_now",
+				Severity:    "info",
+				Title:       "Включите обход на главном экране",
+				Detail:      "Полная проверка AI-сервисов и обхода ТСПУ выполняется при подключённом туннеле.",
+				ButtonLabel: "Включить",
+				Action:      "connect",
+			})
+	}
+	if s.TSPU16KBSuspected && !isDisconnected {
+		addCause("CAUSE_TSPU_16KB", "warn",
+			"ТСПУ-лимит 16 КБ / сбой прямого канала",
+			"Транспорт наткнулся на 16 КБ лимит или обрыв у провайдера. Переключите профиль обхода DPI на «Анти-16КБ» (Hydra-16).",
+			&AdviceCard{
+				ID:          "profile_stealth",
+				Severity:    "warn",
+				Title:       "Включить режим «Анти-16КБ» (Hydra-16)",
+				Detail:      "На главном экране «Обход DPI → Анти-16КБ» или одной кнопкой справа.",
+				ButtonLabel: "Анти-16КБ",
+				Action:      "set_stealth",
+			})
+	}
+	if s.IneligibleTiers > 0 {
+		addCause("CAUSE_INELIGIBLE_TIERS", "warn",
+			fmt.Sprintf("В логе Antigravity замечен ineligible_tiers (%d)", s.IneligibleTiers),
+			"Google/IDE зафиксировали неподдерживаемый регион или QUIC-сессию. Закрепите страну (NL/AT) и войдите через чистое окно без QUIC.",
+			&AdviceCard{
+				ID:          "clean_oauth",
+				Severity:    "warn",
+				Title:       "Войти через чистое окно (--disable-quic)",
+				Detail:      "Откроет изолированный профиль браузера без UDP/QUIC утечек.",
+				ButtonLabel: "Чистый вход",
+				Action:      "open_clean_oauth",
+			})
+	}
+	if s.TelegramSOCKSChecked && !s.TelegramSOCKSOK && !isDisconnected {
+		addCause("CAUSE_TELEGRAM_SOCKS", "warn",
+			"Локальный SOCKS5-прокси для Telegram не ответил",
+			fmt.Sprintf("Порт 127.0.0.1:%d не открыл тестовый канал до Telegram DC2.", s.SOCKSPort),
+			&AdviceCard{
+				ID:          "open_tg",
+				Severity:    "warn",
+				Title:       "Переподключить Telegram Desktop",
+				Detail:      "Проверьте прокси в Telegram через кнопку «Подключить» (127.0.0.1:" + fmt.Sprintf("%d", s.SOCKSPort) + ").",
+				ButtonLabel: "Открыть TG",
+				Action:      "open_telegram",
+			})
+	}
 
-	case s.PACMismatch:
-		rep.RootCauseID = "CAUSE_PAC_MISMATCH"
-		rep.Severity = "critical"
-		rep.Headline = "Системный прокси Windows смотрит не на порт v4"
-		rep.Explanation = fmt.Sprintf("В реестре прописано %q вместо 127.0.0.1:%d — браузеры и IDE идут мимо обхода. Перезапустите обход или отключите старую версию.", s.SystemAutoConfigURL, s.PACPort)
-		rep.Actions = append(rep.Actions, AdviceCard{
-			ID:     "fix_pac_reg",
-			Title:  "Перепримените системный Smart PAC",
-			Detail: "Остановите и заново включите обход на главном экране.",
-		})
-
-	case s.TUNZapretConflict:
-		rep.RootCauseID = "CAUSE_TUN_ZAPRET_CONFLICT"
-		rep.Severity = "warn"
-		rep.Headline = fmt.Sprintf("Конфликт режима TUN с %s", s.ExternalDesyncTool)
-		rep.Explanation = "Режим TUN перехватывает трафик в виртуальный адаптер мимо zapret — YouTube может перестать открываться. Переключитесь на Smart PAC, а Telegram подключите по SOCKS5 в 1 клик."
-		rep.Actions = append(rep.Actions, AdviceCard{
-			ID:     "disable_tun_zapret",
-			Title:  "Отключите системный TUN в Настройках",
-			Detail: "Переключитесь на Smart PAC и используйте кнопку «Telegram (SOCKS5)» на Главной.",
-		})
-
-	case s.AGEnvMissing:
-		rep.RootCauseID = "CAUSE_AG_ENV_MISSING"
-		rep.Severity = "warn"
-		rep.Headline = "Antigravity IDE не привязан к локальному прокси (AG_LS_PROXY)"
-		rep.Explanation = "Переменная AG_LS_PROXY не указывает на порт v4. Переподключите обход и перезапустите Antigravity IDE."
-		rep.Actions = append(rep.Actions, AdviceCard{
-			ID:     "restart_ag_proxy",
-			Title:  "Переподключите обход и перезапустите IDE",
-			Detail: "После включения обхода перезапустите Antigravity IDE, чтобы подхватить AG_LS_PROXY.",
-		})
-
-	case s.AntigravityFailed && s.EngineState != "disconnected":
-		rep.RootCauseID = "CAUSE_ANTIGRAVITY_BLOCKED"
-		rep.Severity = "critical"
-		rep.Headline = "Antigravity API не отвечает через обход"
-		rep.Explanation = "Проверка cloudcode-pa.googleapis.com через локальный прокси не прошла. Нажмите «Автопочинка» или смените регион-якорь."
-		rep.Actions = append(rep.Actions, AdviceCard{
-			ID:     "autofix_antigravity",
-			Title:  "Нажмите «Автопочинка»",
-			Detail: "Перенастроит локальный прокси (:17890/:17900), AG_LS_PROXY и проверит соединение.",
-		})
-
-	case s.TSPU16KBSuspected:
-		rep.RootCauseID = "CAUSE_TSPU_16KB"
-		rep.Severity = "warn"
-		rep.Headline = "Подозрение на 16 КБ ТСПУ-ограничение провайдера"
-		rep.Explanation = "Прямой handshake к AI API обрывается или сильно тормозит. Переключите профиль на Hydra-16 v2 (Anti-16KB)."
-		rep.Actions = append(rep.Actions, AdviceCard{
-			ID:     "profile_stealth",
-			Title:  "Переключите профиль на «Макс. скрытность»",
-			Detail: "Откройте «Настройки» -> Профиль транспорта -> Hydra-16 v2 (Anti-16KB).",
-			Action: "set_stealth",
-		})
-
-	case s.IneligibleTiers > 0:
-		rep.RootCauseID = "CAUSE_INELIGIBLE_TIERS"
-		rep.Severity = "warn"
-		rep.Headline = fmt.Sprintf("В логе Antigravity замечен ineligible_tiers (%d)", s.IneligibleTiers)
-		rep.Explanation = "Аккаунт или регион мог зафиксироваться вне поддерживаемой страны. Включите Sticky Region и перейдите через «Чистый OAuth (3 мин)»."
-		rep.Actions = append(rep.Actions, AdviceCard{
-			ID:     "clean_oauth",
-			Title:  "Пройдите Чистый OAuth (3 мин)",
-			Detail: "На «Главной» запустите «Чистый OAuth 3 мин» и откройте чистое окно браузера (--disable-quic).",
-		})
-
-	case s.EngineState == "disconnected":
-		rep.RootCauseID = "CAUSE_IDLE"
-		rep.Severity = "ok"
-		rep.Headline = "Готов к запуску (туннель остановлен)"
-		rep.Explanation = "Базовая сеть и окружение в порядке. Нажмите «Подключить обход» на главном экране."
-
-	default:
+	if rep.RootCauseID == "" {
 		rep.RootCauseID = "OK_HEALTHY"
 		rep.Severity = "ok"
 		rep.Headline = "Все ключевые узлы работают штатно"
-		rep.Explanation = "Smart PAC и PWP-5 активны, конфликтов маршрутизации нет, Sticky Region удерживает стабильный выход."
+		primaryExpl = "Smart PAC и PWP-5 активны, конфликтов маршрутизации нет, сервисы доступны."
+		causes = append(causes, RootCause{ID: rep.RootCauseID, Severity: rep.Severity, Headline: rep.Headline})
 	}
-
+	rep.Explanation = primaryExpl
+	rep.RootCauses = causes
 	rep.PlainReport = formatPlainPassport(rep, s)
 	return rep
 }
 
+func nonEmptyStr(v, fb string) string {
+	if strings.TrimSpace(v) != "" {
+		return strings.TrimSpace(v)
+	}
+	return fb
+}
+
+// RedactSensitiveURL removes query strings and userinfo credentials from URLs before rendering/exporting.
+func RedactSensitiveURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	low := strings.ToLower(s)
+	if strings.HasPrefix(low, "http://127.0.0.1") || strings.HasPrefix(low, "http://localhost") ||
+		strings.HasPrefix(low, "https://127.0.0.1") || strings.HasPrefix(low, "https://localhost") {
+		if q := strings.IndexByte(s, '?'); q >= 0 {
+			return s[:q] + "?..."
+		}
+		return s
+	}
+	if strings.Contains(s, "://") {
+		if at := strings.IndexByte(s, '@'); at >= 0 {
+			if scheme := strings.Index(s, "://"); scheme >= 0 && at > scheme {
+				s = s[:scheme+3] + "<redacted>@" + s[at+1:]
+			}
+		}
+		return "<external-url-redacted>"
+	}
+	return s
+}
+
 func buildNetNode(s SignalSnapshot) NodeStatus {
+	if s.CaptivePortalDetected {
+		return NodeStatus{ID: "net", Label: "Сеть", State: "fail", Summary: "Wi-Fi портал"}
+	}
 	if !s.InternetReachable {
 		return NodeStatus{ID: "net", Label: "Сеть", State: "fail", Summary: "Офлайн"}
 	}
@@ -266,63 +666,166 @@ func buildTransportNode(s SignalSnapshot) NodeStatus {
 		if tr == "" {
 			tr = "PWP-5"
 		}
-		return NodeStatus{ID: "transport", Label: "PWP-5", State: "ok", Summary: tr}
+		return NodeStatus{ID: "transport", Label: "Туннель", State: "ok", Summary: tr}
+	case "connecting":
+		return NodeStatus{ID: "transport", Label: "Туннель", State: "warn", Summary: "Подключение…"}
 	case "preview":
-		return NodeStatus{ID: "transport", Label: "PWP-5", State: "warn", Summary: "PAC Preview"}
+		return NodeStatus{ID: "transport", Label: "Туннель", State: "warn", Summary: "PAC Preview"}
 	case "error":
-		return NodeStatus{ID: "transport", Label: "PWP-5", State: "fail", Summary: "Ошибка"}
+		return NodeStatus{ID: "transport", Label: "Туннель", State: "fail", Summary: "Ошибка"}
 	default:
-		return NodeStatus{ID: "transport", Label: "PWP-5", State: "idle", Summary: "Ожидание"}
+		return NodeStatus{ID: "transport", Label: "Туннель", State: "idle", Summary: "Ожидание"}
 	}
+}
+
+func buildRouteNode(s SignalSnapshot) NodeStatus {
+	if !strings.EqualFold(s.Mode, "tun") {
+		return buildPACNode(s)
+	}
+	adapter := strings.TrimSpace(s.TUNAdapterName)
+	if adapter == "" {
+		adapter = "PixelTunnel v4"
+	}
+	if s.EngineState == "disconnected" {
+		if !s.IsElevated {
+			return NodeStatus{ID: "tun", Label: "TUN / L3", State: "warn", Summary: "Выкл · нужен UAC"}
+		}
+		return NodeStatus{ID: "tun", Label: "TUN / L3", State: "idle", Summary: "Выкл"}
+	}
+	if !s.TUNActive {
+		if !s.IsElevated {
+			return NodeStatus{ID: "tun", Label: "TUN / L3", State: "fail", Summary: "Нужны права Админа (UAC)"}
+		}
+		if errTxt := strings.TrimSpace(s.TUNLastError); errTxt != "" {
+			if len(errTxt) > 48 {
+				errTxt = errTxt[:48]
+			}
+			return NodeStatus{ID: "tun", Label: "TUN / L3", State: "fail", Summary: errTxt}
+		}
+		return NodeStatus{ID: "tun", Label: "TUN / L3", State: "fail", Summary: "Wintun не активен"}
+	}
+	if s.TUNProbeRan && !s.TUNAdapterUp {
+		return NodeStatus{ID: "tun", Label: "TUN / L3", State: "fail", Summary: fmt.Sprintf("%s не найден в ОС", adapter)}
+	}
+	if s.IPv6LeakDetected {
+		return NodeStatus{ID: "tun", Label: "TUN / L3", State: "warn", Summary: "Утечка IPv6"}
+	}
+	if s.TUNDirectIP != "" {
+		return NodeStatus{
+			ID:        "tun",
+			Label:     "TUN / L3",
+			State:     "ok",
+			LatencyMs: s.TUNDirectIPLatMs,
+			Summary:   fmt.Sprintf("%s UP · IP %s", adapter, s.TUNDirectIP),
+		}
+	}
+	if s.TUNDirectIPErr != "" {
+		return NodeStatus{
+			ID:        "tun",
+			Label:     "TUN / L3",
+			State:     "warn",
+			LatencyMs: s.TUNDirectIPLatMs,
+			Summary:   fmt.Sprintf("%s UP · прямой IP: сбой", adapter),
+		}
+	}
+	return NodeStatus{ID: "tun", Label: "TUN / L3", State: "ok", Summary: fmt.Sprintf("%s UP", adapter)}
 }
 
 func buildPACNode(s SignalSnapshot) NodeStatus {
+	if s.ManualProxyConflict {
+		return NodeStatus{ID: "pac", Label: "Маршрут", State: "fail", Summary: "Ручной прокси"}
+	}
 	if s.PACMismatch {
-		return NodeStatus{ID: "pac", Label: "PAC", State: "fail", Summary: "Реестр: другой порт"}
+		return NodeStatus{ID: "pac", Label: "Маршрут", State: "fail", Summary: "Реестр: другой порт"}
 	}
 	if s.PACReachable {
-		return NodeStatus{ID: "pac", Label: "PAC", State: "ok", LatencyMs: s.PACLatencyMs, Summary: fmt.Sprintf(":%d OK", s.PACPort)}
+		return NodeStatus{ID: "pac", Label: "Маршрут", State: "ok", LatencyMs: s.PACLatencyMs, Summary: fmt.Sprintf(":%d OK", s.PACPort)}
 	}
 	if s.EngineState == "disconnected" {
-		return NodeStatus{ID: "pac", Label: "PAC", State: "idle", Summary: "Выкл"}
+		return NodeStatus{ID: "pac", Label: "Маршрут", State: "idle", Summary: "Выкл"}
 	}
-	return NodeStatus{ID: "pac", Label: "PAC", State: "fail", Summary: "Не отвечает"}
+	return NodeStatus{ID: "pac", Label: "Маршрут", State: "fail", Summary: "Не отвечает"}
+}
+
+func shouldFlagIDELeak(s SignalSnapshot) bool {
+	if s.IDELeakedCount <= 0 {
+		return false
+	}
+	proc := strings.ToLower(strings.TrimSpace(s.IDELeakedProc))
+	return s.AntigravityFailed || !s.AIReachable ||
+		strings.EqualFold(s.Symptom, "antigravity") ||
+		proc == "" ||
+		strings.Contains(proc, "antigravity") ||
+		strings.Contains(proc, "language_server")
 }
 
 func buildAccountHygieneNode(s SignalSnapshot) NodeStatus {
+	if s.ClockSkewWarning {
+		return NodeStatus{ID: "hygiene", Label: "Система", State: "fail", Summary: "Сбой часов"}
+	}
 	if s.IneligibleTiers > 0 {
-		return NodeStatus{ID: "hygiene", Label: "Антибан / ОС", State: "warn", Summary: fmt.Sprintf("tiers:%d", s.IneligibleTiers)}
+		return NodeStatus{ID: "hygiene", Label: "Система", State: "warn", Summary: fmt.Sprintf("tiers:%d", s.IneligibleTiers)}
+	}
+	if shouldFlagIDELeak(s) {
+		return NodeStatus{ID: "hygiene", Label: "Система", State: "warn", Summary: "IDE без прокси"}
+	}
+	if s.AVMitmIssuer != "" {
+		return NodeStatus{ID: "hygiene", Label: "Система", State: "warn", Summary: "AV MITM"}
 	}
 	if s.TUNZapretConflict {
-		return NodeStatus{ID: "hygiene", Label: "Антибан / ОС", State: "warn", Summary: "TUN + zapret"}
+		return NodeStatus{ID: "hygiene", Label: "Система", State: "warn", Summary: "TUN + zapret"}
 	}
 	if s.AGEnvMissing {
-		return NodeStatus{ID: "hygiene", Label: "Антибан / ОС", State: "warn", Summary: "Нет AG_LS_PROXY"}
+		return NodeStatus{ID: "hygiene", Label: "Система", State: "warn", Summary: "Нет AG_LS_PROXY"}
 	}
 	if s.ForeignTUNActive {
-		return NodeStatus{ID: "hygiene", Label: "Антибан / ОС", State: "warn", Summary: s.ForeignTUNName}
+		return NodeStatus{ID: "hygiene", Label: "Система", State: "warn", Summary: s.ForeignTUNName}
 	}
-	return NodeStatus{ID: "hygiene", Label: "Антибан / ОС", State: "ok", Summary: "Чисто"}
+	if len(s.HostsAnomalies) > 0 {
+		return NodeStatus{ID: "hygiene", Label: "Система", State: "warn", Summary: "hosts изменён"}
+	}
+	return NodeStatus{ID: "hygiene", Label: "Система", State: "ok", Summary: "Чисто"}
 }
 
 func buildAINode(s SignalSnapshot) NodeStatus {
+	if s.AIGeoBlocked {
+		return NodeStatus{ID: "ai", Label: "Сервисы", State: "fail", LatencyMs: s.AILatencyMs, Summary: "403 Регион"}
+	}
 	if s.AIReachable {
-		return NodeStatus{ID: "ai", Label: "AI API", State: "ok", LatencyMs: s.AILatencyMs, Summary: fmt.Sprintf("%d мс", s.AILatencyMs)}
+		return NodeStatus{ID: "ai", Label: "Сервисы", State: "ok", LatencyMs: s.AILatencyMs, Summary: fmt.Sprintf("%d мс", s.AILatencyMs)}
 	}
-	if s.TSPU16KBSuspected {
-		return NodeStatus{ID: "ai", Label: "AI API", State: "warn", Summary: "Блок/ТСПУ"}
+	if s.SiteFailed && s.EngineState != "disconnected" {
+		return NodeStatus{ID: "ai", Label: "Сервисы", State: "fail", Summary: nonEmptyStr(s.AIProbeSummary, "Сбой сайта")}
 	}
-	return NodeStatus{ID: "ai", Label: "AI API", State: "idle", Summary: s.AIProbeSummary}
+	if s.TSPU16KBSuspected && s.EngineState != "disconnected" {
+		return NodeStatus{ID: "ai", Label: "Сервисы", State: "warn", Summary: "Блок/ТСПУ"}
+	}
+	return NodeStatus{ID: "ai", Label: "Сервисы", State: "idle", Summary: s.AIProbeSummary}
 }
 
 func formatPlainPassport(rep CausalReport, s SignalSnapshot) string {
 	var b strings.Builder
-	b.WriteString("=== PIXELTUNNEL v4 DIAGNOSTICS 3.0 (ZERO-TELEMETRY) ===\n")
-	b.WriteString(fmt.Sprintf("Time: %s\n", rep.GeneratedAt))
-	b.WriteString(fmt.Sprintf("State: %s | Transport: %s\n", s.EngineState, s.ActiveTransport))
+	b.WriteString("=== PIXELTUNNEL v4.2 DIAGNOSTICS (ZERO-TELEMETRY) ===\n")
+	b.WriteString(fmt.Sprintf("Time: %s | Symptom: %s\n", rep.GeneratedAt, nonEmptyStr(s.Symptom, "full")))
+	b.WriteString(fmt.Sprintf("State: %s | Transport: %s | Region: %s\n", s.EngineState, s.ActiveTransport, nonEmptyStr(s.ActiveRegion, "auto")))
 	b.WriteString(fmt.Sprintf("Ports: %s | Mode: %s | Desync: %s\n", rep.SystemInfo["ports"], rep.SystemInfo["mode"], rep.SystemInfo["external_desync"]))
 	b.WriteString(fmt.Sprintf("Registry AutoConfigURL: %s\n", rep.SystemInfo["pac_registry"]))
 	b.WriteString(fmt.Sprintf("AG_LS_PROXY: %s\n", rep.SystemInfo["ag_ls_proxy"]))
+	if strings.EqualFold(s.Mode, "tun") || s.TUNActive || strings.TrimSpace(s.TUNLastError) != "" {
+		directIP := s.TUNDirectIP
+		if directIP == "" {
+			if s.TUNDirectIPErr != "" {
+				directIP = "ERR(" + s.TUNDirectIPErr + ")"
+			} else {
+				directIP = "n/a"
+			}
+		}
+		b.WriteString(fmt.Sprintf("TUN: active=%v | adapter=%s | os_up=%v | elevated=%v | direct_ip=%s (%d ms)\n",
+			s.TUNActive, rep.SystemInfo["tun_adapter"], s.TUNAdapterUp, s.IsElevated, directIP, s.TUNDirectIPLatMs))
+		if strings.TrimSpace(s.TUNLastError) != "" {
+			b.WriteString(fmt.Sprintf("TUN Error: %s\n", strings.TrimSpace(s.TUNLastError)))
+		}
+	}
 	b.WriteString(fmt.Sprintf("RootCause: %s (%s)\n", rep.RootCauseID, rep.Severity))
 	b.WriteString(fmt.Sprintf("Headline: %s\n", rep.Headline))
 	for _, n := range rep.Nodes {
@@ -332,10 +835,16 @@ func formatPlainPassport(rep CausalReport, s SignalSnapshot) string {
 		b.WriteString("Services (via proxy):\n")
 		for _, svc := range rep.Services {
 			tag := "OK"
-			if !svc.OK {
+			if svc.GeoBlock {
+				tag = "403-REGION"
+			} else if !svc.OK {
 				tag = "FAIL"
 			}
-			b.WriteString(fmt.Sprintf("  - [%s] %s (%s): %s (%d ms)\n", tag, svc.Name, svc.Host, svc.Detail, svc.LatencyMs))
+			statusPart := ""
+			if svc.Status > 0 {
+				statusPart = fmt.Sprintf("HTTP %d · ", svc.Status)
+			}
+			b.WriteString(fmt.Sprintf("  - [%s] %s (%s): %s%s (%d ms)\n", tag, svc.Name, svc.Host, statusPart, svc.Detail, svc.LatencyMs))
 		}
 	}
 	return b.String()

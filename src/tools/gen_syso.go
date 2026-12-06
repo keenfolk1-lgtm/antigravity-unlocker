@@ -17,7 +17,7 @@ import (
 
 const manifestXML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="4.0.0.0" processorArchitecture="amd64" name="PixelStore.PixelTunnel.v4" type="win32"/>
+  <assemblyIdentity version="4.2.0.0" processorArchitecture="amd64" name="PixelStore.PixelTunnel.v4" type="win32"/>
   <description>PixelTunnel v4 — AI and IDE Unlocker</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>

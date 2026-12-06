@@ -1,0 +1,1454 @@
+package ui
+
+import (
+	"bytes"
+	"math"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"pixeltunnel-v4/internal/config"
+	"pixeltunnel-v4/internal/diag"
+	"pixeltunnel-v4/internal/engine"
+)
+
+type stubBackend struct {
+	mu           sync.Mutex
+	status       engine.StatusDTO
+	cfg          config.PublicConfigDTO
+	doms         config.DomainsDTO
+	report       diag.CausalReport
+	tgOpened     bool
+	setModeCalls int
+	lastSetMode  string
+	lastSetFull  bool
+	setModeBlock chan struct{}
+	refreshCalls int
+	refreshBlock chan struct{}
+	adviceCalls  int
+	adviceBlock  chan struct{}
+	advicePanic  bool
+	dismissedID  string
+}
+
+func (s *stubBackend) GetStatus() engine.StatusDTO {
+	s.mu.Lock()
+	s.refreshCalls++
+	blk := s.refreshBlock
+	st := s.status
+	s.mu.Unlock()
+	if blk != nil {
+		<-blk
+	}
+	return st
+}
+func (s *stubBackend) GetConfig() config.PublicConfigDTO {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cfg
+}
+func (s *stubBackend) Connect() (engine.StatusDTO, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.status, nil
+}
+func (s *stubBackend) Disconnect() (engine.StatusDTO, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.status, nil
+}
+func (s *stubBackend) SetStickyRegion(r string) (engine.StatusDTO, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cfg.StickyRegion = r
+	return s.status, nil
+}
+func (s *stubBackend) UpdateSettings(p config.SettingsPatch) (config.PublicConfigDTO, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if p.Theme != nil {
+		s.cfg.Theme = *p.Theme
+	}
+	if p.Profile != nil {
+		s.cfg.Profile = *p.Profile
+	}
+	if p.ApplySystemProxy != nil {
+		s.cfg.ApplySystemProxy = *p.ApplySystemProxy
+	}
+	if p.FailClosedRegion != nil {
+		s.cfg.FailClosedRegion = *p.FailClosedRegion
+	}
+	if p.Autostart != nil {
+		s.cfg.Autostart = *p.Autostart
+	}
+	if p.AlwaysTray != nil {
+		s.cfg.AlwaysTray = *p.AlwaysTray
+	}
+	return s.cfg, nil
+}
+func (s *stubBackend) OpenTelegramProxy() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tgOpened = true
+	return nil
+}
+func (s *stubBackend) RunDiagnostics() (diag.CausalReport, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.report, nil
+}
+func (s *stubBackend) RunDiagnosticsForSymptom(_, _ string) (diag.CausalReport, error) {
+	return s.RunDiagnostics()
+}
+func (s *stubBackend) AutoFix() (diag.CausalReport, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.report, nil
+}
+func (s *stubBackend) AutoFixForSymptom(symptom, _ string, _ func(diag.FixStepResult)) (diag.AutoFixOutcome, error) {
+	rep, err := s.AutoFix()
+	return diag.AutoFixOutcome{Fixed: rep.Severity != "critical", Symptom: symptom, FinalReport: rep}, err
+}
+func (s *stubBackend) ExecuteAdviceAction(actionID string) (string, error) {
+	s.mu.Lock()
+	blk := s.adviceBlock
+	doPanic := s.advicePanic
+	s.adviceCalls++
+	s.mu.Unlock()
+	if blk != nil {
+		<-blk
+	}
+	if doPanic {
+		panic("simulated-advice-panic")
+	}
+	return "ok:" + actionID, nil
+}
+func (s *stubBackend) BuildSupportPassport(rep diag.CausalReport, fix *diag.AutoFixOutcome) string {
+	if strings.TrimSpace(rep.PlainReport) != "" {
+		return rep.PlainReport
+	}
+	return diag.BuildSupportPassport(rep, fix, diag.PassportEnv{AppVersion: "v4.2"})
+}
+func (s *stubBackend) StartOAuthWindow() engine.StatusDTO        { return s.GetStatus() }
+func (s *stubBackend) StopOAuthWindow() engine.StatusDTO         { return s.GetStatus() }
+func (s *stubBackend) LaunchCleanOAuthBrowser() engine.StatusDTO { return s.GetStatus() }
+func (s *stubBackend) DismissIncident(id string) {
+	s.mu.Lock()
+	s.dismissedID = id
+	if s.status.ActiveIncident != nil && s.status.ActiveIncident.ID == id {
+		s.status.ActiveIncident = nil
+	}
+	s.mu.Unlock()
+}
+func (s *stubBackend) SetMode(m string, tun bool) (engine.StatusDTO, error) {
+	s.mu.Lock()
+	blk := s.setModeBlock
+	s.mu.Unlock()
+	if blk != nil {
+		<-blk
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.setModeCalls++
+	s.lastSetMode = m
+	s.lastSetFull = tun
+	s.cfg.Mode = m
+	s.cfg.FullTUN = tun
+	return s.status, nil
+}
+func (s *stubBackend) GetDomains() config.DomainsDTO {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.doms
+}
+func (s *stubBackend) AddCustomDomain(d string) (config.DomainsDTO, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.doms.CustomDomains = append(s.doms.CustomDomains, d)
+	return s.doms, nil
+}
+func (s *stubBackend) AddCustomDomainsBatch(ds []string) (config.DomainsDTO, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.doms.CustomDomains = append(s.doms.CustomDomains, ds...)
+	return s.doms, nil
+}
+func (s *stubBackend) RemoveCustomDomain(d string) (config.DomainsDTO, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]string, 0, len(s.doms.CustomDomains))
+	for _, x := range s.doms.CustomDomains {
+		if x != d {
+			out = append(out, x)
+		}
+	}
+	s.doms.CustomDomains = out
+	return s.doms, nil
+}
+func (s *stubBackend) DiscoverSiteDeps(target string) (diag.SiteDepsResult, error) {
+	return diag.SiteDepsResult{
+		Domain:           target,
+		PACRoute:         "PROXY",
+		Summary:          "OK",
+		CompanionDomains: []string{"api." + target},
+		AllToAdd:         []string{target, "api." + target},
+	}, nil
+}
+func (s *stubBackend) Shutdown() {}
+
+type stubHooks struct {
+	mu                sync.Mutex
+	editVal           string
+	copied            string
+	savedName         string
+	savedContent      string
+	editVis           bool
+	editRect          rectF
+	syncEditCalls     int
+	quitCalled        bool
+	elevateCalls      int
+	elevateErr        error
+	elevateBlock      chan struct{}
+	openedWinSettings string
+}
+
+func (h *stubHooks) RequestRender()             {}
+func (h *stubHooks) UpdateThemeMode(_ bool)     {}
+func (h *stubHooks) UpdateTrayTooltip(_ string) {}
+func (h *stubHooks) SyncTimer(_ bool)           {}
+func (h *stubHooks) OpenExternalURL(_ string)   {}
+func (h *stubHooks) CopyToClipboard(text string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.copied = text
+	return nil
+}
+func (h *stubHooks) SaveTextFileAndReveal(filename, content string) (string, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.savedName = filename
+	h.savedContent = content
+	return `C:\Users\test\Desktop\` + filename, nil
+}
+func (h *stubHooks) SyncDomainInput(v bool, r rectF, _ bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.syncEditCalls++
+	h.editVis = v
+	h.editRect = r
+}
+func (h *stubHooks) ReadDomainInput() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.editVal
+}
+func (h *stubHooks) ClearDomainInput() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.editVal = ""
+}
+func (h *stubHooks) LaunchElevatedForTUN() error {
+	h.mu.Lock()
+	blk := h.elevateBlock
+	h.mu.Unlock()
+	if blk != nil {
+		<-blk
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.elevateCalls++
+	return h.elevateErr
+}
+func (h *stubHooks) OpenWindowsSettings(uri string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.openedWinSettings = uri
+}
+func (h *stubHooks) RevealPath(_ string) {}
+func (h *stubHooks) MinimizeWindow()     {}
+func (h *stubHooks) HideToTray()         {}
+func (h *stubHooks) QuitApp() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.quitCalled = true
+}
+
+func countDiffPixels(c *Canvas, bg Color) int {
+	n := 0
+	for y := 0; y < c.H; y++ {
+		for x := 0; x < c.W; x++ {
+			i := y*c.Stride + x*4
+			if c.Pix[i+0] != bg.B || c.Pix[i+1] != bg.G || c.Pix[i+2] != bg.R {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+func hasTextContaining(items []TextItem, sub string) bool {
+	for _, it := range items {
+		if strings.Contains(it.Text, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasPixelColorNear(c *Canvas, cx, cy, radius int, want Color) bool {
+	for y := cy - radius; y <= cy+radius; y++ {
+		if y < 0 || y >= c.H {
+			continue
+		}
+		for x := cx - radius; x <= cx+radius; x++ {
+			if x < 0 || x >= c.W {
+				continue
+			}
+			i := y*c.Stride + x*4
+			if c.Pix[i+0] == want.B && c.Pix[i+1] == want.G && c.Pix[i+2] == want.R {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func TestThemesAndCanvasPrimitives(t *testing.T) {
+	dark := DarkTheme()
+	light := LightTheme()
+	if !dark.Dark || light.Dark {
+		t.Fatalf("unexpected theme Dark flags: dark=%v light=%v", dark.Dark, light.Dark)
+	}
+	if dark.Bg.COLORREF() == 0 && light.Bg.COLORREF() == 0 {
+		t.Fatal("expected distinct COLORREF values")
+	}
+
+	c := NewCanvas(120, 120)
+	c.Clear(dark.Bg)
+	c.DrawCard(10, 10, 100, 100, 12, 1.5, dark.Surface, dark.Border)
+	c.DrawLineAA(20, 20, 100, 100, 2, dark.Accent)
+	c.DrawCircleArcAA(60, 60, 24, 2, 30, 320, dark.Ok)
+	if countDiffPixels(c, dark.Bg) < 500 {
+		t.Fatalf("expected non-empty rendered canvas pixels")
+	}
+}
+
+func TestV4LogoAndVectorIcons(t *testing.T) {
+	dark := DarkTheme()
+	for _, st := range []string{"disconnected", "connecting", "connected"} {
+		for _, isDark := range []bool{true, false} {
+			c := NewCanvas(64, 64)
+			c.Clear(dark.Bg)
+			DrawV4Logo(c, 8, 8, 48, st, isDark)
+			if countDiffPixels(c, dark.Bg) < 200 {
+				t.Fatalf("DrawV4Logo(state=%s, dark=%v) drew too few pixels", st, isDark)
+			}
+			chromatic := 0
+			for py := 8; py < 56; py++ {
+				for px := 8; px < 56; px++ {
+					i := py*c.Stride + px*4
+					b, g, r := int(c.Pix[i+0]), int(c.Pix[i+1]), int(c.Pix[i+2])
+					mx := maxInt(r, maxInt(g, b))
+					mn := minInt(r, minInt(g, b))
+					if mx-mn >= 40 {
+						chromatic++
+					}
+				}
+			}
+			if chromatic < 30 {
+				t.Fatalf("expected rainbow chromatic pixels in v4 logo (state=%s, dark=%v), got %d", st, isDark, chromatic)
+			}
+		}
+	}
+
+	iconNames := []string{
+		"power", "globe", "diag", "sliders", "telegram",
+		"domains", "heart", "sun", "moon", "chevron", "shield",
+		"back", "close", "check", "plus", "copy", "search", "wrench", "trash",
+		"min", "gear", "arrowRight", "download", "chevronDown", "chevronUp", "exit", "external",
+	}
+	for _, name := range iconNames {
+		c := NewCanvas(40, 40)
+		c.Clear(dark.Bg)
+		DrawIcon(c, name, 4, 4, 32, dark.Ink)
+		if countDiffPixels(c, dark.Bg) < 8 {
+			t.Fatalf("DrawIcon(%q) produced empty canvas", name)
+		}
+	}
+
+	pc := NewCanvas(120, 100)
+	pc.Clear(dark.Bg)
+	DrawPrismEmblem(pc, 60, 50, 64, true)
+	DrawSignalBars(pc, 10, 10, 18, 14, true, dark.Ok, dark.Faint)
+	DrawSparkline(pc, 10, 70, 100, 20, []float64{10, 50, 25, 80, 60}, dark.Ok)
+	if countDiffPixels(pc, dark.Bg) < 100 {
+		t.Fatal("expected PRISM emblem, bars, and sparkline to draw pixels")
+	}
+}
+
+func TestPrismEngineCoverageAndStates(t *testing.T) {
+	ch := rectF{X: 30, Y: 100, W: 244, H: 130}
+	for _, st := range []string{"connected", "connecting", "disconnected"} {
+		for _, dark := range []bool{true, false} {
+			glyphs := ComputePrismGlyphs(ch, st, dark, 2.35, true, 0.7, 0.3)
+			if len(glyphs) < 35 {
+				t.Fatalf("ComputePrismGlyphs(state=%s, dark=%v) returned too few glyphs: %d", st, dark, len(glyphs))
+			}
+			uniqColors := map[Color]struct{}{}
+			for _, g := range glyphs {
+				if g.Rect.X+g.Rect.W*0.5 < ch.X || g.Rect.X+g.Rect.W*0.5 > ch.X+ch.W {
+					t.Fatalf("glyph X out of chamber bounds: %+v", g.Rect)
+				}
+				if g.Rect.Y+g.Rect.H*0.5 < ch.Y || g.Rect.Y+g.Rect.H*0.5 > ch.Y+ch.H-22 {
+					t.Fatalf("glyph Y collides with bottom badge zone: %+v", g.Rect)
+				}
+				uniqColors[g.Color] = struct{}{}
+			}
+			if st == "connected" && len(uniqColors) < 6 {
+				t.Fatalf("expected iridescent rainbow spectrum in connected state, got %d unique colors", len(uniqColors))
+			}
+		}
+	}
+}
+
+func TestControllerRenderAllPanelsAndInteractions(t *testing.T) {
+	b := &stubBackend{
+		status: engine.StatusDTO{
+			State:           "connected",
+			ActiveTransport: "PWP-5/phantom-tls",
+			ActiveRegion:    "Нидерланды",
+			RTTMs:           42,
+			HTTPAddr:        "127.0.0.1:17900",
+			SOCKS5Addr:      "127.0.0.1:17898",
+			ManifestVersion: 179606014,
+			AvailableRegions: []engine.RegionOptionDTO{
+				{Code: "auto", Label: "Авто"},
+				{Code: "NL", Label: "Нидерланды"},
+				{Code: "AT", Label: "Австрия"},
+			},
+		},
+		cfg: config.PublicConfigDTO{
+			Mode:             "pac",
+			Profile:          "auto",
+			StickyRegion:     "auto",
+			ApplySystemProxy: true,
+			FailClosedRegion: true,
+			AlwaysTray:       true,
+			Theme:            "dark",
+		},
+		doms: config.DomainsDTO{
+			CustomDomains: []string{"example.ai", "cursor.com"},
+			BuiltinCount:  48,
+		},
+		report: diag.CausalReport{
+			Severity:    "ok",
+			Headline:    "Все ключевые узлы работают штатно",
+			Explanation: "PWP-5 активен",
+			PlainReport: "REPORT_OK",
+			Nodes: []diag.NodeStatus{
+				{Label: "Сеть", State: "ok", LatencyMs: 12, Summary: "12 мс"},
+			},
+			Services: []diag.ServiceCheck{
+				{Name: "Antigravity", OK: true, LatencyMs: 45, Detail: "HTTP 200"},
+				{Name: "Gemini API", OK: true, LatencyMs: 55, Detail: "HTTP 200"},
+				{Name: "Claude", OK: true, LatencyMs: 62, Detail: "HTTP 200"},
+				{Name: "Telegram", OK: true, LatencyMs: 48, Detail: "HTTP 200"},
+			},
+		},
+	}
+
+	hooks := &stubHooks{editVal: "perplexity.ai"}
+	ctrl := NewController(b, hooks)
+	ctrl.diagReport = &b.report
+	ctrl.siteDeps = &diag.SiteDepsResult{
+		Domain:           "perplexity.ai",
+		PACRoute:         "PROXY",
+		LatencyMs:        120,
+		Summary:          "Доступно через туннель",
+		CompanionDomains: []string{"api.perplexity.ai"},
+		AllToAdd:         []string{"perplexity.ai", "api.perplexity.ai"},
+	}
+
+	canvas := NewCanvas(BaseWindowWidth, BaseWindowHeight)
+	for _, panel := range []string{"home", "diag", "domains", "settings"} {
+		ctrl.SetPanel(panel)
+		beforeSync := hooks.syncEditCalls
+		texts := ctrl.RenderLogicalFrame(canvas, 1.0)
+		if len(texts) < 6 {
+			t.Fatalf("panel %q rendered too few texts: %d", panel, len(texts))
+		}
+		if hooks.syncEditCalls != beforeSync {
+			t.Fatalf("RenderLogicalFrame must not re-entrantly invoke SyncDomainInput inside WM_PAINT (panel=%q)", panel)
+		}
+		ctrl.SyncPendingDomainInput()
+		if panel == "domains" && !hooks.editVis {
+			t.Fatal("expected native EDIT control visible on domains panel")
+		}
+		if panel != "domains" && hooks.editVis {
+			t.Fatalf("expected native EDIT control hidden on panel %q", panel)
+		}
+	}
+
+	ctrl.SaveDiagReportToFile()
+	ctrl.WaitBackground()
+	if hooks.savedContent != "REPORT_OK" || !strings.HasPrefix(hooks.savedName, "pixeltunnel-diag-") {
+		t.Fatalf("expected saved diag report file, got name=%q content=%q", hooks.savedName, hooks.savedContent)
+	}
+
+	ctrl.TriggerAddDomain()
+	ctrl.WaitBackground()
+	if hooks.editVal != "" || len(b.GetDomains().CustomDomains) != 3 {
+		t.Fatalf("expected domain added & input cleared, got doms=%v editVal=%q", b.GetDomains().CustomDomains, hooks.editVal)
+	}
+
+	// Verify AlwaysTray toggle and Quit button in settings
+	ctrl.SetPanel("settings")
+	_ = ctrl.RenderLogicalFrame(canvas, 1.0)
+	ctrl.HandleClick(100, 320) // AlwaysTray card (4th switch row y=294..354)
+	ctrl.HandleClick(500, 440) // Выйти из PixelTunnel button (y=420..462)
+	ctrl.WaitBackground()
+	if !hooks.quitCalled {
+		t.Fatal("expected QuitApp hook invoked from settings quit button")
+	}
+
+	ctrl.HandleEscape()
+	if ctrl.ActivePanel() != "home" {
+		t.Fatalf("expected HandleEscape to return to home, got %q", ctrl.ActivePanel())
+	}
+	_ = ctrl.RenderLogicalFrame(canvas, 1.0)
+
+	if !ctrl.IsHeaderDragArea(280, 20) {
+		t.Fatal("expected empty header space to be draggable")
+	}
+	if ctrl.IsHeaderDragArea(500, 26) {
+		t.Fatal("expected Diagnostics header button NOT to be draggable header area")
+	}
+	if ctrl.IsHeaderDragArea(688, 26) {
+		t.Fatal("expected close button NOT to be draggable header area")
+	}
+	if !ctrl.HandleMouseMove(624, 26) {
+		t.Fatal("expected theme button hitbox hover at (624, 26)")
+	}
+	ctrl.HandleClick(624, 26)
+	ctrl.WaitBackground()
+	if ctrl.IsDark() {
+		t.Fatal("expected clicking theme button to switch to light mode")
+	}
+
+	ctrl.SetPanel("home")
+
+	// Diagnostics header button opens diag panel (x=366..488)
+	ctrl.HandleClick(427, 26)
+	ctrl.WaitBackground()
+	if ctrl.ActivePanel() != "diag" {
+		t.Fatalf("expected header Diagnostics button to open diag panel, got %q", ctrl.ActivePanel())
+	}
+	ctrl.SetPanel("home")
+	_ = ctrl.RenderLogicalFrame(canvas, 1.0)
+	// Settings header button opens settings panel (x=496..602)
+	ctrl.HandleClick(540, 26)
+	ctrl.WaitBackground()
+	if ctrl.ActivePanel() != "settings" {
+		t.Fatalf("expected header Settings button to open settings panel, got %q", ctrl.ActivePanel())
+	}
+	ctrl.SetPanel("home")
+
+	// Idle guard for Telegram
+	b.mu.Lock()
+	b.status.State = "disconnected"
+	b.mu.Unlock()
+	ctrl.Refresh()
+	ctrl.TriggerTelegram()
+	ctrl.WaitBackground()
+	if b.tgOpened {
+		t.Fatal("expected TriggerTelegram NOT to launch tg://socks while disconnected")
+	}
+}
+
+func TestHonestTUNRendering(t *testing.T) {
+	dark := DarkTheme()
+	// TUN card top-right status dot coordinate at 1.0 scale:
+	// rightX=298, modeW=197, tunCard.X = 298+197+10 = 505, tunCard.W = 197 -> dot at (505+197-16, 82+18) = (686, 100).
+	const tunDotX, tunDotY = 686, 100
+
+	tests := []struct {
+		name             string
+		status           engine.StatusDTO
+		cfg              config.PublicConfigDTO
+		wantSubstrings   []string
+		forbidSubstrings []string
+		wantTUNDot       bool
+	}{
+		{
+			name: "non-elevated config tun must never claim active TUN",
+			status: engine.StatusDTO{
+				State:      "connected",
+				Mode:       "tun",
+				IsElevated: false,
+				TUNActive:  false,
+				TUNState:   "admin_required",
+			},
+			cfg: config.PublicConfigDTO{Mode: "tun", FullTUN: true, Theme: "dark"},
+			wantSubstrings: []string{
+				"Нужны права Админа (UAC)",
+				"IPv4 TCP/DNS · кроме РФ/LAN",
+			},
+			forbidSubstrings: []string{
+				"Весь трафик Windows (TUN)",
+				"wintun UP",
+			},
+			wantTUNDot: false,
+		},
+		{
+			name: "elevated tun error shows red error and no active TUN",
+			status: engine.StatusDTO{
+				State:        "connected",
+				Mode:         "tun",
+				IsElevated:   true,
+				TUNActive:    false,
+				TUNState:     "error",
+				TUNLastError: "wintun adapter busy",
+			},
+			cfg: config.PublicConfigDTO{Mode: "tun", FullTUN: true, Theme: "dark"},
+			wantSubstrings: []string{
+				"wintun adapter busy",
+			},
+			forbidSubstrings: []string{
+				"Весь трафик Windows (TUN)",
+				"wintun UP",
+			},
+			wantTUNDot: false,
+		},
+		{
+			name: "active wintun renders green dot and live flow counters",
+			status: engine.StatusDTO{
+				State:          "connected",
+				Mode:           "tun",
+				IsElevated:     true,
+				TUNActive:      true,
+				TUNState:       "active",
+				TUNAdapterName: "PixelTunnelV4",
+				TUNTCPFlows:    7,
+				TUNFakeIPs:     19,
+			},
+			cfg: config.PublicConfigDTO{Mode: "tun", FullTUN: true, Theme: "dark"},
+			wantSubstrings: []string{
+				"Весь трафик Windows (TUN)",
+				"wintun UP · TCP:7 · IP:19",
+			},
+			wantTUNDot: true,
+		},
+		{
+			name: "elevated idle PAC shows ready wintun hint",
+			status: engine.StatusDTO{
+				State:               "disconnected",
+				Mode:                "pac",
+				IsElevated:          true,
+				TUNActive:           false,
+				TUNState:            "stopped",
+				ExternalDesyncTool:  "zapret",
+				LegacyRunningNotice: "Найден v3.1.0",
+			},
+			cfg: config.PublicConfigDTO{Mode: "pac", Theme: "dark"},
+			wantSubstrings: []string{
+				"Готов · драйвер wintun",
+				"zapret",
+			},
+			forbidSubstrings: []string{
+				"Весь трафик Windows (TUN)",
+			},
+			wantTUNDot: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := &stubBackend{status: tt.status, cfg: tt.cfg}
+			hooks := &stubHooks{}
+			ctrl := NewController(b, hooks)
+			canvas := NewCanvas(BaseWindowWidth, BaseWindowHeight)
+
+			texts := ctrl.RenderLogicalFrame(canvas, 1.0)
+			for _, want := range tt.wantSubstrings {
+				if !hasTextContaining(texts, want) {
+					t.Errorf("expected rendered UI text containing %q", want)
+				}
+			}
+			for _, forbid := range tt.forbidSubstrings {
+				if hasTextContaining(texts, forbid) {
+					t.Errorf("rendered UI must NOT contain %q", forbid)
+				}
+			}
+			gotDot := hasPixelColorNear(canvas, tunDotX, tunDotY, 2, dark.Ok)
+			if gotDot != tt.wantTUNDot {
+				t.Errorf("TUN green dot presence = %v, want %v", gotDot, tt.wantTUNDot)
+			}
+		})
+	}
+
+	// Diagnostics panel must display TUNLastError visibly.
+	t.Run("diag panel displays TUNLastError", func(t *testing.T) {
+		b := &stubBackend{
+			status: engine.StatusDTO{
+				State:        "connected",
+				Mode:         "tun",
+				IsElevated:   true,
+				TUNActive:    false,
+				TUNLastError: "wintun session failed: access denied",
+			},
+			cfg: config.PublicConfigDTO{Mode: "tun", Theme: "dark"},
+		}
+		ctrl := NewController(b, &stubHooks{})
+		ctrl.diagReport = &diag.CausalReport{Severity: "warn", Headline: "TUN недоступен"}
+		ctrl.SetPanel("diag")
+		canvas := NewCanvas(BaseWindowWidth, BaseWindowHeight)
+		texts := ctrl.RenderLogicalFrame(canvas, 1.0)
+		if !hasTextContaining(texts, "wintun session failed: access denied") {
+			t.Fatal("expected Diagnostics panel to render TUNLastError")
+		}
+	})
+}
+
+func TestSetModeElevationAndBusyGuard(t *testing.T) {
+	t.Run("non-elevated TUN triggers UAC elevation instead of fake backend switch", func(t *testing.T) {
+		blk := make(chan struct{})
+		b := &stubBackend{
+			status: engine.StatusDTO{State: "disconnected", IsElevated: false},
+			cfg:    config.PublicConfigDTO{Mode: "pac", Theme: "dark"},
+		}
+		hooks := &stubHooks{elevateBlock: blk}
+		ctrl := NewController(b, hooks)
+
+		// Rapid double click should be deduplicated by busyMode guard.
+		ctrl.SetMode("tun", true)
+		ctrl.SetMode("tun", true)
+		close(blk)
+		ctrl.WaitBackground()
+
+		if hooks.elevateCalls != 1 {
+			t.Fatalf("expected LaunchElevatedForTUN called once, got %d", hooks.elevateCalls)
+		}
+		if b.setModeCalls != 0 {
+			t.Fatalf("expected backend.SetMode NOT called without elevation, got %d", b.setModeCalls)
+		}
+	})
+
+	t.Run("elevated TUN calls backend SetMode with busyMode guard", func(t *testing.T) {
+		blk := make(chan struct{})
+		b := &stubBackend{
+			status:       engine.StatusDTO{State: "connected", IsElevated: true, TUNActive: true},
+			cfg:          config.PublicConfigDTO{Mode: "pac", Theme: "dark"},
+			setModeBlock: blk,
+		}
+		hooks := &stubHooks{}
+		ctrl := NewController(b, hooks)
+
+		ctrl.SetMode("tun", true)
+		ctrl.SetMode("tun", true) // blocked by busyMode
+		close(blk)
+		ctrl.WaitBackground()
+
+		if hooks.elevateCalls != 0 {
+			t.Fatalf("expected no UAC prompt when already elevated, got %d", hooks.elevateCalls)
+		}
+		if b.setModeCalls != 1 || b.lastSetMode != "tun" || !b.lastSetFull {
+			t.Fatalf("expected 1 SetMode(tun, true) call, got count=%d mode=%q full=%v", b.setModeCalls, b.lastSetMode, b.lastSetFull)
+		}
+	})
+}
+
+func TestSafeGoRecoversAndLogsCrash(t *testing.T) {
+	logFile := filepath.Join(t.TempDir(), "crash.log")
+	crashLogMu.Lock()
+	prev := crashLogOverride
+	crashLogOverride = logFile
+	crashLogMu.Unlock()
+	t.Cleanup(func() {
+		crashLogMu.Lock()
+		crashLogOverride = prev
+		crashLogMu.Unlock()
+	})
+
+	done := make(chan struct{})
+	safeGoWithCleanup("unit-panic-test", func() {
+		panic("simulated-ui-panic")
+	}, func() {
+		close(done)
+	})
+	<-done
+
+	data, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatalf("expected crash.log to be written: %v", err)
+	}
+	text := string(data)
+	if !strings.Contains(text, "PANIC in goroutine:unit-panic-test: simulated-ui-panic") {
+		t.Fatalf("unexpected crash.log contents:\n%s", text)
+	}
+}
+
+func TestRefreshAsyncSingleFlightAndRepeatedRender(t *testing.T) {
+	b := &stubBackend{
+		status: engine.StatusDTO{
+			State:      "connected",
+			IsElevated: true,
+			TUNActive:  true,
+		},
+		cfg: config.PublicConfigDTO{Mode: "tun", Theme: "dark"},
+	}
+	ctrl := NewController(b, &stubHooks{})
+
+	blk := make(chan struct{})
+	b.mu.Lock()
+	b.refreshBlock = blk
+	b.mu.Unlock()
+
+	ctrl.RefreshAsync()
+	ctrl.RefreshAsync()
+	ctrl.RefreshAsync()
+	close(blk)
+	ctrl.WaitBackground()
+
+	b.mu.Lock()
+	b.refreshBlock = nil
+	calls := b.refreshCalls
+	b.mu.Unlock()
+	// NewController makes 1 initial GetStatus call; single-flight RefreshAsync should add only 1 more.
+	if calls > 2 {
+		t.Fatalf("expected single-flight RefreshAsync to coalesce concurrent refreshes, got %d GetStatus calls", calls)
+	}
+
+	canvas := NewCanvas(BaseWindowWidth, BaseWindowHeight)
+	for i := 0; i < 5; i++ {
+		texts := ctrl.RenderLogicalFrame(canvas, 1.25)
+		if len(texts) < 10 {
+			t.Fatalf("iteration %d rendered too few texts: %d", i, len(texts))
+		}
+	}
+}
+
+func TestGhostBarPrecedenceAndDismiss(t *testing.T) {
+	b := &stubBackend{
+		status: engine.StatusDTO{
+			State:              "connected",
+			PrismState:         "heal",
+			EffectiveProfile:   "Авто · Hydra-16",
+			OAuthActive:        true,
+			OAuthRemainingSec:  125,
+			ExternalDesyncTool: "zapret",
+			RegionHealth: map[string]string{
+				"NL": "ok",
+				"AT": "warn",
+			},
+			ActiveIncident: &engine.IncidentDTO{
+				ID:          "radar_blocked:example.org",
+				Kind:        "radar_blocked",
+				Severity:    "warn",
+				Title:       "Заблокирован сайт example.org",
+				ActionLabel: "+ В обход",
+				ActionID:    "add_domain:example.org",
+			},
+		},
+		cfg: config.PublicConfigDTO{Mode: "pac", Profile: "auto", StickyRegion: "NL", Theme: "dark"},
+	}
+	ctrl := NewController(b, &stubHooks{})
+	canvas := NewCanvas(BaseWindowWidth, BaseWindowHeight)
+
+	// 1. ActiveIncident takes precedence over envWarn below Telegram card.
+	texts := ctrl.RenderLogicalFrame(canvas, 1.0)
+	if !hasTextContaining(texts, "Заблокирован сайт example.org") {
+		t.Fatal("expected Ghost-Bar ActiveIncident to render over envWarn")
+	}
+	if !hasTextContaining(texts, "NL · OAuth 2:05") || !hasTextContaining(texts, "HEAL") {
+		t.Fatal("expected Prism OAuth timer pill and HEAL micro-label")
+	}
+
+	// 2. Dismissing Ghost-Bar reveals fallback envWarn cleanly.
+	ctrl.DismissActiveIncident("radar_blocked:example.org")
+	ctrl.WaitBackground()
+	texts = ctrl.RenderLogicalFrame(canvas, 1.0)
+	if !hasTextContaining(texts, "Обнаружен zapret") {
+		t.Fatal("expected envWarn fallback after Ghost-Bar dismissal")
+	}
+}
+
+func TestDiagPanelBoundsAndToastClearance(t *testing.T) {
+	b := &stubBackend{
+		status: engine.StatusDTO{
+			State:        "connected",
+			Mode:         "tun",
+			TUNLastError: "wintun session failed: access denied",
+		},
+		cfg: config.PublicConfigDTO{Mode: "tun", Theme: "dark"},
+	}
+	ctrl := NewController(b, &stubHooks{})
+	ctrl.diagReport = &diag.CausalReport{
+		RootCauseID: "CAUSE_AI_GEOBLOCK_403",
+		Severity:    "critical",
+		Headline:    "GEO 403",
+		Explanation: "Сервис отклонил NL",
+		Services: []diag.ServiceCheck{
+			{Name: "Antigravity", OK: false, GeoBlock: true, Detail: "HTTP 403"},
+		},
+		Actions: []diag.AdviceCard{
+			{ID: "sw_at", Severity: "critical", Title: "На AT", Detail: "Сменить страну", ButtonLabel: "AT", Action: "switch_region:AT"},
+		},
+	}
+	ctrl.SetPanel("diag")
+	canvas := NewCanvas(BaseWindowWidth, BaseWindowHeight)
+	texts := ctrl.RenderLogicalFrame(canvas, 1.0)
+
+	if !hasTextContaining(texts, "403 · Регион") {
+		t.Fatal("expected 403 · Регион badge on GeoBlock service check")
+	}
+	ctrl.mu.Lock()
+	hits := append([]hitAction(nil), ctrl.hits...)
+	ctrl.mu.Unlock()
+	for _, h := range hits {
+		if h.Rect.X < 0 || h.Rect.Y < 0 || h.Rect.X+h.Rect.W > float64(BaseWindowWidth) || h.Rect.Y+h.Rect.H > float64(BaseWindowHeight) {
+			t.Fatalf("hit %q out of window bounds: %+v", h.ID, h.Rect)
+		}
+		if h.ID == "diag-run" || h.ID == "diag-fix" || h.ID == "diag-save" {
+			if h.Rect.Y+h.Rect.H > 448 {
+				t.Fatalf("action button %q overlaps floating toast zone y=448..478: %+v", h.ID, h.Rect)
+			}
+		}
+	}
+}
+
+func rectsOverlap(a, b rectF) bool {
+	const eps = 0.01
+	if a.X+a.W <= b.X+eps || b.X+b.W <= a.X+eps {
+		return false
+	}
+	if a.Y+a.H <= b.Y+eps || b.Y+b.H <= a.Y+eps {
+		return false
+	}
+	return true
+}
+
+func TestDPIScalingBoundsAndNoOverlapAllPanels(t *testing.T) {
+	scales := []float64{1.0, 1.25, 1.5}
+	dark := DarkTheme()
+
+	for _, scale := range scales {
+		t.Run(strings.ReplaceAll(strings.TrimRight(strings.TrimRight(
+			func() string {
+				if scale == 1.0 {
+					return "1.0"
+				}
+				if scale == 1.25 {
+					return "1.25"
+				}
+				return "1.5"
+			}(), "0"), "."), ".", "_"), func(t *testing.T) {
+			b := &stubBackend{
+				status: engine.StatusDTO{
+					State:             "connected",
+					ActiveTransport:   "PWP-5/hydra-16",
+					ActiveRegion:      "Нидерланды",
+					RTTMs:             42,
+					HTTPAddr:          "127.0.0.1:17900",
+					SOCKS5Addr:        "127.0.0.1:17898",
+					ManifestVersion:   179606014,
+					PrismState:        "heal",
+					OAuthActive:       true,
+					OAuthRemainingSec: 95,
+					RegionHealth: map[string]string{
+						"NL": "ok",
+						"AT": "warn",
+					},
+					AvailableRegions: []engine.RegionOptionDTO{
+						{Code: "auto", Label: "Авто"},
+						{Code: "NL", Label: "Нидерланды"},
+						{Code: "AT", Label: "Австрия"},
+					},
+					ActiveIncident: &engine.IncidentDTO{
+						ID:          "radar_blocked:cursor.com",
+						Kind:        "radar_blocked",
+						Severity:    "warn",
+						Title:       "Заблокирован сайт cursor.com",
+						ActionLabel: "+ В обход",
+						ActionID:    "add_domain:cursor.com",
+					},
+				},
+				cfg: config.PublicConfigDTO{
+					Mode:             "pac",
+					Profile:          "auto",
+					StickyRegion:     "NL",
+					ApplySystemProxy: true,
+					FailClosedRegion: true,
+					AlwaysTray:       true,
+					Theme:            "dark",
+				},
+				doms: config.DomainsDTO{
+					CustomDomains: []string{"cursor.com", "claude.ai", "perplexity.ai", "openai.com", "x.ai", "poe.com"},
+					BuiltinCount:  48,
+					DirectCount:   12,
+				},
+				report: diag.CausalReport{
+					RootCauseID: "CAUSE_AI_GEOBLOCK_403",
+					Severity:    "critical",
+					Headline:    "GEO 403",
+					Explanation: "Сервис отклонил NL",
+					Nodes: []diag.NodeStatus{
+						{Label: "Сеть", State: "ok", LatencyMs: 12},
+						{Label: "PWP-5", State: "ok", LatencyMs: 42},
+						{Label: "Smart PAC", State: "ok"},
+						{Label: "Система", State: "ok"},
+						{Label: "AI / API", State: "fail"},
+					},
+					Services: []diag.ServiceCheck{
+						{Name: "Antigravity IDE", OK: true, LatencyMs: 45, Detail: "HTTP 200"},
+						{Name: "Gemini API", OK: false, GeoBlock: true, Detail: "HTTP 403"},
+						{Name: "Claude API", OK: true, LatencyMs: 62, Detail: "HTTP 200"},
+						{Name: "Telegram", OK: true, LatencyMs: 48, Detail: "SOCKS5 OK"},
+					},
+					Actions: []diag.AdviceCard{
+						{ID: "sw_at", Severity: "critical", Title: "Сменить страну на AT", Detail: "Перенесёт AI на AT", ButtonLabel: "Страна AT", Action: "switch_region:AT"},
+						{ID: "open_dom", Severity: "warn", Title: "Добавить домен", Detail: "Откроет список доменов", ButtonLabel: "Домены", Action: "open_domains"},
+					},
+				},
+			}
+			hooks := &stubHooks{}
+			ctrl := NewController(b, hooks)
+			ctrl.diagReport = &b.report
+			ctrl.siteDeps = &diag.SiteDepsResult{
+				Domain:           "cursor.com",
+				PACRoute:         "PROXY",
+				LatencyMs:        88,
+				Summary:          "Найдены зависимые домены",
+				CompanionDomains: []string{"api2.cursor.sh", "auth.cursor.sh"},
+				AllToAdd:         []string{"cursor.com", "api2.cursor.sh", "auth.cursor.sh"},
+			}
+
+			cw := int(math.Round(float64(BaseWindowWidth) * scale))
+			ch := int(math.Round(float64(BaseWindowHeight) * scale))
+			canvas := NewCanvas(cw, ch)
+
+			checkFrame := func(label string, items []TextItem) {
+				t.Helper()
+				var nonMono []TextItem
+				for _, it := range items {
+					if it.Rect.W <= 0 || it.Rect.H <= 0 {
+						t.Fatalf("[%s @ %.2f] non-positive text rect for %q: %+v", label, scale, it.Text, it.Rect)
+					}
+					if it.Rect.X < 0 || it.Rect.Y < 0 || it.Rect.X+it.Rect.W > float64(cw)+0.5 || it.Rect.Y+it.Rect.H > float64(ch)+0.5 {
+						t.Fatalf("[%s @ %.2f] text %q out of scaled bounds %dx%d: %+v", label, scale, it.Text, cw, ch, it.Rect)
+					}
+					if it.Font != fontMono {
+						nonMono = append(nonMono, it)
+					}
+				}
+				for i := 0; i < len(nonMono); i++ {
+					for j := i + 1; j < len(nonMono); j++ {
+						if rectsOverlap(nonMono[i].Rect, nonMono[j].Rect) {
+							t.Fatalf("[%s @ %.2f] overlapping text rects: %q %+v vs %q %+v",
+								label, scale, nonMono[i].Text, nonMono[i].Rect, nonMono[j].Text, nonMono[j].Rect)
+						}
+					}
+				}
+				ctrl.mu.Lock()
+				hits := append([]hitAction(nil), ctrl.hits...)
+				ctrl.mu.Unlock()
+				for _, h := range hits {
+					if h.Rect.W <= 0 || h.Rect.H <= 0 {
+						t.Fatalf("[%s @ %.2f] non-positive hit rect %q: %+v", label, scale, h.ID, h.Rect)
+					}
+					if h.Rect.X < 0 || h.Rect.Y < 0 || h.Rect.X+h.Rect.W > float64(BaseWindowWidth)+0.01 || h.Rect.Y+h.Rect.H > float64(BaseWindowHeight)+0.01 {
+						t.Fatalf("[%s @ %.2f] hit %q out of logical bounds: %+v", label, scale, h.ID, h.Rect)
+					}
+				}
+			}
+
+			// 1. Home with Ghost-Bar + Region Chips (RTT + 5x5px AI-pulse dots)
+			ctrl.SetPanel("home")
+			homeTexts := ctrl.RenderLogicalFrame(canvas, scale)
+			checkFrame("home-ghostbar", homeTexts)
+
+			// Verify Region Chip RTT + 5x5px AI-pulse dot positions & rendered pixels:
+			// NL is "ok" so it must NOT show a stray green dot; AT is "warn" so it MUST show amber dot at cr.X+cr.W-11, cr.Y+14.
+			const rightX = 298.0
+			const chipGap = 8.0
+			chipW := (404.0 - chipGap*2) / 3.0
+			nlChipX := rightX + 1*(chipW+chipGap)
+			atChipX := rightX + 2*(chipW+chipGap)
+			nlDotPxX := int(math.Round((nlChipX + 42) * scale))
+			nlDotPxY := int(math.Round((198 + 15) * scale))
+			if hasPixelColorNear(canvas, nlDotPxX, nlDotPxY, 2, dark.Ok) {
+				t.Fatalf("[scale=%.2f] expected healthy NL chip NOT to render stray green AI-pulse dot", scale)
+			}
+			atDotPxX := int(math.Round((atChipX + chipW - 11) * scale))
+			atDotPxY := int(math.Round((198 + 14) * scale))
+			if !hasPixelColorNear(canvas, atDotPxX, atDotPxY, 2, dark.Warn) {
+				t.Fatalf("[scale=%.2f] expected AT 5x5px AI-pulse warn dot at (%d,%d)", scale, atDotPxX, atDotPxY)
+			}
+
+			// 2. Diagnostics with 2 AdviceCards, then with 5 Live AutoFix Steps
+			ctrl.SetPanel("diag")
+			checkFrame("diag-advice", ctrl.RenderLogicalFrame(canvas, scale))
+
+			ctrl.mu.Lock()
+			ctrl.busyAutoFix = true
+			ctrl.autoFixSteps = []diag.FixStepResult{
+				{Title: "Шаг 1: Прокси Windows", Detail: "Smart PAC применён", Status: "ok"},
+				{Title: "Шаг 2: Окружение IDE", Detail: "AG_LS_PROXY обновлён", Status: "ok"},
+				{Title: "Шаг 3: Профиль DPI", Detail: "Пробую Анти-16КБ", Status: "ok"},
+				{Title: "Шаг 4: Проверка AI", Detail: "403 на NL, меняю регион", Status: "fail"},
+				{Title: "Шаг 5: Регион AT", Detail: "Доступ восстановлен", Status: "ok"},
+			}
+			ctrl.mu.Unlock()
+			checkFrame("diag-autofix-steps", ctrl.RenderLogicalFrame(canvas, scale))
+
+			// 4. Domains & Settings
+			ctrl.SetPanel("domains")
+			checkFrame("domains", ctrl.RenderLogicalFrame(canvas, scale))
+			ctrl.SetPanel("settings")
+			checkFrame("settings", ctrl.RenderLogicalFrame(canvas, scale))
+		})
+	}
+}
+
+func TestTriggerAdviceActionNavigationAndTime(t *testing.T) {
+	b := &stubBackend{
+		status: engine.StatusDTO{State: "connected"},
+		cfg:    config.PublicConfigDTO{Mode: "pac", Theme: "dark"},
+	}
+	hooks := &stubHooks{}
+	ctrl := NewController(b, hooks)
+	canvas := NewCanvas(BaseWindowWidth, BaseWindowHeight)
+
+	ctrl.TriggerAdviceAction("open_domains")
+	if ctrl.ActivePanel() != "domains" {
+		t.Fatalf("expected TriggerAdviceAction(open_domains) to switch to domains panel, got %q", ctrl.ActivePanel())
+	}
+	_ = ctrl.RenderLogicalFrame(canvas, 1.0)
+	ctrl.SyncPendingDomainInput()
+	if !hooks.editVis {
+		t.Fatal("expected domain EDIT control visible after open_domains")
+	}
+
+	ctrl.TriggerAdviceAction("open_diag")
+	ctrl.WaitBackground()
+	if ctrl.ActivePanel() != "diag" {
+		t.Fatalf("expected TriggerAdviceAction(open_diag) to switch to diag panel, got %q", ctrl.ActivePanel())
+	}
+
+	ctrl.TriggerAdviceAction("open_win_time")
+	hooks.mu.Lock()
+	gotURI := hooks.openedWinSettings
+	hooks.mu.Unlock()
+	if gotURI != "ms-settings:dateandtime" {
+		t.Fatalf("expected open_win_time to open ms-settings:dateandtime, got %q", gotURI)
+	}
+}
+
+func refFillRoundedRect(c *Canvas, x, y, w, h, r float64, col Color) {
+	if w <= 0 || h <= 0 || col.A == 0 {
+		return
+	}
+	if r*2 > w {
+		r = w * 0.5
+	}
+	if r*2 > h {
+		r = h * 0.5
+	}
+	cx, cy := x+w*0.5, y+h*0.5
+	hx, hy := w*0.5, h*0.5
+	x0 := maxInt(0, int(math.Floor(x-1)))
+	y0 := maxInt(0, int(math.Floor(y-1)))
+	x1 := minInt(c.W-1, int(math.Ceil(x+w+1)))
+	y1 := minInt(c.H-1, int(math.Ceil(y+h+1)))
+	for py := y0; py <= y1; py++ {
+		fy := float64(py) + 0.5
+		for px := x0; px <= x1; px++ {
+			d := sdRoundedBox(float64(px)+0.5, fy, cx, cy, hx, hy, r)
+			if cov := clamp01(0.5 - d); cov > 0 {
+				c.BlendPixel(px, py, col, cov)
+			}
+		}
+	}
+}
+
+func refStrokeRoundedRect(c *Canvas, x, y, w, h, r, strokeW float64, col Color) {
+	if w <= 0 || h <= 0 || strokeW <= 0 || col.A == 0 {
+		return
+	}
+	if r*2 > w {
+		r = w * 0.5
+	}
+	if r*2 > h {
+		r = h * 0.5
+	}
+	cx, cy := x+w*0.5, y+h*0.5
+	hx, hy := w*0.5, h*0.5
+	halfS := strokeW * 0.5
+	x0 := maxInt(0, int(math.Floor(x-strokeW-1)))
+	y0 := maxInt(0, int(math.Floor(y-strokeW-1)))
+	x1 := minInt(c.W-1, int(math.Ceil(x+w+strokeW+1)))
+	y1 := minInt(c.H-1, int(math.Ceil(y+h+strokeW+1)))
+	for py := y0; py <= y1; py++ {
+		fy := float64(py) + 0.5
+		for px := x0; px <= x1; px++ {
+			d := sdRoundedBox(float64(px)+0.5, fy, cx, cy, hx, hy, r)
+			if cov := clamp01(0.5 + halfS - math.Abs(d)); cov > 0 {
+				c.BlendPixel(px, py, col, cov)
+			}
+		}
+	}
+}
+
+func TestCanvasRoundedRectFastPathAccuracy(t *testing.T) {
+	bg := RGB(17, 17, 17)
+	cases := []struct {
+		name      string
+		x, y      float64
+		w, h      float64
+		r, stroke float64
+		col       Color
+	}{
+		{"small-radius-opaque", 5, 5, 42, 26, 0.25, 1.0, RGB(59, 130, 246)},
+		{"zero-radius-opaque", 8, 8, 31, 19, 0.0, 1.5, RGB(250, 250, 250)},
+		{"card-radius-opaque", 10, 12, 120, 80, 12.0, 1.0, RGB(52, 211, 153)},
+		{"pill-radius-opaque", 15, 20, 42, 22, 11.0, 2.5, RGB(251, 191, 36)},
+		{"partially-offcanvas", -6, -4, 50, 40, 8.0, 2.0, RGB(248, 113, 113)},
+		{"translucent-fill", 12, 14, 75, 55, 10.0, 1.5, RGBA(59, 130, 246, 160)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotFill := NewCanvas(140, 110)
+			refFill := NewCanvas(140, 110)
+			gotFill.Clear(bg)
+			refFill.Clear(bg)
+			gotFill.FillRoundedRect(tc.x, tc.y, tc.w, tc.h, tc.r, tc.col)
+			refFillRoundedRect(refFill, tc.x, tc.y, tc.w, tc.h, tc.r, tc.col)
+			if !bytes.Equal(gotFill.Pix, refFill.Pix) {
+				t.Fatalf("FillRoundedRect fast path diverged from SDF reference for %s", tc.name)
+			}
+
+			gotStroke := NewCanvas(140, 110)
+			refStroke := NewCanvas(140, 110)
+			gotStroke.Clear(bg)
+			refStroke.Clear(bg)
+			gotStroke.StrokeRoundedRect(tc.x, tc.y, tc.w, tc.h, tc.r, tc.stroke, tc.col)
+			refStrokeRoundedRect(refStroke, tc.x, tc.y, tc.w, tc.h, tc.r, tc.stroke, tc.col)
+			if !bytes.Equal(gotStroke.Pix, refStroke.Pix) {
+				t.Fatalf("StrokeRoundedRect fast path diverged from SDF reference for %s", tc.name)
+			}
+		})
+	}
+
+	// Verify Clear and FillRect with padded Stride and off-canvas clipping.
+	c := &Canvas{W: 10, H: 6, Stride: 48, Pix: make([]byte, 6*48)}
+	c.Clear(RGB(10, 20, 30))
+	c.FillRect(-5, -5, 2, 2, RGB(255, 0, 0)) // off-canvas no-op
+	c.FillRect(2, 1, 4, 3, RGB(40, 50, 60))
+	for y := 0; y < c.H; y++ {
+		for x := 0; x < c.W; x++ {
+			i := y*c.Stride + x*4
+			want := RGB(10, 20, 30)
+			if x >= 2 && x < 6 && y >= 1 && y < 4 {
+				want = RGB(40, 50, 60)
+			}
+			if c.Pix[i+0] != want.B || c.Pix[i+1] != want.G || c.Pix[i+2] != want.R || c.Pix[i+3] != 255 {
+				t.Fatalf("unexpected pixel at (%d,%d): got BGR=(%d,%d,%d) A=%d", x, y, c.Pix[i+0], c.Pix[i+1], c.Pix[i+2], c.Pix[i+3])
+			}
+		}
+	}
+}
+
+func TestTriggerAdviceActionLifecycleGuard(t *testing.T) {
+	t.Run("mutating advice actions serialize on busyLifecycle and reset on panic", func(t *testing.T) {
+		logFile := filepath.Join(t.TempDir(), "crash.log")
+		crashLogMu.Lock()
+		prev := crashLogOverride
+		crashLogOverride = logFile
+		crashLogMu.Unlock()
+		t.Cleanup(func() {
+			crashLogMu.Lock()
+			crashLogOverride = prev
+			crashLogMu.Unlock()
+		})
+
+		blk := make(chan struct{})
+		b := &stubBackend{
+			status:      engine.StatusDTO{State: "connected"},
+			cfg:         config.PublicConfigDTO{Mode: "pac", Theme: "dark"},
+			adviceBlock: blk,
+		}
+		ctrl := NewController(b, &stubHooks{})
+
+		ctrl.TriggerAdviceAction("switch_region:AT")
+		ctrl.TriggerAdviceAction("set_stealth") // blocked by busyLifecycle
+		close(blk)
+		ctrl.WaitBackground()
+
+		b.mu.Lock()
+		calls := b.adviceCalls
+		b.adviceBlock = nil
+		b.advicePanic = true
+		b.mu.Unlock()
+		if calls != 1 {
+			t.Fatalf("expected concurrent mutating advice actions to serialize to 1 call, got %d", calls)
+		}
+
+		// Simulate a panic in ExecuteAdviceAction and verify busyLifecycle is still cleared via defer.
+		ctrl.TriggerAdviceAction("switch_region:NL")
+		ctrl.WaitBackground()
+
+		b.mu.Lock()
+		b.advicePanic = false
+		b.mu.Unlock()
+		ctrl.TriggerAdviceAction("switch_region:AT")
+		ctrl.WaitBackground()
+
+		b.mu.Lock()
+		callsAfterPanic := b.adviceCalls
+		b.mu.Unlock()
+		if callsAfterPanic != 3 {
+			t.Fatalf("expected busyLifecycle to unlock after panic and allow next call, got adviceCalls=%d", callsAfterPanic)
+		}
+	})
+
+	t.Run("add_domain advice action serializes on busyDomains", func(t *testing.T) {
+		blk := make(chan struct{})
+		b := &stubBackend{
+			status:      engine.StatusDTO{State: "connected"},
+			cfg:         config.PublicConfigDTO{Mode: "pac", Theme: "dark"},
+			adviceBlock: blk,
+		}
+		ctrl := NewController(b, &stubHooks{})
+
+		ctrl.TriggerAdviceAction("add_domain:example.org")
+		ctrl.TriggerAdviceAction("add_domain:other.org")
+		close(blk)
+		ctrl.WaitBackground()
+
+		b.mu.Lock()
+		calls := b.adviceCalls
+		b.mu.Unlock()
+		if calls != 1 {
+			t.Fatalf("expected concurrent add_domain advice actions to serialize via busyDomains, got %d", calls)
+		}
+	})
+
+	t.Run("non-mutating OS advice action skips status/config/domain refresh", func(t *testing.T) {
+		b := &stubBackend{
+			status: engine.StatusDTO{State: "connected"},
+			cfg:    config.PublicConfigDTO{Mode: "pac", Theme: "dark"},
+		}
+		ctrl := NewController(b, &stubHooks{})
+		b.mu.Lock()
+		beforeRefresh := b.refreshCalls
+		b.mu.Unlock()
+
+		ctrl.TriggerAdviceAction("open_hosts_dir")
+		ctrl.WaitBackground()
+
+		b.mu.Lock()
+		afterRefresh := b.refreshCalls
+		calls := b.adviceCalls
+		b.mu.Unlock()
+		if calls != 1 {
+			t.Fatalf("expected open_hosts_dir to invoke ExecuteAdviceAction once, got %d", calls)
+		}
+		if afterRefresh != beforeRefresh {
+			t.Fatalf("expected non-mutating OS advice action to skip GetStatus refresh (%d -> %d)", beforeRefresh, afterRefresh)
+		}
+	})
+}
+
+func TestV42UXPolishHeaderLabelsAndDiag(t *testing.T) {
+	b := &stubBackend{
+		status: engine.StatusDTO{
+			State:           "connected",
+			ActiveTransport: "PWP-5/phantom-tls",
+			ActiveRegion:    "Нидерланды (NL)",
+			RTTMs:           67,
+			IsElevated:      true,
+			TUNLastError:    "WintunCreateAdapter(PixelTunnel v4): The system cannot find the file specified. (open fallback: Element not found.)",
+		},
+		cfg: config.PublicConfigDTO{
+			Mode:         "pac",
+			Profile:      "auto",
+			StickyRegion: "auto",
+			AlwaysTray:   true,
+			Theme:        "dark",
+		},
+	}
+	ctrl := NewController(b, &stubHooks{})
+	ctrl.rxBps = 2000
+	ctrl.txBps = 4000
+	canvas := NewCanvas(BaseWindowWidth, BaseWindowHeight)
+
+	// 1. Home header/footer/prism/labels must be clean & human-friendly.
+	homeTexts := ctrl.RenderLogicalFrame(canvas, 1.0)
+	if !hasTextContaining(homeTexts, "Настройки") || !hasTextContaining(homeTexts, "Диагностика") {
+		t.Fatal("expected labeled Настройки and Диагностика pills in header")
+	}
+	if hasTextContaining(homeTexts, "в трее") || hasTextContaining(homeTexts, "сворачивает в трей") {
+		t.Fatal("must NOT render noisy tray hint text in header or footer")
+	}
+	if hasTextContaining(homeTexts, "Авто · Авто") {
+		t.Fatal("prism badge must show real region/transport, never Авто · Авто")
+	}
+	if !hasTextContaining(homeTexts, "NL · Phantom-TLS") {
+		t.Fatal("expected prism badge NL · Phantom-TLS")
+	}
+	if !hasTextContaining(homeTexts, "↓ 2 Кб/с · ↑ 4 Кб/с") {
+		t.Fatalf("expected both speed directions to show units, got texts=%v", homeTexts)
+	}
+	if hasTextContaining(homeTexts, "WintunCreateAdapter") {
+		t.Fatal("home UI must NOT dump raw Win32 WintunCreateAdapter string")
+	}
+	if hasTextContaining(homeTexts, "Обход DPI") || hasTextContaining(homeTexts, "Анти-16КБ") || hasTextContaining(homeTexts, "Резерв CF") {
+		t.Fatal("home UI must NOT show DPI profile switcher controls")
+	}
+	if !hasTextContaining(homeTexts, "Сбой TUN · см. Диагностику") {
+		t.Fatal("expected clean Russian short TUN error on Home card")
+	}
+	hasPlainNL := false
+	for _, it := range homeTexts {
+		if it.Text == "Нидерланды" {
+			hasPlainNL = true
+			break
+		}
+	}
+	if !hasPlainNL {
+		t.Fatal("expected Выход metadata label to show concise Нидерланды without (NL)")
+	}
+
+	// 2. Diagnostics panel must keep AdviceCards visible after AutoFix completes and render filter pills cleanly.
+	ctrl.diagReport = &diag.CausalReport{
+		Severity:    "warn",
+		Headline:    "Проверка завершена",
+		Explanation: "Требуется действие пользователя.",
+		Actions: []diag.AdviceCard{
+			{ID: "a1", Severity: "warn", Title: "Совет пользователю", Detail: "Подробное описание не должно пропадать после автопочинки.", ButtonLabel: "Открыть", Action: "open_domains"},
+		},
+	}
+	ctrl.autoFixSteps = []diag.FixStepResult{
+		{Title: "Реестр Windows и AG_LS_PROXY обновлены", Status: "ok"},
+	}
+	ctrl.SetPanel("diag")
+	diagTexts := ctrl.RenderLogicalFrame(canvas, 1.0)
+	if hasTextContaining(diagTexts, "Журнал замкнутой автопочинки") {
+		t.Fatal("must NOT hide AdviceCards permanently behind Журнал замкнутой автопочинки")
+	}
+	if !hasTextContaining(diagTexts, "Починено: Реестр Windows") || !hasTextContaining(diagTexts, "Совет пользователю") {
+		t.Fatal("expected compact AutoFix summary strip AND AdviceCard visible simultaneously")
+	}
+	if !hasTextContaining(diagTexts, "WintunCreateAdapter") {
+		t.Fatal("expected detailed Ошибка TUN text preserved in Diagnostics panel")
+	}
+	ctrl.mu.Lock()
+	for _, h := range ctrl.hits {
+		if strings.HasPrefix(h.ID, "sym-") {
+			ctrl.mu.Unlock()
+			t.Fatalf("diagnostics panel must NOT render filter pills, found hit %q", h.ID)
+		}
+	}
+	ctrl.mu.Unlock()
+}

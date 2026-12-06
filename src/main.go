@@ -2,31 +2,27 @@ package main
 
 import (
 	"context"
-	"embed"
 	"encoding/json"
 	"flag"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
-	"github.com/wailsapp/wails/v2"
-	"github.com/wailsapp/wails/v2/pkg/options"
-	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
-	"github.com/wailsapp/wails/v2/pkg/options/windows"
-
 	"pixeltunnel-v4/internal/config"
+	"pixeltunnel-v4/internal/core"
 	"pixeltunnel-v4/internal/engine"
 	"pixeltunnel-v4/internal/pac"
+	"pixeltunnel-v4/internal/ui"
 )
 
-//go:embed all:frontend/dist
-var embeddedAssets embed.FS
-
 func main() {
-	selftest := flag.Bool("selftest", false, "Run isolated headless self-test and exit without launching WebView2")
+	selftest := flag.Bool("selftest", false, "Run isolated headless self-test and exit without opening UI")
 	probeLive := flag.Bool("probe-live", false, "Run isolated non-disruptive live PWP-5 upstream probe without mutating Windows proxy")
+	modeFlag := flag.String("mode", "", "Startup routing mode override (pac or tun)")
+	connectFlag := flag.Bool("connect", false, "Automatically connect tunnel on startup")
+	trayFlag := flag.Bool("tray", false, "Start minimized in the Windows system tray")
 	flag.Parse()
 
 	if *probeLive {
@@ -49,38 +45,58 @@ func main() {
 		os.Exit(runSelfTest(app))
 	}
 
+	// Register Go runtime crash output (%LOCALAPPDATA%\PixelTunnel_v4\crash.log)
+	// before any GUI/engine initialization so panics/AVs are never silent under -H=windowsgui.
+	_ = ui.InitCrashOutput()
+
+	// Enforce single instance BEFORE NewApp("") so a second launch cannot trigger
+	// CleanupOrphanedSystemProxy() and wipe out the running instance's proxy state.
+	startupMode := strings.ToLower(strings.TrimSpace(*modeFlag))
+	handoffWait := time.Duration(0)
+	if startupMode != "" {
+		// During UAC relaunch ("runas"), allow the old non-elevated instance a brief window to finish Shutdown().
+		handoffWait = 6 * time.Second
+	}
+	if !ui.AcquireSingleInstanceWithOptions(handoffWait, !*trayFlag) {
+		return
+	}
+	defer ui.ReleaseSingleInstance()
+
 	app, err := NewApp("")
 	if err != nil {
+		ui.LogFatalError("NewApp", err)
 		fmt.Fprintf(os.Stderr, "init error: %v\n", err)
 		os.Exit(1)
 	}
 
-	subFS, err := fs.Sub(embeddedAssets, "frontend/dist")
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "embed assets error: %v\n", err)
-		os.Exit(1)
+	if app.GetConfig().Autostart {
+		if exePath, exeErr := os.Executable(); exeErr == nil {
+			_ = core.SetWindowsAutostart(true, exePath)
+		}
 	}
 
-	err = wails.Run(&options.App{
-		Title:     "PixelTunnel v4 — Обход для AI и IDE",
-		Width:     980,
-		Height:    670,
-		MinWidth:  840,
-		MinHeight: 590,
-		AssetServer: &assetserver.Options{
-			Assets: subFS,
-		},
-		OnStartup:  app.startup,
-		OnShutdown: app.shutdown,
-		Bind: []interface{}{
-			app,
-		},
-		Windows: &windows.Options{
-			Theme: windows.SystemDefault,
-		},
-	})
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "wails error: %v\n", err)
+	opts := ui.RunOptions{
+		AutoConnect:   *connectFlag,
+		StartInTray:   *trayFlag,
+		OnPowerResume: func() { app.OnSystemResume("power_resume") },
+	}
+	switch startupMode {
+	case "tun":
+		if _, setErr := app.SetMode("tun", true); setErr != nil {
+			ui.LogFatalError("startup SetMode(tun)", setErr)
+			opts.StartupToast = "TUN не активирован: " + setErr.Error()
+			opts.StartupTone = "err"
+			opts.AutoConnect = false
+		}
+	case "pac":
+		if _, setErr := app.SetMode("pac", false); setErr != nil {
+			ui.LogFatalError("startup SetMode(pac)", setErr)
+		}
+	}
+
+	if err := ui.RunNativeWithOptions(app, opts); err != nil {
+		ui.LogFatalError("RunNative", err)
+		fmt.Fprintf(os.Stderr, "native ui error: %v\n", err)
 		os.Exit(1)
 	}
 }
@@ -109,19 +125,19 @@ func runSelfTest(app *App) int {
 	deps, dErr := app.DiscoverSiteDeps("perplexity.ai")
 
 	out := map[string]any{
-		"ok":             routeAG == "PROXY" && routeRU == "DIRECT" && routeYT == "DIRECT" && routeDS == "DIRECT" && routeFC == "DIRECT" && len(pacScript) > 200 && stOAuth.OAuthActive && dErr == nil && len(deps.CompanionDomains) >= 2,
-		"pac_bytes":      len(pacScript),
-		"route_ag":       routeAG,
-		"route_ru":       routeRU,
-		"route_yt":       routeYT,
-		"route_ds":       routeDS,
-		"route_fc":       routeFC,
-		"oauth_active":   stOAuth.OAuthActive,
-		"oauth_hosts":    stOAuth.OAuthHostsCount,
-		"deps_found":     len(deps.CompanionDomains),
-		"config":         app.GetConfig(),
-		"status":         app.GetStatus(),
-		"legacy_found":   app.GetLegacyMigrationPreview().Found,
+		"ok":           routeAG == "PROXY" && routeRU == "DIRECT" && routeYT == "DIRECT" && routeDS == "DIRECT" && routeFC == "DIRECT" && len(pacScript) > 200 && stOAuth.OAuthActive && dErr == nil && len(deps.CompanionDomains) >= 2,
+		"pac_bytes":    len(pacScript),
+		"route_ag":     routeAG,
+		"route_ru":     routeRU,
+		"route_yt":     routeYT,
+		"route_ds":     routeDS,
+		"route_fc":     routeFC,
+		"oauth_active": stOAuth.OAuthActive,
+		"oauth_hosts":  stOAuth.OAuthHostsCount,
+		"deps_found":   len(deps.CompanionDomains),
+		"config":       app.GetConfig(),
+		"status":       app.GetStatus(),
+		"legacy_found": app.GetLegacyMigrationPreview().Found,
 	}
 	enc, _ := json.MarshalIndent(out, "", "  ")
 	fmt.Println(string(enc))

@@ -207,10 +207,9 @@ func (t *DPIAutoTuner) RecordSuccess(netFP, addr string, s DPIStrategy, promoted
 		Strategy:    s,
 		UpdatedUnix: now.Unix(),
 	}
-	snap := t.copyEntriesLocked()
 	t.mu.Unlock()
 
-	t.saveSnapshotToDisk(snap)
+	t.saveSnapshotToDisk()
 }
 
 // Invalidate removes a cached strategy for (netFP, addr) so the ladder re-probes cleanly.
@@ -225,10 +224,9 @@ func (t *DPIAutoTuner) Invalidate(netFP, addr string) {
 		return
 	}
 	delete(t.entries, key)
-	snap := t.copyEntriesLocked()
 	t.mu.Unlock()
 
-	t.saveSnapshotToDisk(snap)
+	t.saveSnapshotToDisk()
 }
 
 func (t *DPIAutoTuner) pruneExpiredLocked(now time.Time) {
@@ -295,12 +293,16 @@ func (t *DPIAutoTuner) loadFromDisk() {
 	t.mu.Unlock()
 }
 
-func (t *DPIAutoTuner) saveSnapshotToDisk(entries map[string]cachedDPIStrategy) {
+func (t *DPIAutoTuner) saveSnapshotToDisk() {
 	if t.cachePath == "" {
 		return
 	}
 	t.ioMu.Lock()
 	defer t.ioMu.Unlock()
+
+	t.mu.RLock()
+	entries := t.copyEntriesLocked()
+	t.mu.RUnlock()
 
 	if err := os.MkdirAll(filepath.Dir(t.cachePath), 0700); err != nil {
 		return
@@ -316,7 +318,9 @@ func (t *DPIAutoTuner) saveSnapshotToDisk(entries map[string]cachedDPIStrategy) 
 	if err := os.WriteFile(tmp, payload, 0600); err != nil {
 		return
 	}
-	_ = os.Rename(tmp, t.cachePath)
+	if err := os.Rename(tmp, t.cachePath); err != nil {
+		_ = os.Remove(tmp)
+	}
 }
 
 // AdaptiveDialOptions configures the adaptive TLS/DPI escalation ladder.

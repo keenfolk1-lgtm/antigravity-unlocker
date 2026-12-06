@@ -252,10 +252,16 @@ var CategoryDomains = func() map[string][]string {
 		"claude.ai",
 		"claude.com",
 		"openai.com",
+		"auth.openai.com",
+		"auth0.openai.com",
 		"chatgpt.com",
 		"oaistatic.com",
 		"oaiusercontent.com",
 		"auth0.com",
+		"challenges.cloudflare.com",
+		"clerk.com",
+		"workos.com",
+		"accounts.youtube.com",
 		"cursor.sh",
 		"cursor.com",
 		"cursorapi.com",
@@ -519,6 +525,8 @@ type EngineConfig struct {
 	EnableLANSharing        bool               `json:"lan_sharing"`
 	LANProxyAll             bool               `json:"lan_proxy_all"`
 	PreferredRegion         string             `json:"preferred_region"`
+	FailClosedRegion        bool               `json:"fail_closed_region"`
+	TransportProfile        string             `json:"transport_profile,omitempty"`
 	ActiveNode              NodeConfig         `json:"active_node"`
 	Nodes                   []NodeConfig       `json:"nodes,omitempty"`
 	V5Transports            []V5TransportEntry `json:"v5_transports,omitempty"`
@@ -2167,8 +2175,6 @@ func (m *DomainRuleMatcher) Classify(host string) RuleAction {
 		return RuleAction{Action: "DIRECT", Rule: "private_ip", Role: "ai"}
 	}
 
-	role := m.inferRole(h)
-
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
@@ -2176,6 +2182,8 @@ func (m *DomainRuleMatcher) Classify(host string) RuleAction {
 	if matchDomainSet(h, m.exactBypass, m.suffixBypass) {
 		return RuleAction{Action: "DIRECT", Rule: "self_bypass", Role: "ai"}
 	}
+
+	role := m.inferRole(h)
 
 	// Tier 1: custom_proxy_domains + active non-expired temporary_proxy_domains (beats .ru and built-in direct)
 	if matchDomainSet(h, m.exactCustomProxy, m.suffixCustomProxy) {
@@ -2249,6 +2257,8 @@ func IsMediaOnlyDomain(host string) bool {
 	return false
 }
 
+var mcpRoleSuffixes = []string{"smithery.ai", "context7.com", "modelcontextprotocol.io", "glama.ai"}
+
 func (m *DomainRuleMatcher) inferRole(h string) string {
 	if h == "accounts.youtube.com" || h == "payments.youtube.com" {
 		return "ai"
@@ -2261,7 +2271,7 @@ func (m *DomainRuleMatcher) inferRole(h string) string {
 			return "ai"
 		}
 	}
-	for _, d := range []string{"smithery.ai", "context7.com", "modelcontextprotocol.io", "glama.ai"} {
+	for _, d := range mcpRoleSuffixes {
 		if h == d || strings.HasSuffix(h, "."+d) {
 			return "ai"
 		}

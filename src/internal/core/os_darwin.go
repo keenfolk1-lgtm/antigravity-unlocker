@@ -3,10 +3,15 @@
 package core
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -389,4 +394,61 @@ func SetAntigravityProxyEnv(proxyURL string) error {
 // ReadAntigravityProxyEnv reads AG_LS_PROXY on macOS.
 func ReadAntigravityProxyEnv() string {
 	return strings.TrimSpace(os.Getenv("AG_LS_PROXY"))
+}
+
+// SetWindowsAutostart is a no-op on macOS.
+func SetWindowsAutostart(_ bool, _ string) error {
+	return nil
+}
+
+// FindTCPPortOwner resolves a listening process on port (best-effort on macOS).
+func FindTCPPortOwner(_ int) (uint32, string) {
+	return 0, ""
+}
+
+// IsOnBatteryPower reports false on non-Windows hosts unless implemented.
+func IsOnBatteryPower() bool {
+	return false
+}
+
+// ComputeGatewayFingerprint builds a sorted IPv4 interface fingerprint on macOS.
+func ComputeGatewayFingerprint() string {
+	var parts []string
+	if ifaces, err := net.Interfaces(); err == nil {
+		for _, iface := range ifaces {
+			if (iface.Flags&net.FlagUp) == 0 || (iface.Flags&net.FlagLoopback) != 0 {
+				continue
+			}
+			addrs, _ := iface.Addrs()
+			for _, a := range addrs {
+				if ipNet, ok := a.(*net.IPNet); ok && ipNet.IP != nil && ipNet.IP.To4() != nil {
+					parts = append(parts, iface.Name+"="+ipNet.IP.To4().String())
+				}
+			}
+		}
+	}
+	if len(parts) == 0 {
+		return "none"
+	}
+	sort.Strings(parts)
+	sum := sha256.Sum256([]byte(strings.Join(parts, "|")))
+	return hex.EncodeToString(sum[:8])
+}
+
+// WatchNetworkChanges blocks until ctx is done on non-Windows platforms.
+func WatchNetworkChanges(ctx context.Context, _ func()) error {
+	if ctx != nil {
+		<-ctx.Done()
+	}
+	return nil
+}
+
+// CleanupOrphanedSystemProxy rolls back OS proxy settings if a prior crash left proxy_state.json managed.
+func CleanupOrphanedSystemProxy() bool {
+	st, err := readProxyRollbackState()
+	if err != nil || st == nil || !st.Managed {
+		return false
+	}
+	_ = RollbackSystemProxy(false)
+	return true
 }
