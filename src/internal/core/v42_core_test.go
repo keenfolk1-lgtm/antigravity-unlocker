@@ -211,15 +211,18 @@ func TestStrictIDELeakFilteringExcludesNodeAndCode(t *testing.T) {
 }
 
 type stubPWP5Carrier struct {
-	name   string
-	closed atomic.Bool
-	recvCh chan struct{}
+	name       string
+	unreliable bool
+	sentCount  atomic.Int32
+	closed     atomic.Bool
+	recvCh     chan struct{}
 }
 
 func (c *stubPWP5Carrier) SendFrameRecord(ctx context.Context, plainFrame []byte) error {
 	if c.closed.Load() {
 		return errors.New("closed")
 	}
+	c.sentCount.Add(1)
 	return nil
 }
 
@@ -232,7 +235,7 @@ func (c *stubPWP5Carrier) RecvFrameRecord(ctx context.Context) ([]byte, error) {
 	}
 }
 
-func (c *stubPWP5Carrier) IsReliableStream() bool { return true }
+func (c *stubPWP5Carrier) IsReliableStream() bool { return !c.unreliable }
 func (c *stubPWP5Carrier) Name() string           { return c.name }
 func (c *stubPWP5Carrier) Close() error {
 	if c.closed.CompareAndSwap(false, true) && c.recvCh != nil {
@@ -327,5 +330,105 @@ func TestLocalProxyCachedPACInvalidatesOnUpdate(t *testing.T) {
 	js3 := srv.PACScript()
 	if !strings.Contains(js3, "custom-pac-cache-test.example") {
 		t.Fatalf("expected PAC cache to invalidate and include updated custom domain")
+	}
+}
+
+func TestWatchdogDetectsSilentHydra16AndIdlePhantomKeepalive(t *testing.T) {
+	cfg := DefaultEngineConfig()
+	cfg.Nodes = nil
+	cfg.V5Transports = nil
+	m := NewMuxManager(cfg, nil)
+	m.pwp5StreamPingGrace = 25 * time.Millisecond
+	defer m.Close()
+
+	// 1. Unreliable Hydra-16 carrier with an active stream and stale lastRx MUST trigger ping watchdog & close/migrate.
+	hydraStub := &stubPWP5Carrier{name: "hydra-16", unreliable: true, recvCh: make(chan struct{})}
+	sess := NewPWP5Session(context.Background(), hydraStub, PWP5SessionConfig{
+		SessionID:      77,
+		MaxReplayBytes: PWP5DefaultClientReplayBytes,
+	})
+	defer func() { _ = sess.Close() }()
+
+	if _, err := sess.OpenStream(context.Background(), "cloudcode-pa.googleapis.com:443", nil); err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	// Clear unacked to isolate the lastRx/ping watchdog path (e.g. when txLoop is backed up or server silently drops responses).
+	sess.reliability.mu.Lock()
+	sess.reliability.unacked = make(map[uint64]*pwp5InflightEntry)
+	sess.reliability.unackedBytes = 0
+	sess.reliability.mu.Unlock()
+	sess.lastRxNano.Store(time.Now().Add(-20 * time.Second).UnixNano())
+
+	m.pwp5Mu.Lock()
+	m.pwp5Sess = sess
+	m.pwp5Label = "Hydra-16:NL-Edge-443"
+	m.pwp5OriginHost = "198.51.100.10"
+	m.pwp5Mu.Unlock()
+
+	m.checkPWP5SessionWatchdog(sess, "ai", false, time.Now())
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if sess.Closed() {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !sess.Closed() {
+		t.Fatalf("expected silent Hydra-16 carrier to fail 2-probe ping watchdog and close orphaned session")
+	}
+
+	// 2. Idle reliable Phantom-TLS carrier (>40s silent, 0 active streams) must send keepalive Ping.
+	ptStub := &stubPWP5Carrier{name: "phantom-tls", unreliable: false, recvCh: make(chan struct{})}
+	ptSess := NewPWP5Session(context.Background(), ptStub, PWP5SessionConfig{
+		SessionID:      78,
+		MaxReplayBytes: PWP5DefaultClientReplayBytes,
+	})
+	defer func() { _ = ptSess.Close() }()
+	ptSess.lastRxNano.Store(time.Now().Add(-45 * time.Second).UnixNano())
+
+	before := ptStub.sentCount.Load()
+	m.checkPWP5SessionWatchdog(ptSess, "ai", false, time.Now())
+	waitEnd := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(waitEnd) && ptStub.sentCount.Load() <= before {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if ptStub.sentCount.Load() <= before {
+		t.Fatalf("expected idle reliable Phantom-TLS session to transmit keepalive ping")
+	}
+}
+
+func TestResolveNodeHostIPsSkipsExpiredCtxAndLongLivedPhantomSkipsNegCache(t *testing.T) {
+	cfg := DefaultEngineConfig()
+	cfg.Nodes = nil
+	cfg.V5Transports = nil
+	m := NewMuxManager(cfg, nil)
+	defer m.Close()
+
+	// Expired ctx must NOT fall back to raw hostname (prevents OS DNS lookup node.pixelstore.space timeout).
+	expiredCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if hosts := m.resolveNodeHostIPs(expiredCtx, "node.pixelstore.space"); len(hosts) != 0 {
+		t.Fatalf("expected nil hosts on canceled context, got %v", hosts)
+	}
+
+	// Long-lived healthy Phantom-TLS carrier (>=45s) dropping via TCP reset must NOT poison 10m negative cache.
+	c := &stubPWP5Carrier{name: "phantom-tls", recvCh: make(chan struct{})}
+	sess := NewPWP5Session(context.Background(), c, PWP5SessionConfig{
+		SessionID:      99,
+		ResumeTicket:   make([]byte, PWP5ResumeTicketWireLen),
+		MaxReplayBytes: PWP5DefaultClientReplayBytes,
+	})
+	defer func() { _ = sess.Close() }()
+	sess.carrierAttachedNano.Store(time.Now().Add(-10 * time.Minute).UnixNano())
+
+	m.pwp5Mu.Lock()
+	m.pwp5Sess = sess
+	m.pwp5Label = "Phantom-TLS:ptls-nl-heise"
+	m.pwp5Mu.Unlock()
+
+	m.migratePWP5SessionForSlot(sess, c, "ai", false, errors.New("tcp reset"))
+	if m.isPhantomNegCached(m.currentNetFingerprint(), "ptls-nl-heise") {
+		t.Fatalf("long-lived healthy Phantom-TLS endpoint must NOT be negative-cached on routine TCP drop")
 	}
 }

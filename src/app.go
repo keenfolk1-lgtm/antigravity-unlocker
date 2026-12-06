@@ -380,7 +380,7 @@ func (o appAutoFixOps) ReconnectSession(ctx context.Context) error {
 		_, err := o.app.manager.Start(ctx)
 		return err
 	}
-	return o.app.manager.SwitchTransportProfile(ctx, cfg.Profile)
+	return o.app.manager.ForceReconnectProfile(ctx, cfg.Profile)
 }
 
 func (o appAutoFixOps) TrySwitchProfile(ctx context.Context, profile string, commit bool) error {
@@ -537,7 +537,7 @@ func (a *App) BuildSupportPassport(rep diag.CausalReport, fix *diag.AutoFixOutco
 		cancel()
 	}
 	return diag.BuildSupportPassport(rep, fix, diag.PassportEnv{
-		AppVersion:        "v4.2",
+		AppVersion:        "v4.2.1",
 		StickyRegion:      cfg.StickyRegion,
 		ActiveRegion:      st.ActiveRegion,
 		Profile:           cfg.Profile,

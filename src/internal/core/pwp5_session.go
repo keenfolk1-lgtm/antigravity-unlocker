@@ -1631,6 +1631,7 @@ type PWP5Session struct {
 	acceptCh     chan *PWP5Stream
 
 	lastRxNano            atomic.Int64
+	carrierAttachedNano   atomic.Int64
 	lastMigrateReplayNano atomic.Int64
 	migrateReplayRunning  atomic.Bool
 	txBytes               atomic.Uint64
@@ -1692,7 +1693,9 @@ func NewPWP5Session(parentCtx context.Context, initialCarrier PWP5Carrier, cfg P
 	} else {
 		s.nextStreamID.Store(1)
 	}
-	s.lastRxNano.Store(time.Now().UnixNano())
+	nowNs := time.Now().UnixNano()
+	s.lastRxNano.Store(nowNs)
+	s.carrierAttachedNano.Store(nowNs)
 	s.reliability.SetUnreliableCarrier(initialCarrier != nil && !initialCarrier.IsReliableStream())
 
 	s.wg.Add(2)
@@ -1734,6 +1737,24 @@ func (s *PWP5Session) ActiveCarrierName() string {
 
 func (s *PWP5Session) Stats() (tx uint64, rx uint64, lastRx time.Time, rtt time.Duration) {
 	return s.txBytes.Load(), s.rxBytes.Load(), time.Unix(0, s.lastRxNano.Load()), time.Duration(s.rttNanos.Load())
+}
+
+func (s *PWP5Session) CarrierAge(now time.Time) time.Duration {
+	if s == nil {
+		return 0
+	}
+	ns := s.carrierAttachedNano.Load()
+	if ns <= 0 {
+		return 0
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	d := now.Sub(time.Unix(0, ns))
+	if d < 0 {
+		return 0
+	}
+	return d
 }
 
 func (s *PWP5Session) ReliabilityMetrics() PWP5ReliabilityMetrics {
@@ -1824,6 +1845,7 @@ func (s *PWP5Session) SwitchCarrierWithPeerAck(newCarrier PWP5Carrier, peerAckBa
 	s.carrierGen++
 	gen := s.carrierGen
 	s.carrier = newCarrier
+	s.carrierAttachedNano.Store(time.Now().UnixNano())
 	s.wg.Add(1)
 	s.carrierMu.Unlock()
 
@@ -1940,7 +1962,9 @@ func (s *PWP5Session) runCarrierReader(c PWP5Carrier, gen uint64) {
 			return
 		}
 
-		s.lastRxNano.Store(time.Now().UnixNano())
+		nowNs := time.Now().UnixNano()
+	s.lastRxNano.Store(nowNs)
+	s.carrierAttachedNano.Store(nowNs)
 		s.rxBytes.Add(uint64(len(raw)))
 
 		f, err := UnmarshalPWP5Frame(raw)

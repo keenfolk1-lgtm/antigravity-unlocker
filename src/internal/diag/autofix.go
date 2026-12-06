@@ -214,15 +214,17 @@ func RunAutoFixPlaybook(ctx context.Context, symptom string, ops AutoFixOps, onS
 		}
 
 		// Step 3: Ephemeral zero-drop transport profile escalation (commit ONLY if verified!).
+		// If currently stuck in stealth/ip-bypass, also try returning to "auto" (Phantom-TLS) when Direct-NL is healthy.
 		escalationOrder := []struct {
 			profile string
 			title   string
 		}{
+			{"auto", "Проба профиля «Авто» (Phantom-TLS)"},
 			{"stealth", "Проба профиля «Анти-16КБ» (Hydra-16)"},
 			{"ip-bypass", "Проба профиля «Резерв CF» (Cloudflare)"},
 		}
 		for _, cand := range escalationOrder {
-			if strings.EqualFold(origProfile, cand.profile) {
+			if strings.EqualFold(origProfile, cand.profile) || (strings.TrimSpace(origProfile) == "" && cand.profile == "auto") {
 				continue
 			}
 			ts := time.Now()

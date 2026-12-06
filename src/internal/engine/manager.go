@@ -801,6 +801,23 @@ func (m *Manager) SwitchTransportProfile(ctx context.Context, profile string) er
 	return mux.SwitchTransportProfile(ctx, profile, core.DPIProfile(dpiProfileFor(profile)))
 }
 
+// ForceReconnectProfile opens a brand-new Make-Before-Break PWP-5 session for profile without trying to resume a wedged carrier.
+func (m *Manager) ForceReconnectProfile(ctx context.Context, profile string) error {
+	m.mu.Lock()
+	running := m.running
+	sandbox := m.sandboxMode
+	mux := m.mux
+	m.liveProfile = strings.ToLower(strings.TrimSpace(profile))
+	m.mu.Unlock()
+
+	m.applyLivePACAndProxyOnly()
+	if !running || sandbox || mux == nil {
+		return nil
+	}
+	m.logs.Add("INFO", "Принудительный реконнект PWP-5 (свежая сессия)", profile)
+	return mux.ForceReconnectProfile(ctx, profile, core.DPIProfile(dpiProfileFor(profile)))
+}
+
 // SwitchRegion cleanly switches the live exit region using Make-Before-Break draining (or Hard Cut for OAuth/403).
 func (m *Manager) SwitchRegion(ctx context.Context, region string, hardCut bool) error {
 	cfg := m.store.Snapshot()

@@ -265,6 +265,17 @@ func TestAutoFixPlaybookOutcomes(t *testing.T) {
 		t.Fatalf("expected fallback to verified (stealth, AT), got fixed=%v rb=%v liveProf=%q committed=(%q,%q)",
 			out7.Fixed, out7.RolledBack, ops7.profile, ops7.committedProfile, ops7.committedRegion)
 	}
+
+	// 8. When stuck in "stealth" (Hydra-16) and "auto" (Phantom-TLS) is healthy, AutoFix escapes stealth back to "auto" and commits it.
+	ops8 := &fakeAutoFixOps{
+		mode: "pac", profile: "stealth", stickyRegion: "auto", applySys: true, running: true,
+		httpPort: 17890, fixOnProfile: "auto",
+	}
+	out8 := RunAutoFixPlaybook(ctx, "full", ops8, nil)
+	if !out8.Fixed || out8.RolledBack || ops8.committedProfile != "auto" {
+		t.Fatalf("expected AutoFix to escape stuck stealth profile back to auto, got fixed=%v rb=%v committed=%q",
+			out8.Fixed, out8.RolledBack, ops8.committedProfile)
+	}
 }
 
 func TestReportHealthyForSymptomAdvisoryWarnings(t *testing.T) {

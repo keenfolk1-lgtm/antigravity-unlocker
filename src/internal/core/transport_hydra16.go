@@ -275,6 +275,8 @@ type Hydra16ClientCarrier struct {
 	consecutiveNoResume atomic.Int32
 	lastActivityNano    atomic.Int64
 	lastSuccessNano     atomic.Int64
+	lastRxFrameNano     atomic.Int64
+	txWithoutRxStreak   atomic.Int32
 
 	slotErrs          atomic.Int32
 	lastRotateNano    atomic.Int64
@@ -450,8 +452,10 @@ func newHydra16CarrierBase(cfg Hydra16ClientConfig, keys PWP5HTTPCodecKeys) *Hyd
 		ctx:         ctx,
 		cancel:      cancel,
 	}
-	c.lastActivityNano.Store(time.Now().UnixNano())
-	c.lastSuccessNano.Store(time.Now().UnixNano())
+	nowNs := time.Now().UnixNano()
+	c.lastActivityNano.Store(nowNs)
+	c.lastSuccessNano.Store(nowNs)
+	c.lastRxFrameNano.Store(nowNs)
 	initBudget := ncfg.SyncMaxWireBytes
 	if initBudget > Hydra16ClampedMaxSyncWireBytes {
 		initBudget = Hydra16ClampedMaxSyncWireBytes
@@ -1358,7 +1362,9 @@ func dialHydra16Internal(
 
 	tmpCarrier.keys = httpKeys
 	tmpCarrier.hasCompletedHTTP.Store(true)
-	tmpCarrier.lastSuccessNano.Store(time.Now().UnixNano())
+	hsNowNs := time.Now().UnixNano()
+	tmpCarrier.lastSuccessNano.Store(hsNowNs)
+	tmpCarrier.lastRxFrameNano.Store(hsNowNs)
 	tmpCarrier.startLoops()
 	return &Hydra16HandshakeResult{
 		Carrier:       tmpCarrier,
@@ -1824,11 +1830,29 @@ func (c *Hydra16ClientCarrier) workerLoop(workerID int) {
 
 		c.consecutiveDecoys.Store(0)
 		backoff = 20 * time.Millisecond
-		if rxCount > 0 || usedTxCount > 0 {
+		nowLoop := time.Now()
+		nowLoopNs := nowLoop.UnixNano()
+		if rxCount > 0 {
 			c.consecutiveErrs.Store(0)
 			c.slotErrs.Store(0)
 			c.errWaves.Store(0)
-			c.lastSuccessNano.Store(time.Now().UnixNano())
+			c.txWithoutRxStreak.Store(0)
+			c.lastSuccessNano.Store(nowLoopNs)
+			c.lastRxFrameNano.Store(nowLoopNs)
+		} else if usedTxCount > 0 {
+			// Do NOT let empty-RX HTTP 200 responses mask a dead/one-way downlink forever.
+			rxSilent := nowLoop.Sub(time.Unix(0, c.lastRxFrameNano.Load()))
+			if rxSilent < 12*time.Second {
+				c.consecutiveErrs.Store(0)
+				c.slotErrs.Store(0)
+				c.errWaves.Store(0)
+				c.lastSuccessNano.Store(nowLoopNs)
+			} else if c.txWithoutRxStreak.Add(1) >= 12 {
+				go func() {
+					_ = c.Close()
+				}()
+				return
+			}
 		}
 
 		if rxCount > 0 {

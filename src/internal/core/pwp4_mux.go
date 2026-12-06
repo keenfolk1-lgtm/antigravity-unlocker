@@ -3210,10 +3210,19 @@ func shouldClosePrimaryAfterPingFailure(sess *ClientMuxSession, activeRxGrace ti
 }
 
 func (m *MuxManager) checkPWP5SessionWatchdog(sess *PWP5Session, role string, isBulk bool, now time.Time) {
-	if m == nil || sess == nil || sess.Closed() || sess.IsDraining() || sess.ActiveStreamCount() == 0 {
+	if m == nil || sess == nil || sess.Closed() || sess.IsDraining() {
 		return
 	}
-	_, _, _, srtt := sess.Stats()
+	_, _, lastRx, srtt := sess.Stats()
+	activeStreams := sess.ActiveStreamCount()
+	queuedFrames, _, _ := sess.QueueStats()
+	if activeStreams == 0 && queuedFrames == 0 {
+		// Keep idle stream carriers (Phantom-TLS / DirectMux) alive across ISP/NAT 30-45m idle timeouts.
+		if sess.IsReliableStream() && !lastRx.IsZero() && now.Sub(lastRx) >= 40*time.Second {
+			_ = sess.SendPing()
+		}
+		return
+	}
 	stallThresh := 6 * time.Second
 	if srtt > 0 {
 		if cand := 4*srtt + 3*time.Second; cand > stallThresh {
@@ -3229,52 +3238,59 @@ func (m *MuxManager) checkPWP5SessionWatchdog(sess *PWP5Session, role string, is
 		go m.migratePWP5SessionForSlot(sess, nil, role, isBulk, fmt.Errorf("proactive stall watchdog: unacked=%v gap=%v thresh=%v", unackedAge.Round(time.Second), gapAge.Round(time.Second), stallThresh.Round(time.Second)))
 		return
 	}
-	if sess.IsReliableStream() {
-		_, _, lastRx, _ := sess.Stats()
-		if !lastRx.IsZero() && now.Sub(lastRx) > 25*time.Second {
-			if sess.TryBeginPingWatchdog() {
-				_ = sess.SendPing()
-				grace := m.pwp5StreamPingGrace
-				if grace <= 0 {
-					grace = 3 * time.Second
-				}
-				go func(s *PWP5Session, baselineRx time.Time, wait time.Duration) {
-					defer s.EndPingWatchdog()
-					for probe := 0; probe < 2; probe++ {
-						if probe == 1 {
-							_ = s.SendPing()
-						}
-						timer := time.NewTimer(wait)
-						select {
-						case <-m.stopCh:
-							timer.Stop()
-							return
-						case <-s.Done():
-							timer.Stop()
-							return
-						case <-timer.C:
-							timer.Stop()
-						}
-						if s.Closed() || s.IsDraining() || s.ActiveStreamCount() == 0 || m.isStopped() {
-							return
-						}
-						_, _, curRx, _ := s.Stats()
-						if curRx.After(baselineRx) {
-							return
-						}
-					}
-					m.migratePWP5SessionForSlot(s, nil, role, isBulk, errors.New("stream carrier ping watchdog: 2 missed ping probes"))
-				}(sess, lastRx, grace)
+	// Run active Ping + lastRx liveness verification for ALL carriers (both Phantom-TLS AND Hydra-16),
+	// catching silent blackholes, one-way channels, and txLoop/scheduler backpressure stalls.
+	pingIdleThresh := 15 * time.Second
+	if queuedFrames > 0 && stallThresh < pingIdleThresh {
+		pingIdleThresh = stallThresh
+	}
+	if !lastRx.IsZero() && now.Sub(lastRx) > pingIdleThresh {
+		if sess.TryBeginPingWatchdog() {
+			_ = sess.SendPing()
+			grace := m.pwp5StreamPingGrace
+			if grace <= 0 {
+				grace = 3 * time.Second
 			}
-			return
+			go func(s *PWP5Session, baselineRx time.Time, wait time.Duration) {
+				defer s.EndPingWatchdog()
+				for probe := 0; probe < 2; probe++ {
+					if probe == 1 {
+						_ = s.SendPing()
+					}
+					timer := time.NewTimer(wait)
+					select {
+					case <-m.stopCh:
+						timer.Stop()
+						return
+					case <-s.Done():
+						timer.Stop()
+						return
+					case <-timer.C:
+						timer.Stop()
+					}
+					if s.Closed() || s.IsDraining() || m.isStopped() {
+						return
+					}
+					qFrames, _, _ := s.QueueStats()
+					if s.ActiveStreamCount() == 0 && qFrames == 0 {
+						return
+					}
+					_, _, curRx, _ := s.Stats()
+					if curRx.After(baselineRx) {
+						return
+					}
+				}
+				m.migratePWP5SessionForSlot(s, nil, role, isBulk, fmt.Errorf("carrier ping watchdog (%s): 2 missed ping probes", s.ActiveCarrierName()))
+			}(sess, lastRx, grace)
 		}
+		return
 	}
 	_ = sess.SendPing()
 }
 
 func (m *MuxManager) standbyMaintenanceLoop() {
 	// Keep standby session warm and probe health periodically via FramePing
-	ticker := time.NewTicker(15 * time.Second)
+	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {

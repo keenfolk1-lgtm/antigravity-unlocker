@@ -135,9 +135,11 @@ func BuildSupportPassport(rep CausalReport, fix *AutoFixOutcome, env PassportEnv
 	b.WriteString(fmt.Sprintf("RouteRadarCounts (aggregate only, no history): total=%d direct=%d proxied=%d suspected_blocked=%d\n",
 		env.RadarTotal, env.RadarDirect, env.RadarProxied, env.RadarBlockedCount))
 
-	b.WriteString(fmt.Sprintf("PWP5Diag: carrier=%s node=%s reqs=%d stalls=%d decoy=%d retrans=%d ooo=%d dpi_trace=%v\n",
+	b.WriteString(fmt.Sprintf("PWP5Diag: carrier=%s node=%s reqs=%d stalls=%d decoy=%d retrans=%d ooo=%d streams=%d+%d txq=%dB unacked_ms=%d last_rx_ms=%d dpi_trace=%v\n",
 		env.DiagSnap.Carrier, env.DiagSnap.Node, env.DiagSnap.HydraReqs, env.DiagSnap.HydraBodyStalls,
-		env.DiagSnap.HydraDecoyHTML, env.DiagSnap.Retransmits, env.DiagSnap.RxOOOLen, env.DiagSnap.DPITrace))
+		env.DiagSnap.HydraDecoyHTML, env.DiagSnap.Retransmits, env.DiagSnap.RxOOOLen,
+		env.DiagSnap.AIStreams, env.DiagSnap.BulkStreams, env.DiagSnap.HydraTXQueueBytes,
+		env.DiagSnap.OldestUnackedMs, env.DiagSnap.LastRxAgeMs, env.DiagSnap.DPITrace))
 
 	if len(rep.Nodes) > 0 {
 		b.WriteString("Nodes:\n")
