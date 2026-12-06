@@ -5,6 +5,7 @@
 # PixelTunnel v4.2: Open-Source Region Unlocker for Antigravity IDE, Cursor, Claude Code, and AI Studio
 
 [![Release](https://img.shields.io/github/v/release/keenfolk1-lgtm/antigravity-unlocker?label=release&color=2ea44f)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
+[![CI](https://github.com/keenfolk1-lgtm/antigravity-unlocker/actions/workflows/build.yml/badge.svg)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/actions/workflows/build.yml)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-blue)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
 [![Go](https://img.shields.io/badge/Go-1.26+-00ADD8)](src/go.mod)
 [![Telegram Channel](https://img.shields.io/badge/Telegram-@pixel__antigravity__fix-26A5E4)](https://t.me/pixel_antigravity_fix)
@@ -77,7 +78,7 @@ eval "$(pixeltunnel env)"    # export HTTP_PROXY/HTTPS_PROXY/ALL_PROXY and AG_LS
 - Switched UI rendering to ClearType + `Segoe UI Semibold`, removed unused filter bars and manual DPI toggles, and cleaned up status telemetry.
 - Added 4-step self-healing for Wintun adapter initialization errors on Windows 10/11.
 - Fixed Windows 11 system tray visibility (dropped conflicting `NIF_GUID`, handled `TaskbarCreated` on explorer restarts, added automatic icon promotion on first launch).
-- Fixed Linux and macOS `go vet ./...` builds in `internal/core/` and simplified [build.ps1](build.ps1) to pure Go.
+- Fixed Linux and macOS `go vet ./...` builds in `internal/core/` and simplified [build.ps1](build.ps1) and [GitHub Actions](.github/workflows/build.yml) to pure Go.
 
 [Full version history (v2.1.3 - v4.2.0)](CHANGELOG.md)
 

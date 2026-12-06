@@ -5,6 +5,7 @@
 # PixelTunnel v4.2: open-source unlocker for Antigravity IDE, Cursor, Claude Code, and AI Studio
 
 [![Release](https://img.shields.io/github/v/release/keenfolk1-lgtm/antigravity-unlocker?label=release&color=2ea44f)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
+[![CI](https://github.com/keenfolk1-lgtm/antigravity-unlocker/actions/workflows/build.yml/badge.svg)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/actions/workflows/build.yml)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-blue)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
 [![Go](https://img.shields.io/badge/Go-1.26+-00ADD8)](src/go.mod)
 [![Website](https://img.shields.io/badge/site-pixelstore.space-111827)](https://pixelstore.space/)
@@ -82,7 +83,7 @@ pixeltunnel activate <ключ>  # активирует старый PRO-клю�
 - Исправлен шрифт заголовков и подписей на Windows (ClearType + `Segoe UI Semibold`), убраны лишние фильтры в диагностике и ручные переключатели DPI с главного экрана.
 - Добавлено автоматическое самовосстановление драйвера Wintun на Windows 10 и Windows 11 (удаление зависшего адаптера, сброс состояния сервиса и пересоздание интерфейса при ошибке инициализации).
 - Исправлена видимость иконки в системном трее Windows 11: убран конфликтующий `NIF_GUID`, добавлен обработчик перезапуска `explorer.exe` (`TaskbarCreated`) и автоматическое закрепление значка при первом запуске.
-- Почищена кросс-платформенная сборка ядра Go (`os_linux.go`, `os_darwin.go`) и убраны устаревшие проверки Node.js из `build.ps1`.
+- Почищена кросс-платформенная сборка ядра Go (`os_linux.go`, `os_darwin.go`) и убраны устаревшие проверки Node.js из `build.ps1` и [GitHub Actions](.github/workflows/build.yml).
 
 [Полная история версий (v2.1.3 - v4.2.0)](CHANGELOG.md)
 
@@ -137,4 +138,4 @@ PIXEL_TEST_LOCAL_SANDBOX=1 go test -v ./...
 
 - Весь код открыт и находится в `src/` (`main.go`, `app.go`, `internal/core/`, `internal/engine/`, `internal/diag/`, `internal/pac/`, `internal/config/`, `internal/ui/`).
 - Подписанный манифест узлов (`manifest/nodes_v3.enc` и встроенный `src/internal/core/embedded_nodes_v3.enc`) проверяется по подписи ECDSA P-256 и хэшу SHA-256 с защитой от отката версии (`manifest/nodes_v3.enc` сохранён без изменений для совместимости с v3.1.0).
-- Скрипт [build.ps1](build.ps1) запускает `go vet ./...`, офлайн-тесты Go, собирает бинарник, генерирует `SHA256SUMS.txt` и прогоняет `--selftest`.
+- Скрипт [build.ps1](build.ps1) и рабочий процесс [GitHub Actions](.github/workflows/build.yml) запускают `go vet ./...`, офлайн-тесты Go, собирают бинарник, генерируют `SHA256SUMS.txt` и прогоняют `--selftest`.
