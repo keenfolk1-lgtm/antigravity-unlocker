@@ -1,0 +1,95 @@
+name: Build PixelTunnel v4.2
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-lint:
+    name: Go Vet & Race Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup Go 1.26+
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: 'src/go.mod'
+          cache-dependency-path: src/go.sum
+
+      - name: Validate install.sh syntax and LF endings
+        run: |
+          if [ -f install.sh ]; then
+            if grep -q $'\r' install.sh; then
+              echo "CRLF detected in install.sh" >&2
+              exit 1
+            fi
+            sh -n install.sh
+            bash -n install.sh
+          fi
+
+      - name: Run Go vet & race unit tests
+        working-directory: src
+        env:
+          CGO_ENABLED: "0"
+          PIXEL_TEST_LOCAL_SANDBOX: "1"
+        run: |
+          go vet ./...
+          go test -v ./internal/...
+
+  windows-build-and-smoke:
+    name: Windows Pure-Go Single-Binary Build & Selftest
+    needs: test-and-lint
+    runs-on: windows-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup Go 1.26+
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: 'src/go.mod'
+          cache-dependency-path: src/go.sum
+
+      - name: Run Go tests on Windows
+        working-directory: src
+        env:
+          CGO_ENABLED: "0"
+          PIXEL_TEST_LOCAL_SANDBOX: "1"
+        run: go test ./...
+
+      - name: Build PixelTunnel_v4.exe and SHA256SUMS.txt
+        shell: powershell
+        run: .\build.ps1 -SkipTests
+
+      - name: Verify SHA256SUMS.txt coverage
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $sums = Get-Content -Path ".\dist\SHA256SUMS.txt" -Raw
+          if ($sums -notmatch "PixelTunnel_v4\.exe") {
+            throw "Missing PixelTunnel_v4.exe in dist\SHA256SUMS.txt"
+          }
+          Write-Host "SHA256SUMS.txt verified:"
+          Write-Host $sums
+
+      - name: Upload Windows EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PixelTunnel-v4-win-x64
+          path: dist/PixelTunnel_v4.exe
+          if-no-files-found: error
+
+      - name: Upload full release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: PixelTunnel-release-bundle
+          path: dist/*
+          if-no-files-found: error
