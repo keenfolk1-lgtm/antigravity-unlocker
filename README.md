@@ -17,7 +17,7 @@ PixelTunnel отправляет через прокси только запро
 
 An open-source split-tunneling proxy and region unlocker for Windows, macOS, and Linux. It fixes `Your current account is not eligible`, `User location is not supported for the API use`, `HTTP 403`, and OAuth2 login failures in Google Antigravity IDE, Google AI Studio, Gemini CLI, Cursor, Claude Code, Codex CLI, Windsurf, ChatGPT, and Claude using a Go Chrome uTLS engine, adaptive PWP-5/Hydra-16 transport for 16KB DPI throttling, Zero-DNS Smart PAC, and an optional Wintun TUN mode.
 
-- Скачать готовый билд: [GitHub Releases (v4.2.0)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
+- Скачать готовый билд: [GitHub Releases (v4.2.2)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
 - Telegram-канал с обновлениями и помощью: [t.me/pixel_antigravity_fix](https://t.me/pixel_antigravity_fix)
 - Статус проекта: [pixelstore.space](https://pixelstore.space/)
 - Поддержать бесплатные серверы: [ai.pixelstore.space/donate](https://ai.pixelstore.space/donate)
@@ -85,7 +85,7 @@ pixeltunnel activate <ключ>  # активирует старый PRO-клю�
 - Исправлена видимость иконки в системном трее Windows 11: убран конфликтующий `NIF_GUID`, добавлен обработчик перезапуска `explorer.exe` (`TaskbarCreated`) и автоматическое закрепление значка при первом запуске.
 - Почищена кросс-платформенная сборка ядра Go (`os_linux.go`, `os_darwin.go`) и убраны устаревшие проверки Node.js из `build.ps1` и [GitHub Actions](.github/workflows/build.yml).
 
-[Полная история версий (v2.1.3 - v4.2.0)](CHANGELOG.md)
+[Полная история версий (v2.1.3 - v4.2.2)](CHANGELOG.md)
 
 ## Частые вопросы
 

@@ -341,6 +341,26 @@ func TestManagerStopAGProxyEnvRaceAndLiveTrialOverridePreservation(t *testing.T)
 	if liveProf != "stealth" || liveReg != "AT" {
 		t.Fatalf("expected live overrides (stealth, AT) preserved, got (%q, %q)", liveProf, liveReg)
 	}
+	if got := mgr.EffectiveProfile(); got != "stealth" {
+		t.Fatalf("expected EffectiveProfile()=stealth while live trial active, got %q", got)
+	}
+	if st := mgr.Status(); st.Profile != "stealth" {
+		t.Fatalf("expected StatusDTO.Profile=stealth while live trial active, got %q", st.Profile)
+	}
+
+	// ReconnectForProfile (committed profile switch) must leave liveProfile cleared so store config stays authoritative.
+	if err := mgr.ReconnectForProfile(context.Background(), "auto"); err != nil {
+		t.Fatalf("ReconnectForProfile(auto): %v", err)
+	}
+	mgr.mu.Lock()
+	liveProfAfterReconnect := mgr.liveProfile
+	mgr.mu.Unlock()
+	if liveProfAfterReconnect != "" {
+		t.Fatalf("expected ReconnectForProfile to clear liveProfile override, got %q", liveProfAfterReconnect)
+	}
+	if got := mgr.EffectiveProfile(); got != "auto" {
+		t.Fatalf("expected EffectiveProfile()=auto after ReconnectForProfile, got %q", got)
+	}
 
 	// Enable mocked WinINet/AG_LS_PROXY sync and race ForceReapplySystemProxy/ApplyLiveSettings against Stop().
 	mgr.SetSandboxMode(false)

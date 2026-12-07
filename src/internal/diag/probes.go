@@ -59,6 +59,7 @@ type ProbeInputs struct {
 	AvailableRegions    []string
 	ApplySystemProxy    bool
 	Mode                string
+	Profile             string
 	ExternalDesyncTool  string
 	SystemAutoConfigURL string
 	ProxyEnable         uint32
@@ -70,6 +71,8 @@ type ProbeInputs struct {
 	IsElevated          bool
 	ClockOffsetSec      int64
 	Clamped16KB         bool
+	DiagMatrixClass     string
+	DiagMatrixFn        func(context.Context) string
 	DPIStrategy         string
 	AIPulseDegraded     bool
 	CustomDomains       []string
@@ -298,6 +301,7 @@ func RunSymptomProbes(ctx context.Context, symptom, customHost string, in ProbeI
 		AIProbeSummary:      "Не проверено",
 		ApplySystemProxy:    in.ApplySystemProxy,
 		Mode:                in.Mode,
+		Profile:             in.Profile,
 		ExternalDesyncTool:  in.ExternalDesyncTool,
 		SystemAutoConfigURL: in.SystemAutoConfigURL,
 		ProxyEnable:         in.ProxyEnable,
@@ -310,6 +314,7 @@ func RunSymptomProbes(ctx context.Context, symptom, customHost string, in ProbeI
 		IsElevated:          in.IsElevated,
 		ClockOffsetSec:      in.ClockOffsetSec,
 		Clamped16KB:         in.Clamped16KB,
+		DiagMatrixClass:     strings.ToUpper(strings.TrimSpace(in.DiagMatrixClass)),
 		DPIStrategy:         in.DPIStrategy,
 		AIPulseDegraded:     in.AIPulseDegraded,
 	}
@@ -338,6 +343,21 @@ func RunSymptomProbes(ctx context.Context, symptom, customHost string, in ProbeI
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 
+	// 0. Optional live DiagMatrix probe (bounded 4.5s, in parallel with other probes when active).
+	if sig.DiagMatrixClass == "" && in.DiagMatrixFn != nil && in.EngineState != "disconnected" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			dmCtx, dmCancel := context.WithTimeout(ctx, 4500*time.Millisecond)
+			defer dmCancel()
+			if cls := strings.ToUpper(strings.TrimSpace(in.DiagMatrixFn(dmCtx))); cls != "" {
+				mu.Lock()
+				sig.DiagMatrixClass = cls
+				mu.Unlock()
+			}
+		}()
+	}
+
 	// 1. Local PAC check (uses /proxy.pac on core.LocalProxyServer)
 	wg.Add(1)
 	go func() {
@@ -360,17 +380,19 @@ func RunSymptomProbes(ctx context.Context, symptom, customHost string, in ProbeI
 		}
 	}()
 
-	// 2. Foreign TUN interface detection
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		if name, ok := detectForeignTUN(); ok {
-			mu.Lock()
-			sig.ForeignTUNActive = true
-			sig.ForeignTUNName = name
-			mu.Unlock()
-		}
-	}()
+	// 2. Foreign TUN interface detection (skipped in offline sandbox so unit tests stay host-independent)
+	if !offline {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if name, ok := detectForeignTUN(); ok {
+				mu.Lock()
+				sig.ForeignTUNActive = true
+				sig.ForeignTUNName = name
+				mu.Unlock()
+			}
+		}()
+	}
 
 	// 2b. Honest L3 Wintun adapter & direct no-proxy external IP (IPv4 + IPv6 leak) verification in TUN mode
 	if strings.EqualFold(in.Mode, "tun") {

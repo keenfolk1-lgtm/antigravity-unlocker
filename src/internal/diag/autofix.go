@@ -96,6 +96,9 @@ func reportHealthyForSymptom(rep CausalReport, symptom string) bool {
 	if rep.Severity == "critical" {
 		return false
 	}
+	if hasRootCause(rep, "CAUSE_TSPU_16KB") {
+		return false
+	}
 	// Non-auto-fixable advisory warnings must not mask a healthy working tunnel.
 	if len(rep.Services) > 0 && allServicesOK(rep.Services) && hasOnlyAdvisoryWarnings(rep) {
 		return true
@@ -157,6 +160,14 @@ func RunAutoFixPlaybook(ctx context.Context, symptom string, ops AutoFixOps, onS
 	}
 
 	origMode, origProfile, origRegion, origApplySys, origRunning, origPort, availRegions, extDesync := ops.SnapshotState()
+	origProfNorm := strings.ToLower(strings.TrimSpace(origProfile))
+	isBackupOrig := origProfNorm == "ip-bypass" || origProfNorm == "stealth"
+	matrixClass := ""
+	updateMatrix := func(r CausalReport) {
+		if mc := strings.ToUpper(strings.TrimSpace(r.DiagMatrixClass)); mc != "" {
+			matrixClass = mc
+		}
+	}
 
 	// Step 1: Deterministic OS/hygiene repairs (never rolled back once fixed).
 	t0 := time.Now()
@@ -184,69 +195,119 @@ func RunAutoFixPlaybook(ctx context.Context, symptom string, ops AutoFixOps, onS
 	}
 
 	rep := ops.RunCheck(ctx, sym)
+	updateMatrix(rep)
 	if reportHealthyForSymptom(rep, sym) {
 		outcome.Fixed = true
 		outcome.FinalReport = rep
 		return outcome
 	}
 
-	// If geo-block 403 happened, prioritize region switch over transport escalation; otherwise start with cache flush + reconnect.
+	// If geo-block 403 happened, prioritize region switch over transport escalation; otherwise start with cache flush + recovery.
 	has403 := hasRootCause(rep, "CAUSE_AI_GEOBLOCK_403")
 	triedEphemeral := false
 	switchedProfile := false
 	switchedRegion := false
 	curTrialProfile := ""
+	triedAutoFirst := false
 
 	if !has403 {
-		// Step 2: Resuscitate session & purge stale negative caches for current network.
-		t1 := time.Now()
 		ops.ClearNegativeCaches()
-		if err := ops.ReconnectSession(ctx); err != nil {
-			emit(FixStepResult{ID: "reconnect", Title: "Сброс кэшей и реконнект PWP-5", Status: "fail", Detail: err.Error(), DurationMs: time.Since(t1).Milliseconds()})
-		} else {
-			emit(FixStepResult{ID: "reconnect", Title: "Сброс кэшей и реконнект PWP-5", Status: "ok", Detail: "Кэш очищен, сессия обновлена", DurationMs: time.Since(t1).Milliseconds()})
-		}
-		rep = ops.RunCheck(ctx, sym)
-		if reportHealthyForSymptom(rep, sym) {
-			outcome.Fixed = true
-			outcome.FinalReport = rep
-			return outcome
+
+		// When recovering from a backup profile ("ip-bypass"/"stealth") and Direct-NL is not proven 16KB-clamped,
+		// test "auto" (Phantom-TLS) FIRST so Step 2 reconnect on origProfile never exits early leaving the user trapped.
+		if isBackupOrig && matrixClass != "FOREIGN_ASN_16KB" {
+			triedAutoFirst = true
+			ts := time.Now()
+			title := "Проба профиля «Авто» (Phantom-TLS)"
+			if err := ops.TrySwitchProfile(ctx, "auto", false); err != nil {
+				emit(FixStepResult{ID: "prof_auto", Title: title, Status: "fail", Detail: err.Error(), DurationMs: time.Since(ts).Milliseconds()})
+			} else {
+				triedEphemeral = true
+				switchedProfile = true
+				curTrialProfile = "auto"
+				rep = ops.RunCheck(ctx, sym)
+				updateMatrix(rep)
+				if reportHealthyForSymptom(rep, sym) {
+					ops.CommitProfileAndRegion("auto", origRegion)
+					emit(FixStepResult{ID: "prof_auto", Title: title, Status: "ok", Detail: "Сработал и закреплён в настройках", DurationMs: time.Since(ts).Milliseconds()})
+					outcome.Fixed = true
+					outcome.FinalReport = rep
+					return outcome
+				}
+				emit(FixStepResult{ID: "prof_auto", Title: title, Status: "skip", Detail: "Не улучшил проверку цели", DurationMs: time.Since(ts).Milliseconds()})
+				if hasRootCause(rep, "CAUSE_AI_GEOBLOCK_403") {
+					has403 = true
+				}
+			}
 		}
 
-		// Step 3: Ephemeral zero-drop transport profile escalation (commit ONLY if verified!).
-		// If currently stuck in stealth/ip-bypass, also try returning to "auto" (Phantom-TLS) when Direct-NL is healthy.
-		escalationOrder := []struct {
-			profile string
-			title   string
-		}{
-			{"auto", "Проба профиля «Авто» (Phantom-TLS)"},
-			{"stealth", "Проба профиля «Анти-16КБ» (Hydra-16)"},
-			{"ip-bypass", "Проба профиля «Резерв CF» (Cloudflare)"},
-		}
-		for _, cand := range escalationOrder {
-			if strings.EqualFold(origProfile, cand.profile) || (strings.TrimSpace(origProfile) == "" && cand.profile == "auto") {
-				continue
+		// Step 2: Resuscitate session & purge stale negative caches for current network.
+		if !has403 {
+			t1 := time.Now()
+			if err := ops.ReconnectSession(ctx); err != nil {
+				emit(FixStepResult{ID: "reconnect", Title: "Сброс кэшей и реконнект PWP-5", Status: "fail", Detail: err.Error(), DurationMs: time.Since(t1).Milliseconds()})
+			} else {
+				curTrialProfile = origProfile
+				emit(FixStepResult{ID: "reconnect", Title: "Сброс кэшей и реконнект PWP-5", Status: "ok", Detail: "Кэш очищен, сессия обновлена", DurationMs: time.Since(t1).Milliseconds()})
 			}
-			ts := time.Now()
-			if err := ops.TrySwitchProfile(ctx, cand.profile, false); err != nil {
-				emit(FixStepResult{ID: "prof_" + cand.profile, Title: cand.title, Status: "fail", Detail: err.Error(), DurationMs: time.Since(ts).Milliseconds()})
-				continue
-			}
-			triedEphemeral = true
-			switchedProfile = true
-			curTrialProfile = cand.profile
 			rep = ops.RunCheck(ctx, sym)
+			updateMatrix(rep)
 			if reportHealthyForSymptom(rep, sym) {
-				ops.CommitProfileAndRegion(cand.profile, origRegion)
-				emit(FixStepResult{ID: "prof_" + cand.profile, Title: cand.title, Status: "ok", Detail: "Сработал и закреплён в настройках", DurationMs: time.Since(ts).Milliseconds()})
+				if switchedProfile {
+					ops.CommitProfileAndRegion(origProfile, origRegion)
+				}
 				outcome.Fixed = true
 				outcome.FinalReport = rep
 				return outcome
 			}
-			emit(FixStepResult{ID: "prof_" + cand.profile, Title: cand.title, Status: "skip", Detail: "Не улучшил проверку цели", DurationMs: time.Since(ts).Milliseconds()})
 			if hasRootCause(rep, "CAUSE_AI_GEOBLOCK_403") {
 				has403 = true
-				break
+			}
+		}
+
+		// Step 3: Ephemeral zero-drop transport profile escalation (commit ONLY if verified!).
+		if !has403 {
+			escalationOrder := []struct {
+				profile string
+				title   string
+			}{
+				{"auto", "Проба профиля «Авто» (Phantom-TLS)"},
+				{"stealth", "Проба профиля «Анти-16КБ» (Hydra-16)"},
+				{"ip-bypass", "Проба профиля «Резерв CF» (Cloudflare)"},
+			}
+			for _, cand := range escalationOrder {
+				if strings.EqualFold(origProfile, cand.profile) || (origProfNorm == "" && cand.profile == "auto") {
+					continue
+				}
+				if cand.profile == "auto" && (triedAutoFirst || matrixClass == "FOREIGN_ASN_16KB") {
+					continue
+				}
+				if cand.profile == "ip-bypass" && matrixClass == "CF_ONLY_16KB" {
+					emit(FixStepResult{ID: "prof_ip-bypass", Title: cand.title, Status: "skip", Detail: "Пропущено: Cloudflare ограничен 16 КБ ТСПУ"})
+					continue
+				}
+				ts := time.Now()
+				if err := ops.TrySwitchProfile(ctx, cand.profile, false); err != nil {
+					emit(FixStepResult{ID: "prof_" + cand.profile, Title: cand.title, Status: "fail", Detail: err.Error(), DurationMs: time.Since(ts).Milliseconds()})
+					continue
+				}
+				triedEphemeral = true
+				switchedProfile = true
+				curTrialProfile = cand.profile
+				rep = ops.RunCheck(ctx, sym)
+				updateMatrix(rep)
+				if reportHealthyForSymptom(rep, sym) {
+					ops.CommitProfileAndRegion(cand.profile, origRegion)
+					emit(FixStepResult{ID: "prof_" + cand.profile, Title: cand.title, Status: "ok", Detail: "Сработал и закреплён в настройках", DurationMs: time.Since(ts).Milliseconds()})
+					outcome.Fixed = true
+					outcome.FinalReport = rep
+					return outcome
+				}
+				emit(FixStepResult{ID: "prof_" + cand.profile, Title: cand.title, Status: "skip", Detail: "Не улучшил проверку цели", DurationMs: time.Since(ts).Milliseconds()})
+				if hasRootCause(rep, "CAUSE_AI_GEOBLOCK_403") {
+					has403 = true
+					break
+				}
 			}
 		}
 	}

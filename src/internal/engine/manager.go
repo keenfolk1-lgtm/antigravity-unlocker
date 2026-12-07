@@ -661,6 +661,27 @@ func (m *Manager) stopLocked() (StatusDTO, error) {
 	return m.Status(), nil
 }
 
+// EffectiveProfile returns the active live transport profile override if set, otherwise the persisted store profile.
+func (m *Manager) EffectiveProfile() string {
+	if m == nil {
+		return "auto"
+	}
+	m.mu.Lock()
+	liveProf := strings.ToLower(strings.TrimSpace(m.liveProfile))
+	m.mu.Unlock()
+	if liveProf != "" {
+		return liveProf
+	}
+	if m.store == nil {
+		return "auto"
+	}
+	p := strings.ToLower(strings.TrimSpace(m.store.Snapshot().Profile))
+	if p == "" {
+		return "auto"
+	}
+	return p
+}
+
 // ClearLiveOverrides resets uncommitted trial profile/region overrides before applying persisted store settings.
 func (m *Manager) ClearLiveOverrides(clearProfile, clearRegion bool) {
 	if m == nil {
@@ -676,17 +697,13 @@ func (m *Manager) ClearLiveOverrides(clearProfile, clearRegion bool) {
 	m.mu.Unlock()
 }
 
-// ApplyLiveSettings pushes custom domains, Sticky Region, FailClosed policy, profile, and OAuth hosts to the running engine.
+// ApplyLiveSettings pushes custom domains, Sticky Region, FailClosed policy, profile, and OAuth hosts to the running engine
+// while preserving uncommitted live transport/region trial overrides until ClearLiveOverrides is called.
 func (m *Manager) ApplyLiveSettings() {
-	m.applyLiveSettingsInternal(false)
+	m.applyLiveSettingsInternal()
 }
 
-// applyLivePACAndProxyOnly syncs PAC rules, custom domains, OAuth hosts, and system proxy without overwriting uncommitted Mux transport/region trials.
-func (m *Manager) applyLivePACAndProxyOnly() {
-	m.applyLiveSettingsInternal(true)
-}
-
-func (m *Manager) applyLiveSettingsInternal(preserveLiveOverrides bool) {
+func (m *Manager) applyLiveSettingsInternal() {
 	m.applyLiveMu.Lock()
 	defer m.applyLiveMu.Unlock()
 
@@ -724,7 +741,6 @@ func (m *Manager) applyLiveSettingsInternal(preserveLiveOverrides bool) {
 	if liveReg != "" {
 		effReg = liveReg
 	}
-	_ = preserveLiveOverrides
 	rev := srv.ApplyRuntimeSettingsStruct(core.RuntimeSettingsUpdate{
 		CustomDomains:    cfg.CustomDomains,
 		PreferredRegion:  effReg,
@@ -793,7 +809,7 @@ func (m *Manager) SwitchTransportProfile(ctx context.Context, profile string) er
 	m.liveProfile = strings.ToLower(strings.TrimSpace(profile))
 	m.mu.Unlock()
 
-	m.applyLivePACAndProxyOnly()
+	m.applyLiveSettingsInternal()
 	if !running || sandbox || mux == nil {
 		return nil
 	}
@@ -810,7 +826,7 @@ func (m *Manager) ForceReconnectProfile(ctx context.Context, profile string) err
 	m.liveProfile = strings.ToLower(strings.TrimSpace(profile))
 	m.mu.Unlock()
 
-	m.applyLivePACAndProxyOnly()
+	m.applyLiveSettingsInternal()
 	if !running || sandbox || mux == nil {
 		return nil
 	}
@@ -828,7 +844,7 @@ func (m *Manager) SwitchRegion(ctx context.Context, region string, hardCut bool)
 	m.liveRegion = strings.TrimSpace(region)
 	m.mu.Unlock()
 
-	m.applyLivePACAndProxyOnly()
+	m.applyLiveSettingsInternal()
 	if !running || sandbox || mux == nil {
 		return nil
 	}
@@ -853,7 +869,9 @@ func (m *Manager) OnSystemResume(reason string) {
 
 // ReconnectForProfile switches transport profile without dropping listeners or TUN.
 func (m *Manager) ReconnectForProfile(ctx context.Context, profile string) error {
-	return m.SwitchTransportProfile(ctx, profile)
+	err := m.SwitchTransportProfile(ctx, profile)
+	m.ClearLiveOverrides(true, false)
+	return err
 }
 
 // IsLocalPortFree reports whether 127.0.0.1:port can be bound.
@@ -1329,14 +1347,15 @@ func (m *Manager) Status() StatusDTO {
 			RadarEntries:       radarEntries,
 		})
 	}
-	effProf := m.EffectiveProfileLabel(cfg.Profile, activeTransport)
-	prismState := computePrismState(state, cfg.Mode, cfg.Profile, activeTransport, clamped16KB, tunLastErr, lastRegErr, activeInc)
+	effectiveProfile := m.EffectiveProfile()
+	effProf := m.EffectiveProfileLabel(effectiveProfile, activeTransport)
+	prismState := computePrismState(state, cfg.Mode, effectiveProfile, activeTransport, clamped16KB, tunLastErr, lastRegErr, activeInc)
 
 	return StatusDTO{
 		State:               state,
 		Mode:                cfg.Mode,
 		FullTUN:             cfg.Mode == "tun" && cfg.FullTUN,
-		Profile:             cfg.Profile,
+		Profile:             effectiveProfile,
 		StickyRegion:        effectiveSticky,
 		ActiveRegion:        activeRegion,
 		AvailableRegions:    availableRegions,

@@ -16,7 +16,7 @@ PixelTunnel is a cross-platform split-tunneling proxy and region unlocker for Wi
 
 On Windows, the entire app compiles into a single ~12 MB pure-Go Win32 executable (`PixelTunnel_v4.exe`) with zero runtime dependencies (no .NET Framework, no Node.js, and no WebView2). On macOS and Linux, it runs as a CLI daemon with a local web UI.
 
-- Latest build: [GitHub Releases (v4.2.0)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
+- Latest build: [GitHub Releases (v4.2.2)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
 - Telegram updates and support: [t.me/pixel_antigravity_fix](https://t.me/pixel_antigravity_fix)
 - Project page: [pixelstore.space](https://pixelstore.space/)
 - Donate to keep free servers running: [ai.pixelstore.space/donate](https://ai.pixelstore.space/donate)
@@ -80,7 +80,7 @@ eval "$(pixeltunnel env)"    # export HTTP_PROXY/HTTPS_PROXY/ALL_PROXY and AG_LS
 - Fixed Windows 11 system tray visibility (dropped conflicting `NIF_GUID`, handled `TaskbarCreated` on explorer restarts, added automatic icon promotion on first launch).
 - Fixed Linux and macOS `go vet ./...` builds in `internal/core/` and simplified [build.ps1](build.ps1) and [GitHub Actions](.github/workflows/build.yml) to pure Go.
 
-[Full version history (v2.1.3 - v4.2.0)](CHANGELOG.md)
+[Full version history (v2.1.3 - v4.2.2)](CHANGELOG.md)
 
 ## Build from Source
 

@@ -3,14 +3,21 @@ package core
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -431,4 +438,1408 @@ func TestResolveNodeHostIPsSkipsExpiredCtxAndLongLivedPhantomSkipsNegCache(t *te
 	if m.isPhantomNegCached(m.currentNetFingerprint(), "ptls-nl-heise") {
 		t.Fatalf("long-lived healthy Phantom-TLS endpoint must NOT be negative-cached on routine TCP drop")
 	}
+}
+
+func TestBuildHydra16CanaryFnExecutionAndDirectMuxCancel(t *testing.T) {
+	t.Run("direct_probe_uses_per_node_secret_dpiprofile_and_publishes_xray", func(t *testing.T) {
+		phantomLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen phantom sentinel: %v", err)
+		}
+		defer phantomLn.Close()
+		var phantomDials atomic.Int32
+		go func() {
+			for {
+				c, lErr := phantomLn.Accept()
+				if lErr != nil {
+					return
+				}
+				phantomDials.Add(1)
+				_ = c.Close()
+			}
+		}()
+
+		cfg := DefaultEngineConfig()
+		cfg.V2.DPIProfile = int(DPIProfileComboMultiRecord)
+		cfg.V5Transports = []V5TransportEntry{
+			{
+				ID:       "ptls-nl-heise",
+				Region:   "NL",
+				Carrier:  "phantom-tls",
+				Endpoint: phantomLn.Addr().String(),
+				SNI:      "www.heise.de",
+			},
+		}
+		m := NewMuxManager(cfg, nil)
+		defer m.Close()
+
+		var (
+			gotAddr       string
+			gotSNI        string
+			gotSecret     string
+			gotDPI        DPIProfile
+			gotRequirePin bool
+			probeCalls    atomic.Int32
+		)
+		m.directMux36KBProbeOverride = func(
+			ctx context.Context,
+			address, sni, utlsProfile, edgeSecret, uuid, hwid string,
+			dpiProfile DPIProfile,
+			enableSplit bool,
+			pins []string,
+			requirePin bool,
+			rootCAs *x509.CertPool,
+			insecure bool,
+			dialControl func(network, address string, c syscall.RawConn) error,
+		) error {
+			probeCalls.Add(1)
+			gotAddr = address
+			gotSNI = sni
+			gotSecret = edgeSecret
+			gotDPI = dpiProfile
+			gotRequirePin = requirePin
+			return nil
+		}
+
+		directNode := NodeConfig{
+			Name:   "NL-Edge-443",
+			Host:   "198.51.100.10",
+			Port:   443,
+			SNI:    "ai.pixelstore.space",
+			PWP5:   true,
+			Mux:    true,
+			Secret: "node-specific-secret",
+		}
+		pins := []string{"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}
+		fn := m.buildHydra16CanaryFn(directNode, 443, "ai.pixelstore.space", "chrome", "uuid-1", "hwid-1", false, pins, nil, []string{"198.51.100.10:443"}, false)
+		if fn == nil {
+			t.Fatalf("expected non-nil canary fn for direct Mux-enabled node")
+		}
+		if err := fn(context.Background()); err != nil {
+			t.Fatalf("canary fn returned unexpected error: %v", err)
+		}
+		if probeCalls.Load() != 1 {
+			t.Fatalf("expected 1 direct mux probe call, got %d", probeCalls.Load())
+		}
+		if gotAddr != "198.51.100.10:443" || gotSNI != "ai.pixelstore.space" {
+			t.Fatalf("unexpected probe target: addr=%q sni=%q", gotAddr, gotSNI)
+		}
+		if gotSecret != "node-specific-secret" {
+			t.Fatalf("expected per-node secret, got %q", gotSecret)
+		}
+		if gotDPI != DPIProfileComboMultiRecord {
+			t.Fatalf("expected cfg.V2.DPIProfile=%v, got %v", DPIProfileComboMultiRecord, gotDPI)
+		}
+		if !gotRequirePin {
+			t.Fatalf("expected requirePin=true for IP direct node with pins")
+		}
+		if phantomDials.Load() != 0 {
+			t.Fatalf("canary must never dial Phantom-TLS sentinel, got %d dials", phantomDials.Load())
+		}
+		events := m.EventsBus().Recent()
+		foundCanary := false
+		for _, ev := range events {
+			if ev.Kind == "canary" && ev.Unclamped && ev.Node == "NL-Edge-443" {
+				foundCanary = true
+				break
+			}
+		}
+		if !foundCanary {
+			t.Fatalf("expected XRayEvent(kind=canary, unclamped=true) to be published, got %+v", events)
+		}
+	})
+
+	t.Run("direct_probe_failure_does_not_fallback_to_cross_sni_phantom_tls", func(t *testing.T) {
+		phantomLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen phantom sentinel: %v", err)
+		}
+		defer phantomLn.Close()
+		var phantomDials atomic.Int32
+		go func() {
+			for {
+				c, lErr := phantomLn.Accept()
+				if lErr != nil {
+					return
+				}
+				phantomDials.Add(1)
+				_ = c.Close()
+			}
+		}()
+
+		cfg := DefaultEngineConfig()
+		cfg.V5Transports = []V5TransportEntry{
+			{
+				ID:       "ptls-nl-heise",
+				Region:   "NL",
+				Carrier:  "phantom-tls",
+				Endpoint: phantomLn.Addr().String(),
+				SNI:      "www.heise.de",
+			},
+		}
+		m := NewMuxManager(cfg, nil)
+		defer m.Close()
+
+		wantErr := errors.New("simulated 16kb clamp on ai.pixelstore.space")
+		m.directMux36KBProbeOverride = func(
+			ctx context.Context,
+			address, sni, utlsProfile, edgeSecret, uuid, hwid string,
+			dpiProfile DPIProfile,
+			enableSplit bool,
+			pins []string,
+			requirePin bool,
+			rootCAs *x509.CertPool,
+			insecure bool,
+			dialControl func(network, address string, c syscall.RawConn) error,
+		) error {
+			return wantErr
+		}
+
+		directNode := NodeConfig{
+			Name:   "NL-Edge-443",
+			Host:   "127.0.0.1",
+			Port:   443,
+			SNI:    "ai.pixelstore.space",
+			PWP5:   true,
+			Mux:    true,
+			Secret: "test-secret",
+		}
+		fn := m.buildHydra16CanaryFn(directNode, 443, "ai.pixelstore.space", "chrome", "uuid-1", "hwid-1", false, nil, nil, []string{"127.0.0.1:443"}, false)
+		if fn == nil {
+			t.Fatalf("expected non-nil canary fn")
+		}
+		if err := fn(context.Background()); !errors.Is(err, wantErr) {
+			t.Fatalf("expected direct probe error %v, got %v", wantErr, err)
+		}
+		if phantomDials.Load() != 0 {
+			t.Fatalf("direct canary failure MUST NOT fall back to cross-SNI Phantom-TLS, got %d dials", phantomDials.Load())
+		}
+	})
+
+	t.Run("returns_nil_for_non_mux_or_insecure_or_custom_roots", func(t *testing.T) {
+		m := NewMuxManager(DefaultEngineConfig(), nil)
+		defer m.Close()
+
+		directNoMux := NodeConfig{Name: "NL-NoMux", Host: "198.51.100.10", Port: 443, PWP5: true, Mux: false, Secret: "s"}
+		if fn := m.buildHydra16CanaryFn(directNoMux, 443, "ai.pixelstore.space", "chrome", "u", "h", false, nil, nil, []string{"198.51.100.10:443"}, false); fn != nil {
+			t.Fatalf("expected nil canary fn when direct node Mux=false")
+		}
+		wsNoMux := NodeConfig{Name: "CF-NoMux", Host: "ws.pixelstore.space", Port: 443, PWP5: true, Mux: false}
+		if fn := m.buildHydra16CanaryFn(wsNoMux, 443, "ws.pixelstore.space", "chrome", "u", "h", false, nil, nil, []string{"104.18.2.2:443"}, false); fn != nil {
+			t.Fatalf("expected nil canary fn when WS node Mux=false")
+		}
+		directMux := NodeConfig{Name: "NL-Mux", Host: "198.51.100.10", Port: 443, PWP5: true, Mux: true, Secret: "s"}
+		if fn := m.buildHydra16CanaryFn(directMux, 443, "ai.pixelstore.space", "chrome", "u", "h", true, nil, nil, []string{"198.51.100.10:443"}, false); fn != nil {
+			t.Fatalf("expected nil canary fn when insecure=true")
+		}
+		if fn := m.buildHydra16CanaryFn(directMux, 443, "ai.pixelstore.space", "chrome", "u", "h", false, nil, x509.NewCertPool(), []string{"198.51.100.10:443"}, false); fn != nil {
+			t.Fatalf("expected nil canary fn when custom rootCAs!=nil")
+		}
+	})
+
+	t.Run("dialPWP5DirectMuxInternal_cancel_exits_fast_on_stalled_server", func(t *testing.T) {
+		certSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		tlsCert := certSrv.TLS.Certificates[0]
+		certSrv.Close()
+
+		ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+			Certificates: []tls.Certificate{tlsCert},
+			NextProtos:   []string{"http/1.1"},
+		})
+		if err != nil {
+			t.Fatalf("tls.Listen: %v", err)
+		}
+		defer ln.Close()
+
+		releaseSrv := make(chan struct{})
+		defer close(releaseSrv)
+		go func() {
+			conn, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			defer conn.Close()
+			if tc, ok := conn.(*tls.Conn); ok {
+				_ = tc.Handshake()
+			}
+			// Read the client POST /api/v5/mux headers/body and intentionally stall without replying.
+			buf := make([]byte, 4096)
+			_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			_, _ = conn.Read(buf)
+			<-releaseSrv
+		}()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 220*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		c, _, _, _, dErr := DialPWP5DirectMux(
+			ctx, ln.Addr().String(), "ai.pixelstore.space", "chrome",
+			"test-edge-secret", "uuid-1", "hwid-1", [32]byte{},
+			DPIProfileStandardSplit, false, nil, false, nil, true, nil,
+		)
+		elapsed := time.Since(start)
+		if c != nil {
+			_ = c.Close()
+		}
+		if dErr == nil {
+			t.Fatalf("expected DialPWP5DirectMux to fail on stalled server")
+		}
+		if elapsed > 1200*time.Millisecond {
+			t.Fatalf("DialPWP5DirectMux hung for %v despite 220ms ctx deadline (expected fast cancel via context.AfterFunc + deadline cap)", elapsed)
+		}
+	})
+
+	t.Run("h1UnclampedClient_forces_http1_alpn", func(t *testing.T) {
+		certSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		tlsCert := certSrv.TLS.Certificates[0]
+		certSrv.Close()
+
+		var (
+			mu          sync.Mutex
+			seenProtos  []string
+			negotiated  string
+		)
+		ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+			Certificates: []tls.Certificate{tlsCert},
+			NextProtos:   []string{"h2", "http/1.1"},
+			GetConfigForClient: func(chi *tls.ClientHelloInfo) (*tls.Config, error) {
+				mu.Lock()
+				seenProtos = append([]string(nil), chi.SupportedProtos...)
+				mu.Unlock()
+				return nil, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("tls.Listen: %v", err)
+		}
+		defer ln.Close()
+
+		go func() {
+			conn, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			defer conn.Close()
+			tc := conn.(*tls.Conn)
+			if hErr := tc.Handshake(); hErr != nil {
+				return
+			}
+			mu.Lock()
+			negotiated = tc.ConnectionState().NegotiatedProtocol
+			mu.Unlock()
+			buf := make([]byte, 2048)
+			_, _ = tc.Read(buf)
+			_, _ = io.WriteString(tc, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+		}()
+
+		var zeroKeys PWP5HTTPCodecKeys
+		carrier := newHydra16CarrierBase(Hydra16ClientConfig{
+			Address:          ln.Addr().String(),
+			SNI:              "ai.pixelstore.space",
+			InsecureTestOnly: true,
+			DisablePreDial:   true,
+		}, zeroKeys)
+		defer carrier.Close()
+
+		reqCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, carrier.baseURL+Hydra16StreamPath, nil)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		resp, err := carrier.h1UnclampedClient.Do(req)
+		if err != nil {
+			t.Fatalf("h1UnclampedClient.Do: %v", err)
+		}
+		_ = resp.Body.Close()
+
+		mu.Lock()
+		protos := append([]string(nil), seenProtos...)
+		neg := negotiated
+		mu.Unlock()
+		if len(protos) != 1 || protos[0] != "http/1.1" {
+			t.Fatalf("h1UnclampedClient must force ALPN [http/1.1] (no h2), got ClientHello SupportedProtos=%v", protos)
+		}
+		if neg == "h2" {
+			t.Fatalf("h1UnclampedClient must never negotiate h2 ALPN, got %q", neg)
+		}
+	})
+}
+
+func TestMigratePWP5IPBypassAllowsDirectFallbackResume(t *testing.T) {
+	t.Cleanup(clearHydra16AnycastPenalties)
+
+	t.Run("cf_first_then_direct_fallback_succeeds_zero_drop", func(t *testing.T) {
+		clearHydra16AnycastPenalties()
+		const testSecret = "test-edge-secret"
+		const testSID = uint64(101)
+		replay := NewPWP5NonceReplayCache(64, time.Minute)
+
+		var orderMu sync.Mutex
+		var order []string
+		recordOrder := func(tag string) {
+			orderMu.Lock()
+			order = append(order, tag)
+			orderMu.Unlock()
+		}
+
+		// CF mock (SNI="ws.pixelstore.space" -> isWSHost=true, Host="127.0.0.1" == originHost) fails with 503.
+		cfSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == Hydra16HandshakePath && r.Header.Get("X-Pixel-Resume") == "1" {
+				recordOrder("cf")
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer cfSrv.Close()
+
+		// Direct mock returns a genuine sealed PWP-5 SessionResp so DialHydra16Resume succeeds end-to-end.
+		directSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == Hydra16HandshakePath && r.Header.Get("X-Pixel-Resume") == "1" {
+				recordOrder("direct")
+				body, rErr := io.ReadAll(r.Body)
+				const resumePrefix = 8 + 8 + 8 + PWP5ResumeTicketWireLen
+				if rErr != nil || len(body) <= resumePrefix {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				_, clientPub, initKey, matchedSec, oErr := OpenPWP5SessionInit(nil, []string{testSecret}, replay, body[resumePrefix:], time.Now())
+				if oErr != nil {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				var ticket [PWP5ResumeTicketWireLen]byte
+				respWire, _, _, sErr := SealPWP5SessionResp(clientPub, initKey, matchedSec, PWP5SessionRespFields{
+					Status:       PWP5StatusOK,
+					KeyType:      "pro",
+					SessionID:    testSID,
+					ResumeTicket: ticket,
+				})
+				if sErr != nil {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				w.Header().Set("Content-Type", "application/octet-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(respWire)
+				return
+			}
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer directSrv.Close()
+
+		cfHost, cfPortStr, err := net.SplitHostPort(cfSrv.Listener.Addr().String())
+		if err != nil {
+			t.Fatalf("SplitHostPort cf: %v", err)
+		}
+		cfPort, _ := strconv.Atoi(cfPortStr)
+
+		directHost, directPortStr, err := net.SplitHostPort(directSrv.Listener.Addr().String())
+		if err != nil {
+			t.Fatalf("SplitHostPort direct: %v", err)
+		}
+		directPort, _ := strconv.Atoi(directPortStr)
+
+		cfg := DefaultEngineConfig()
+		cfg.TransportProfile = "ip-bypass"
+		cfg.V5Transports = nil
+		cfg.Nodes = []NodeConfig{
+			{
+				Name:    "Cloudflare-CDN-WS",
+				Host:    cfHost,
+				Port:    cfPort,
+				SNI:     "ws.pixelstore.space",
+				PWP5:    true,
+				Hydra16: "/api/v5/c/sync",
+				Secret:  testSecret,
+				Roles:   []string{"ai"},
+			},
+			{
+				Name:    "NL-Edge-443",
+				Host:    directHost,
+				Port:    directPort,
+				SNI:     "ai.pixelstore.space",
+				PWP5:    true,
+				Hydra16: "/api/v5/c/sync",
+				Secret:  testSecret,
+				Roles:   []string{"ai"},
+			},
+		}
+		m := NewMuxManager(cfg, nil)
+		m.insecureTest = true
+		defer m.Close()
+
+		c := &stubPWP5Carrier{name: "hydra-16", unreliable: true, recvCh: make(chan struct{})}
+		sess := NewPWP5Session(context.Background(), c, PWP5SessionConfig{
+			SessionID:      testSID,
+			ResumeTicket:   make([]byte, PWP5ResumeTicketWireLen),
+			MaxReplayBytes: PWP5DefaultClientReplayBytes,
+		})
+		defer func() { _ = sess.Close() }()
+
+		m.pwp5Mu.Lock()
+		m.pwp5Sess = sess
+		m.pwp5Label = "Hydra-16:Old-Edge"
+		m.pwp5OriginHost = directHost
+		m.pwp5Mu.Unlock()
+
+		m.migratePWP5SessionForSlot(sess, c, "ai", false, errors.New("proactive stall watchdog"))
+
+		orderMu.Lock()
+		gotOrder := append([]string(nil), order...)
+		orderMu.Unlock()
+		if len(gotOrder) < 2 || gotOrder[0] != "cf" || gotOrder[1] != "direct" {
+			t.Fatalf("expected ip-bypass migration to try CF first then direct fallback, got order=%v", gotOrder)
+		}
+		if sess.Closed() {
+			t.Fatalf("expected session to stay alive after successful direct fallback resume")
+		}
+		if gotCarrier := sess.ActiveCarrierName(); gotCarrier != "hydra-16" {
+			t.Fatalf("expected active carrier hydra-16, got %q", gotCarrier)
+		}
+		_, gotLabel := m.ActivePWP5Session()
+		if gotLabel != "Hydra-16:NL-Edge-443" {
+			t.Fatalf("expected updated label Hydra-16:NL-Edge-443, got %q", gotLabel)
+		}
+		if isHydra16AnycastPenalized(directHost, time.Now()) || isHydra16AnycastPenalized(net.JoinHostPort(directHost, directPortStr), time.Now()) {
+			t.Fatalf("successful migration must not penalize direct fallback host")
+		}
+	})
+
+	t.Run("ws_failure_does_not_penalize_ws_hostname_and_no_matching_candidate_skips_second_round", func(t *testing.T) {
+		clearHydra16AnycastPenalties()
+		cfg := DefaultEngineConfig()
+		cfg.TransportProfile = "stealth"
+		// V5Transports + DirectMux node are disabled in "stealth" profile, and originHost is ws.pixelstore.space
+		// which does not match NL-Edge-443 -> hasAnyCandidate must be false (fast exit, no 600ms sleep) and no ws.* penalty.
+		cfg.V5Transports = []V5TransportEntry{
+			{ID: "ptls-nl", Carrier: "phantom-tls", Endpoint: "46.8.112.107:443", SNI: "www.heise.de"},
+		}
+		cfg.Nodes = []NodeConfig{
+			{Name: "NL-Edge-443", Host: "46.8.112.107", Port: 443, PWP5: true, Mux: true, Roles: []string{"ai"}},
+		}
+		m := NewMuxManager(cfg, nil)
+		defer m.Close()
+
+		c := &stubPWP5Carrier{name: "hydra-16", unreliable: true, recvCh: make(chan struct{})}
+		sess := NewPWP5Session(context.Background(), c, PWP5SessionConfig{
+			SessionID:      102,
+			ResumeTicket:   make([]byte, PWP5ResumeTicketWireLen),
+			MaxReplayBytes: PWP5DefaultClientReplayBytes,
+		})
+		defer func() { _ = sess.Close() }()
+
+		m.pwp5Mu.Lock()
+		m.pwp5Sess = sess
+		m.pwp5Label = "Hydra-16:Cloudflare-CDN-WS"
+		m.pwp5OriginHost = "ws.pixelstore.space"
+		m.pwp5Mu.Unlock()
+
+		start := time.Now()
+		m.migratePWP5SessionForSlot(sess, c, "ai", false, errors.New("test fail"))
+		if elapsed := time.Since(start); elapsed > 400*time.Millisecond {
+			t.Fatalf("expected immediate exit when no candidates match profile/originHost, took %v", elapsed)
+		}
+		if isHydra16AnycastPenalized("ws.pixelstore.space", time.Now()) || isHydra16AnycastPenalized("ws.pixelstore.space:443", time.Now()) {
+			t.Fatalf("must NOT record :443 penalty for ws.pixelstore.space")
+		}
+	})
+}
+
+type trackingMockConn struct {
+	net.Conn
+	closed       atomic.Bool
+	closeWrites  atomic.Int32
+	deadlineMu   sync.Mutex
+	readDeadline time.Time
+	deadlineSet  chan time.Time
+	closeOrder   func(event string)
+}
+
+func newTrackingMockConn(inner net.Conn, onEvent func(string)) *trackingMockConn {
+	return &trackingMockConn{
+		Conn:        inner,
+		deadlineSet: make(chan time.Time, 8),
+		closeOrder:  onEvent,
+	}
+}
+
+func (c *trackingMockConn) Close() error {
+	c.closed.Store(true)
+	if c.Conn != nil {
+		return c.Conn.Close()
+	}
+	return nil
+}
+
+func (c *trackingMockConn) CloseWrite() error {
+	c.closeWrites.Add(1)
+	if c.closeOrder != nil {
+		c.closeOrder("CloseWrite")
+	}
+	return nil
+}
+
+func (c *trackingMockConn) SetReadDeadline(t time.Time) error {
+	c.deadlineMu.Lock()
+	c.readDeadline = t
+	c.deadlineMu.Unlock()
+	if c.closeOrder != nil {
+		c.closeOrder("SetReadDeadline")
+	}
+	select {
+	case c.deadlineSet <- t:
+	default:
+	}
+	if c.Conn != nil {
+		return c.Conn.SetReadDeadline(t)
+	}
+	return nil
+}
+
+func TestHydra16PreDialPoolConcurrencyEpochAndCloseDrain(t *testing.T) {
+	t.Run("serial_before_resume_and_parallel_on_resumed_or_resumptionBroken", func(t *testing.T) {
+		var zeroKeys PWP5HTTPCodecKeys
+		for _, tc := range []struct {
+			name             string
+			hasResumed       bool
+			resumptionBroken bool
+			wantMaxInflight  int32
+		}{
+			{name: "cold_serial", hasResumed: false, resumptionBroken: false, wantMaxInflight: 1},
+			{name: "resumed_parallel", hasResumed: true, resumptionBroken: false, wantMaxInflight: 2},
+			{name: "resumption_broken_parallel", hasResumed: false, resumptionBroken: true, wantMaxInflight: 2},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c := newHydra16CarrierBase(Hydra16ClientConfig{
+					SNI:              "ai.pixelstore.space",
+					AnycastIPs:       []string{"127.0.0.1:443"},
+					Workers:          3,
+					InsecureTestOnly: true,
+				}, zeroKeys)
+				c.hasCompletedHTTP.Store(true)
+				c.hasResumedTLS.Store(tc.hasResumed)
+				c.resumptionBroken.Store(tc.resumptionBroken)
+				c.lastActivityNano.Store(time.Now().UnixNano())
+
+				var curInflight atomic.Int32
+				var maxInflight atomic.Int32
+				var createdMu sync.Mutex
+				var created []*trackingMockConn
+
+				c.preDialDialOverride = func(ctx context.Context) (net.Conn, bool, string, error) {
+					n := curInflight.Add(1)
+					for {
+						prev := maxInflight.Load()
+						if n <= prev || maxInflight.CompareAndSwap(prev, n) {
+							break
+						}
+					}
+					time.Sleep(25 * time.Millisecond)
+					curInflight.Add(-1)
+					p1, p2 := net.Pipe()
+					_ = p2.Close()
+					tcConn := newTrackingMockConn(p1, nil)
+					createdMu.Lock()
+					created = append(created, tcConn)
+					createdMu.Unlock()
+					return tcConn, tc.hasResumed, "127.0.0.1:443", nil
+				}
+
+				c.wg.Add(1)
+				go c.preDialLoop()
+
+				deadline := time.Now().Add(2 * time.Second)
+				for time.Now().Before(deadline) && c.preDialPoolLen() < Hydra16PreDialWarmTarget {
+					time.Sleep(10 * time.Millisecond)
+				}
+				if got := c.preDialPoolLen(); got != Hydra16PreDialWarmTarget {
+					_ = c.Close()
+					t.Fatalf("expected pool to refill cleanly to %d (no lost wakeup), got %d", Hydra16PreDialWarmTarget, got)
+				}
+				if gotMax := maxInflight.Load(); gotMax != tc.wantMaxInflight {
+					_ = c.Close()
+					t.Fatalf("expected maxInflight=%d, got %d", tc.wantMaxInflight, gotMax)
+				}
+
+				_ = c.Close()
+				if got := c.preDialPoolLen(); got != 0 {
+					t.Fatalf("expected empty preDialPool after Close, got %d", got)
+				}
+				createdMu.Lock()
+				for i, mc := range created {
+					if !mc.closed.Load() {
+						t.Fatalf("pooled conn #%d was not closed on carrier Close()", i)
+					}
+				}
+				createdMu.Unlock()
+			})
+		}
+	})
+
+	t.Run("concurrent_pop_and_evict_race_free_no_dropped_sockets", func(t *testing.T) {
+		var zeroKeys PWP5HTTPCodecKeys
+		c := newHydra16CarrierBase(Hydra16ClientConfig{
+			SNI:              "ws.pixelstore.space",
+			AnycastIPs:       []string{"10.0.0.1:443", "10.0.0.2:443"},
+			InsecureTestOnly: true,
+		}, zeroKeys)
+		defer c.Close()
+
+		var validConns []*trackingMockConn
+		var staleConns []*trackingMockConn
+		ep := c.preDialEpoch.Load()
+
+		for i := 0; i < 2; i++ {
+			p1, p2 := net.Pipe()
+			_ = p2.Close()
+			vc := newTrackingMockConn(p1, nil)
+			validConns = append(validConns, vc)
+			c.preDialMu.Lock()
+			c.preDialPool = append(c.preDialPool, hydra16PreDialConn{
+				conn:      vc,
+				dialAddr:  "10.0.0.1:443",
+				epoch:     ep,
+				createdAt: time.Now(),
+				didResume: true,
+			})
+			c.preDialMu.Unlock()
+		}
+		for i := 0; i < 2; i++ {
+			p1, p2 := net.Pipe()
+			_ = p2.Close()
+			sc := newTrackingMockConn(p1, nil)
+			staleConns = append(staleConns, sc)
+			c.preDialMu.Lock()
+			c.preDialPool = append(c.preDialPool, hydra16PreDialConn{
+				conn:      sc,
+				dialAddr:  "10.0.0.2:443",
+				epoch:     ep,
+				createdAt: time.Now().Add(-Hydra16PreDialMaxAge - time.Second),
+			})
+			c.preDialMu.Unlock()
+		}
+
+		var popped atomic.Int32
+		var wg sync.WaitGroup
+		for g := 0; g < 6; g++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				if id%2 == 0 {
+					if conn, _, ok := c.popPreDialConn("10.0.0.1:443"); ok {
+						popped.Add(1)
+						_ = conn.Close()
+					}
+				} else {
+					c.evictStalePreDialConns()
+				}
+			}(g)
+		}
+		wg.Wait()
+
+		// Drain any remaining valid conn not popped by racers.
+		for {
+			conn, _, ok := c.popPreDialConn("10.0.0.1:443")
+			if !ok {
+				break
+			}
+			popped.Add(1)
+			_ = conn.Close()
+		}
+		if popped.Load() != 2 {
+			t.Fatalf("expected all 2 healthy sockets to be popped with zero drops, got %d", popped.Load())
+		}
+		for i, sc := range staleConns {
+			if !sc.closed.Load() {
+				t.Fatalf("expected stale conn #%d to be evicted and closed", i)
+			}
+		}
+	})
+
+	t.Run("epoch_flush_mid_dial_closes_stale_and_immediately_resignals", func(t *testing.T) {
+		var zeroKeys PWP5HTTPCodecKeys
+		c := newHydra16CarrierBase(Hydra16ClientConfig{
+			SNI:              "ai.pixelstore.space",
+			AnycastIPs:       []string{"127.0.0.1:443"},
+			Workers:          2,
+			InsecureTestOnly: true,
+		}, zeroKeys)
+		c.hasCompletedHTTP.Store(true)
+		c.hasResumedTLS.Store(true)
+		c.lastActivityNano.Store(time.Now().UnixNano())
+
+		firstStarted := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var dialNum atomic.Int32
+		var firstConn *trackingMockConn
+
+		c.preDialDialOverride = func(ctx context.Context) (net.Conn, bool, string, error) {
+			idx := dialNum.Add(1)
+			p1, p2 := net.Pipe()
+			_ = p2.Close()
+			mc := newTrackingMockConn(p1, nil)
+			if idx == 1 {
+				firstConn = mc
+				close(firstStarted)
+				<-releaseFirst
+			}
+			return mc, true, "127.0.0.1:443", nil
+		}
+
+		c.wg.Add(1)
+		go c.preDialLoop()
+
+		select {
+		case <-firstStarted:
+		case <-time.After(time.Second):
+			_ = c.Close()
+			t.Fatalf("timed out waiting for first pre-dial")
+		}
+		// Flush mid-dial: bumps epoch from 0 -> 1.
+		c.FlushPreDialPool()
+		close(releaseFirst)
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && (c.preDialPoolLen() < Hydra16PreDialWarmTarget || firstConn == nil || !firstConn.closed.Load()) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if firstConn == nil || !firstConn.closed.Load() {
+			_ = c.Close()
+			t.Fatalf("expected stale epoch-0 conn to be closed on completion")
+		}
+		if got := c.preDialPoolLen(); got < Hydra16PreDialWarmTarget {
+			_ = c.Close()
+			t.Fatalf("expected immediate epoch-1 refill to %d without 5s ticker stall, got %d", Hydra16PreDialWarmTarget, got)
+		}
+		_ = c.Close()
+	})
+}
+
+func TestPWP5PeekAckStateDoesNotClearDirtyAck(t *testing.T) {
+	c := &stubPWP5Carrier{name: "hydra-16", unreliable: true, recvCh: make(chan struct{})}
+	sess := NewPWP5Session(context.Background(), c, PWP5SessionConfig{
+		SessionID:      201,
+		MaxReplayBytes: PWP5DefaultClientReplayBytes,
+	})
+	defer func() { _ = sess.Close() }()
+
+	now := time.Now()
+	_, _, _, _ = sess.reliability.OnReceiveAt(PWP5Frame{Type: PWP5FrameData, ReliableSeq: 1}, now)
+	_, _, _, _ = sess.reliability.OnReceiveAt(PWP5Frame{Type: PWP5FrameData, ReliableSeq: 3}, now)
+
+	ackBase, sackMask := sess.PeekAckState()
+	if ackBase != 1 || sackMask != 2 {
+		t.Fatalf("expected PeekAckState=(1, 2), got (%d, %d)", ackBase, sackMask)
+	}
+	_, hasGap, dirty := sess.reliability.PendingAckAge(now.Add(50 * time.Millisecond))
+	if !dirty || !hasGap {
+		t.Fatalf("PeekAckState must NOT clear rxDirtyAck/rxDirtySince (dirty=%v hasGap=%v)", dirty, hasGap)
+	}
+
+	// Second Peek still reports dirty.
+	pBase, pMask, pDirty := sess.reliability.PeekAckState()
+	if pBase != 1 || pMask != 2 || !pDirty {
+		t.Fatalf("expected second PeekAckState=(1, 2, true), got (%d, %d, %v)", pBase, pMask, pDirty)
+	}
+
+	// Mutating AckState consumes the dirty flag.
+	aBase, aMask, hadDirty := sess.reliability.AckState()
+	if aBase != 1 || aMask != 2 || !hadDirty {
+		t.Fatalf("expected AckState=(1, 2, true), got (%d, %d, %v)", aBase, aMask, hadDirty)
+	}
+	if _, _, stillDirty := sess.reliability.PendingAckAge(now.Add(50 * time.Millisecond)); stillDirty {
+		t.Fatalf("expected AckState to clear rxDirtyAck")
+	}
+}
+
+type blockingSendCarrier struct {
+	stubPWP5Carrier
+	blockCh chan struct{}
+}
+
+func (b *blockingSendCarrier) SendFrameRecord(ctx context.Context, plainFrame []byte) error {
+	select {
+	case <-b.blockCh:
+		return b.stubPWP5Carrier.SendFrameRecord(ctx, plainFrame)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestPWP5OpenStreamUnblocksOnSessionCloseAndCallerCtx(t *testing.T) {
+	t.Run("wait_replay_space_unblocks_on_session_close", func(t *testing.T) {
+		c := &stubPWP5Carrier{name: "hydra-16", unreliable: true, recvCh: make(chan struct{})}
+		sess := NewPWP5Session(context.Background(), c, PWP5SessionConfig{
+			SessionID:      301,
+			MaxReplayBytes: 64,
+		})
+		defer func() { _ = sess.Close() }()
+
+		// Fill replay buffer past MaxReplayBytes so WaitReplaySpace blocks.
+		sess.reliability.PrepareOutbound(PWP5Frame{Type: PWP5FrameData, StreamID: 1, Payload: make([]byte, 128)}, time.Now())
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := sess.OpenStream(context.Background(), "example.com:443", nil)
+			errCh <- err
+		}()
+
+		time.Sleep(30 * time.Millisecond)
+		_ = sess.Close()
+
+		select {
+		case err := <-errCh:
+			if err == nil {
+				t.Fatalf("expected error from OpenStream after session Close")
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatalf("OpenStream hung in WaitReplaySpace after session Close()")
+		}
+	})
+
+	t.Run("scheduler_enqueue_unblocks_on_caller_ctx_cancel", func(t *testing.T) {
+		blockCh := make(chan struct{})
+		bc := &blockingSendCarrier{
+			stubPWP5Carrier: stubPWP5Carrier{name: "hydra-16", unreliable: true, recvCh: make(chan struct{})},
+			blockCh:         blockCh,
+		}
+		sess := NewPWP5Session(context.Background(), bc, PWP5SessionConfig{
+			SessionID:      302,
+			MaxReplayBytes: PWP5DefaultClientReplayBytes,
+			MaxQueueBytes:  128,
+		})
+		defer func() {
+			close(blockCh)
+			_ = sess.Close()
+		}()
+
+		// First frame parks txLoop inside blocking SendFrameRecord; second frame fills the 128B scheduler.
+		_, _ = sess.scheduler.tryEnqueueNonBlocking(PWP5PrioInteractive, PWP5Frame{Type: PWP5FrameData, StreamID: 99, Payload: make([]byte, 64)})
+		time.Sleep(25 * time.Millisecond)
+		_, _ = sess.scheduler.tryEnqueueNonBlocking(PWP5PrioInteractive, PWP5Frame{Type: PWP5FrameData, StreamID: 99, Payload: make([]byte, 200)})
+
+		callerCtx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		st, err := sess.OpenStream(callerCtx, "example.com:443", nil)
+		elapsed := time.Since(start)
+		if st != nil || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded when scheduler full and caller ctx expires, got st=%v err=%v", st, err)
+		}
+		if elapsed > 1*time.Second {
+			t.Fatalf("OpenStream ignored caller ctx deadline (elapsed=%v)", elapsed)
+		}
+		if gotStreams := sess.ActiveStreamCount(); gotStreams != 0 {
+			t.Fatalf("failed OpenStream must clean up stream map entry, got %d streams", gotStreams)
+		}
+	})
+}
+
+type txQueueStubCarrier struct {
+	stubPWP5Carrier
+	txQ atomic.Int32
+}
+
+func (c *txQueueStubCarrier) TxQueueBytes() int { return int(c.txQ.Load()) }
+
+func TestHydra16CanaryLoopSkipBackoffAndTxQueueLimits(t *testing.T) {
+	t.Run("tx_queue_reverted_to_6kb", func(t *testing.T) {
+		if Hydra16ClientMaxTxQueueBytes != 6*1024 {
+			t.Fatalf("expected Hydra16ClientMaxTxQueueBytes == 6144, got %d", Hydra16ClientMaxTxQueueBytes)
+		}
+	})
+
+	t.Run("canaryLoop_skips_probes_while_unclamped", func(t *testing.T) {
+		var probes atomic.Int32
+		var zeroKeys PWP5HTTPCodecKeys
+		c := newHydra16CarrierBase(Hydra16ClientConfig{
+			SNI:              "ai.pixelstore.space",
+			AnycastIPs:       []string{"127.0.0.1:443"},
+			CanaryInterval:   15 * time.Millisecond,
+			InsecureTestOnly: true,
+			DisablePreDial:   true,
+			CanaryProbeFunc: func(ctx context.Context) error {
+				probes.Add(1)
+				return errors.New("transient hiccup")
+			},
+		}, zeroKeys)
+		c.unclampedMode.Store(true)
+		c.wg.Add(1)
+		go c.canaryLoop()
+
+		time.Sleep(75 * time.Millisecond)
+		_ = c.Close()
+
+		if probes.Load() != 0 {
+			t.Fatalf("canaryLoop must skip probes while unclampedMode=true, got %d probes", probes.Load())
+		}
+		if !c.IsUnclampedStreamMode() {
+			t.Fatalf("healthy unclamped session must stay unclamped")
+		}
+	})
+
+	t.Run("canaryLoop_bumps_backoff_on_failure", func(t *testing.T) {
+		probed := make(chan struct{}, 2)
+		var zeroKeys PWP5HTTPCodecKeys
+		c := newHydra16CarrierBase(Hydra16ClientConfig{
+			SNI:              "ai.pixelstore.space",
+			AnycastIPs:       []string{"127.0.0.1:443"},
+			CanaryInterval:   15 * time.Millisecond,
+			InsecureTestOnly: true,
+			DisablePreDial:   true,
+			CanaryProbeFunc: func(ctx context.Context) error {
+				select {
+				case probed <- struct{}{}:
+				default:
+				}
+				return errors.New("16kb clamped")
+			},
+		}, zeroKeys)
+		c.wg.Add(1)
+		go c.canaryLoop()
+
+		select {
+		case <-probed:
+		case <-time.After(1 * time.Second):
+			_ = c.Close()
+			t.Fatalf("timed out waiting for canaryLoop probe")
+		}
+		// Give canaryLoop a moment to call bumpCanaryBackoff after ProbeAndMaybeUpgrade returns.
+		deadline := time.Now().Add(500 * time.Millisecond)
+		for time.Now().Before(deadline) && time.Duration(c.canaryIntervalNs.Load()) < 10*time.Minute {
+			time.Sleep(5 * time.Millisecond)
+		}
+		gotInterval := time.Duration(c.canaryIntervalNs.Load())
+		_ = c.Close()
+
+		if gotInterval < 10*time.Minute {
+			t.Fatalf("expected canaryLoop to bump backoff to >=10m on failure, got %v", gotInterval)
+		}
+	})
+
+	t.Run("maintenanceLoop_gates_retrans_at_4096_and_scheduler_headroom", func(t *testing.T) {
+		c := &txQueueStubCarrier{
+			stubPWP5Carrier: stubPWP5Carrier{name: "hydra-16", unreliable: true, recvCh: make(chan struct{})},
+		}
+		c.txQ.Store(4096) // exactly at reverted 4096B txBusy threshold (previously allowed up to 8191B)
+		sess := NewPWP5Session(context.Background(), c, PWP5SessionConfig{
+			SessionID:      401,
+			MaxReplayBytes: PWP5DefaultClientReplayBytes,
+			MaxQueueBytes:  16384,
+		})
+		defer func() { _ = sess.Close() }()
+
+		// Insert an overdue reliable frame.
+		oldSent := time.Now().Add(-5 * time.Second)
+		sess.reliability.PrepareOutbound(PWP5Frame{Type: PWP5FrameData, StreamID: 1, Payload: []byte("abc")}, oldSent)
+		sess.reliability.mu.Lock()
+		for _, ent := range sess.reliability.unacked {
+			ent.sentAt = oldSent
+		}
+		sess.reliability.mu.Unlock()
+		sess.reliability.signalWake()
+
+		time.Sleep(60 * time.Millisecond)
+		if got := sess.ReliabilityMetrics().Retransmits; got != 0 {
+			t.Fatalf("expected 0 retransmits when carrier TxQueueBytes()==4096, got %d", got)
+		}
+
+		// Positive control: dropping below 4096B (4095B) immediately allows due retransmission.
+		c.txQ.Store(4095)
+		sess.reliability.signalWake()
+		retransDeadline := time.Now().Add(500 * time.Millisecond)
+		for time.Now().Before(retransDeadline) && sess.ReliabilityMetrics().Retransmits == 0 {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if got := sess.ReliabilityMetrics().Retransmits; got == 0 {
+			t.Fatalf("expected positive-control retransmit when carrier TxQueueBytes()==4095, got 0")
+		}
+
+		// Verify scheduler headroom guard: with MaxQueueBytes=10000 (headroom=min(12288, 5000)=5000),
+		// queuing 6000B leaves qBytes+headroom > MaxQueueBytes so retransmits are suppressed.
+		blockCh := make(chan struct{})
+		bc := &blockingSendCarrier{
+			stubPWP5Carrier: stubPWP5Carrier{name: "hydra-16", unreliable: true, recvCh: make(chan struct{})},
+			blockCh:         blockCh,
+		}
+		sess2 := NewPWP5Session(context.Background(), bc, PWP5SessionConfig{
+			SessionID:      402,
+			MaxReplayBytes: PWP5DefaultClientReplayBytes,
+			MaxQueueBytes:  10000,
+		})
+		defer func() {
+			close(blockCh)
+			_ = sess2.Close()
+		}()
+		_, _ = sess2.scheduler.tryEnqueueNonBlocking(PWP5PrioBulk, PWP5Frame{Type: PWP5FrameData, StreamID: 2, Payload: make([]byte, 3000)})
+		time.Sleep(25 * time.Millisecond)
+		_, _ = sess2.scheduler.tryEnqueueNonBlocking(PWP5PrioBulk, PWP5Frame{Type: PWP5FrameData, StreamID: 2, Payload: make([]byte, 6000)})
+		sess2.reliability.PrepareOutbound(PWP5Frame{Type: PWP5FrameData, StreamID: 2, Payload: []byte("overdue")}, oldSent)
+		sess2.reliability.mu.Lock()
+		for _, ent := range sess2.reliability.unacked {
+			ent.sentAt = oldSent
+		}
+		sess2.reliability.mu.Unlock()
+		sess2.reliability.signalWake()
+
+		time.Sleep(60 * time.Millisecond)
+		if got := sess2.ReliabilityMetrics().Retransmits; got != 0 {
+			t.Fatalf("expected 0 retransmits when scheduler lacks headroom, got %d", got)
+		}
+	})
+
+	t.Run("exchangeOnce_reports_txRespCapped_and_preserves_hotSatStreak", func(t *testing.T) {
+		sec := sha256.Sum256([]byte("test-edge-secret"))
+		keys, err := DerivePWP5HTTPKeys(sec[:], make([]byte, 16))
+		if err != nil {
+			t.Fatalf("DerivePWP5HTTPKeys: %v", err)
+		}
+		var reqNum atomic.Int32
+		var observedStreakOnSecondReq atomic.Int32
+		observedStreakOnSecondReq.Store(-1)
+		secondReqSeen := make(chan struct{})
+		releaseSecondReq := make(chan struct{})
+		var carrierRef atomic.Pointer[Hydra16ClientCarrier]
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := reqNum.Add(1)
+			if n == 3 {
+				// Request 1 = direct exchangeOnce test; Request 2 = workerLoop TX-capped upload;
+				// Request 3 = workerLoop's immediate follow-up poll right after processing Request 2.
+				if cur := carrierRef.Load(); cur != nil {
+					observedStreakOnSecondReq.Store(cur.hotSatStreak.Load())
+				}
+				close(secondReqSeen)
+				<-releaseSecondReq
+			}
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer func() {
+			close(releaseSecondReq)
+			srv.Close()
+		}()
+
+		c := newHydra16CarrierBase(Hydra16ClientConfig{
+			BaseURL:          srv.URL,
+			InsecureTestOnly: true,
+			DisablePreDial:   true,
+			Workers:          1,
+		}, keys)
+		carrierRef.Store(c)
+		defer c.Close()
+
+		bigFrame, err := (PWP5Frame{Type: PWP5FrameData, StreamID: 1, Payload: make([]byte, 2000)}).Marshal()
+		if err != nil {
+			t.Fatalf("Marshal: %v", err)
+		}
+		rxCount, _, usedTx, txRespCapped, _, err := c.exchangeOnce(0, [][]byte{bigFrame}, 5120, false)
+		if err != nil {
+			t.Fatalf("exchangeOnce: %v", err)
+		}
+		if rxCount != 0 || usedTx != 1 || !txRespCapped {
+			t.Fatalf("expected rxCount=0 usedTx=1 txRespCapped=true for 2000B frame under 5120B budget, got rx=%d tx=%d capped=%v", rxCount, usedTx, txRespCapped)
+		}
+
+		// Run workerLoop for one TX-capped upload and verify hotSatStreak is preserved right after Request 2 completes.
+		c.hotSatStreak.Store(3)
+		c.txMu.Lock()
+		c.txQueue = append(c.txQueue, bigFrame)
+		c.txQueueBytes = len(bigFrame)
+		c.txMu.Unlock()
+		c.wg.Add(1)
+		go c.workerLoop(1)
+
+		select {
+		case <-secondReqSeen:
+		case <-time.After(1 * time.Second):
+			_ = c.Close()
+			t.Fatalf("timed out waiting for workerLoop follow-up poll after TX-capped upload")
+		}
+		got := observedStreakOnSecondReq.Load()
+		_ = c.Close()
+		if got != 3 {
+			t.Fatalf("workerLoop must NOT reset hotSatStreak on TX-capped response, got %d (want 3)", got)
+		}
+	})
+}
+
+func TestLocalProxyRelayHalfCloseSetsReadDeadline(t *testing.T) {
+	srv := NewLocalProxyServer(LocalProxyOptions{Headless: true})
+	defer srv.Close()
+
+	aLocal, aPeer := net.Pipe()
+	bLocal, bPeer := net.Pipe()
+	defer aLocal.Close()
+	defer aPeer.Close()
+	defer bLocal.Close()
+	defer bPeer.Close()
+
+	var eventsMu sync.Mutex
+	var events []string
+	spyB := newTrackingMockConn(bLocal, func(ev string) {
+		eventsMu.Lock()
+		events = append(events, ev)
+		eventsMu.Unlock()
+	})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _, _ = srv.relayBidirectionalWithErr(aLocal, spyB)
+	}()
+
+	// Drain client->remote bytes on bPeer so io.CopyBuffer(spyB, aLocal) finishes cleanly on client FIN.
+	go func() {
+		_, _ = io.Copy(io.Discard, bPeer)
+	}()
+
+	// Client sends payload and performs clean FIN (Close -> io.CopyBuffer returns nil).
+	beforeFIN := time.Now()
+	_, _ = aPeer.Write([]byte("hello"))
+	_ = aPeer.Close()
+
+	var gotDeadline time.Time
+	select {
+	case gotDeadline = <-spyB.deadlineSet:
+	case <-time.After(1 * time.Second):
+		t.Fatalf("expected relayBidirectionalWithErr to call b.SetReadDeadline after clean client FIN")
+	}
+	// Close bPeer now so the relay exits immediately without waiting 5s.
+	_ = bPeer.Close()
+	select {
+	case <-done:
+	case <-time.After(1 * time.Second):
+		t.Fatalf("relayBidirectionalWithErr did not return after bPeer close")
+	}
+
+	if spyB.closeWrites.Load() != 1 {
+		t.Fatalf("expected b.CloseWrite() to be called once, got %d", spyB.closeWrites.Load())
+	}
+	delta := gotDeadline.Sub(beforeFIN)
+	if delta < 3500*time.Millisecond || delta > 7*time.Second {
+		t.Fatalf("expected half-close read deadline ~5s after client FIN, got %v", delta)
+	}
+	eventsMu.Lock()
+	gotEvents := append([]string(nil), events...)
+	eventsMu.Unlock()
+	if len(gotEvents) < 2 || gotEvents[0] != "CloseWrite" || gotEvents[1] != "SetReadDeadline" {
+		t.Fatalf("expected CloseWrite before SetReadDeadline on clean client FIN, got %v", gotEvents)
+	}
+}
+
+func TestWatchdogSustainedHydra16CongestionAndDiagMatrix(t *testing.T) {
+	t.Run("watchdog_migrates_after_3_consecutive_congested_hydra16_ticks", func(t *testing.T) {
+		cfg := DefaultEngineConfig()
+		cfg.Nodes = nil
+		cfg.V5Transports = nil
+		m := NewMuxManager(cfg, nil)
+		defer m.Close()
+
+		hydraStub := &stubPWP5Carrier{name: "hydra-16", unreliable: true, recvCh: make(chan struct{})}
+		sess := NewPWP5Session(context.Background(), hydraStub, PWP5SessionConfig{
+			SessionID:      501,
+			MaxReplayBytes: PWP5DefaultClientReplayBytes,
+		})
+		defer func() { _ = sess.Close() }()
+
+		if _, err := sess.OpenStream(context.Background(), "cloudcode-pa.googleapis.com:443", nil); err != nil {
+			t.Fatalf("OpenStream: %v", err)
+		}
+		m.pwp5Mu.Lock()
+		m.pwp5Sess = sess
+		m.pwp5Label = "Hydra-16:NL-Edge-443"
+		m.pwp5Mu.Unlock()
+
+		now := time.Now()
+		// Fresh lastRx (7ms ago) + unackedAge 2.5s (below 6s stallThresh, mimicking incident log).
+		sess.lastRxNano.Store(now.Add(-7 * time.Millisecond).UnixNano())
+		sess.reliability.mu.Lock()
+		for _, ent := range sess.reliability.unacked {
+			ent.firstSentAt = now.Add(-2500 * time.Millisecond)
+			ent.sentAt = now.Add(-2500 * time.Millisecond)
+		}
+		sess.reliability.mu.Unlock()
+
+		// 2 congested ticks must NOT trigger migration yet.
+		m.checkPWP5SessionWatchdog(sess, "ai", false, now)
+		m.checkPWP5SessionWatchdog(sess, "ai", false, now)
+		time.Sleep(30 * time.Millisecond)
+		if sess.Closed() {
+			t.Fatalf("watchdog must wait for 3 consecutive congested ticks, closed after 2")
+		}
+
+		// A healthy tick resets the streak.
+		sess.reliability.mu.Lock()
+		for _, ent := range sess.reliability.unacked {
+			ent.firstSentAt = now.Add(-500 * time.Millisecond)
+		}
+		sess.reliability.mu.Unlock()
+		m.checkPWP5SessionWatchdog(sess, "ai", false, now)
+		if got := sess.hydraCongestTicks.Load(); got != 0 {
+			t.Fatalf("healthy tick must reset hydraCongestTicks to 0, got %d", got)
+		}
+
+		// 3 consecutive congested ticks trigger migration (and close orphaned session with no candidates).
+		sess.reliability.mu.Lock()
+		for _, ent := range sess.reliability.unacked {
+			ent.firstSentAt = now.Add(-2500 * time.Millisecond)
+		}
+		sess.reliability.mu.Unlock()
+		m.checkPWP5SessionWatchdog(sess, "ai", false, now)
+		m.checkPWP5SessionWatchdog(sess, "ai", false, now)
+		m.checkPWP5SessionWatchdog(sess, "ai", false, now)
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && !sess.Closed() {
+			time.Sleep(15 * time.Millisecond)
+		}
+		if !sess.Closed() {
+			t.Fatalf("expected 3 consecutive congested hydra-16 ticks to trigger migration/close")
+		}
+	})
+
+	t.Run("diag_matrix_uses_manager_dial_control_and_dynamic_secondary_target", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer ln.Close()
+		go func() {
+			for {
+				c, aErr := ln.Accept()
+				if aErr != nil {
+					return
+				}
+				_ = c.Close()
+			}
+		}()
+
+		cfg := DefaultEngineConfig()
+		cfg.V5Transports = []V5TransportEntry{
+			{ID: "ptls-nl-heise", Region: "NL", Carrier: "phantom-tls", Endpoint: "46.8.112.107:443", SNI: "www.heise.de"},
+			{ID: "ptls-at-heise", Region: "AT", Carrier: "phantom-tls", Endpoint: "45.88.183.168:443", SNI: "www.heise.de"},
+		}
+		secSpec := resolveDiagSecondaryDirectTarget(cfg, diagMatrixDirectNLHost, 443)
+		if secSpec.host != "45.88.183.168" || secSpec.port != 443 {
+			t.Fatalf("expected dynamic secondary DiagMatrix target 45.88.183.168:443, got %s:%d (%s)", secSpec.host, secSpec.port, secSpec.label)
+		}
+
+		// Managed cluster direct IP listed only in cfg.Nodes (no V5Transports) must NOT be skipped by isClusterHost,
+		// and empty region must NOT pass "" hint to match an unrelated loopback node.
+		nodesOnlyCfg := DefaultEngineConfig()
+		nodesOnlyCfg.ActiveNode = NodeConfig{Name: "NL-Edge-443", Host: diagMatrixDirectNLHost, Port: 443, PWP5: true, Mux: true}
+		nodesOnlyCfg.V5Transports = nil
+		nodesOnlyCfg.Nodes = []NodeConfig{
+			{Name: "Loopback-Test", Host: "127.0.0.1", Port: 9999, PWP5: false, Mux: false},
+			{Name: "AT-Standby", Host: "45.88.183.168", Port: 443, PWP5: true, Mux: true, Region: ""},
+		}
+		nodesOnlySpec := resolveDiagSecondaryDirectTarget(nodesOnlyCfg, diagMatrixDirectNLHost, 443)
+		if nodesOnlySpec.host != "45.88.183.168" || nodesOnlySpec.port != 443 {
+			t.Fatalf("expected Nodes fallback to pick managed standby IP 45.88.183.168:443, got %s:%d (%s)", nodesOnlySpec.host, nodesOnlySpec.port, nodesOnlySpec.label)
+		}
+
+		// Verify RunDiagMatrix falls back to m.getDialControl() when dialCtrl == nil.
+		host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+		port, _ := strconv.Atoi(portStr)
+		loopCfg := DefaultEngineConfig()
+		loopCfg.Nodes = []NodeConfig{
+			{Name: "Direct-NL", Host: host, Port: port, PWP5: true, Mux: true},
+		}
+		loopCfg.V5Transports = nil
+		m := NewMuxManager(loopCfg, nil)
+		defer m.Close()
+
+		var dialCtrlCalls atomic.Int32
+		m.SetDialControlProvider(func() func(network, address string, c syscall.RawConn) error {
+			return func(network, address string, c syscall.RawConn) error {
+				dialCtrlCalls.Add(1)
+				return nil
+			}
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		defer cancel()
+		_ = m.RunDiagMatrix(ctx, loopCfg, nil, nil)
+		if dialCtrlCalls.Load() == 0 {
+			t.Fatalf("expected RunDiagMatrix with dialCtrl=nil to fall back to m.getDialControl()")
+		}
+	})
+
+	t.Run("cross_origin_upgrade_dials_phantom_and_does_not_poison_neg_cache_on_stop", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer ln.Close()
+
+		accepted := make(chan struct{}, 1)
+		release := make(chan struct{})
+		defer close(release)
+		go func() {
+			c, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			defer c.Close()
+			select {
+			case accepted <- struct{}{}:
+			default:
+			}
+			<-release
+		}()
+
+		cfg := DefaultEngineConfig()
+		cfg.TransportProfile = "auto"
+		cfg.V5Transports = []V5TransportEntry{
+			{
+				ID:       "ptls-nl-heise",
+				Region:   "NL",
+				Carrier:  "phantom-tls",
+				Endpoint: ln.Addr().String(),
+				SNI:      "www.heise.de",
+			},
+		}
+		m := NewMuxManager(cfg, nil)
+		m.insecureTest = true
+
+		hydraStub := &stubPWP5Carrier{name: "hydra-16", unreliable: true, recvCh: make(chan struct{})}
+		sess := NewPWP5Session(context.Background(), hydraStub, PWP5SessionConfig{
+			SessionID:      502,
+			MaxReplayBytes: PWP5DefaultClientReplayBytes,
+		})
+		defer func() { _ = sess.Close() }()
+
+		// originHost differs from vtHost (ws.pixelstore.space vs 127.0.0.1) — previously skipped as dead code!
+		m.pwp5Mu.Lock()
+		m.pwp5Sess = sess
+		m.pwp5Label = "Hydra-16:Cloudflare-CDN-WS"
+		m.pwp5OriginHost = "ws.pixelstore.space"
+		m.pwp5Mu.Unlock()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			m.TryUpgradeFromHydra16ToPhantomTLS()
+		}()
+
+		select {
+		case <-accepted:
+		case <-time.After(2 * time.Second):
+			m.Close()
+			t.Fatalf("expected cross-origin TryUpgradeFromHydra16ToPhantomTLS to dial Phantom-TLS endpoint")
+		}
+
+		// Canceling manager stopCtx mid-upgrade must NOT poison phantomNegCache.
+		m.Close()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("TryUpgradeFromHydra16ToPhantomTLS did not exit promptly on m.Close()")
+		}
+		if m.isPhantomNegCached(m.currentNetFingerprint(), "ptls-nl-heise") {
+			t.Fatalf("TryUpgradeFromHydra16ToPhantomTLS must NOT poison phantomNegCache when m.stopCtx is canceled")
+		}
+	})
 }

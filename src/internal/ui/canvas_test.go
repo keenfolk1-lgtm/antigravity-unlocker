@@ -2,6 +2,8 @@ package ui
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -15,22 +17,27 @@ import (
 )
 
 type stubBackend struct {
-	mu           sync.Mutex
-	status       engine.StatusDTO
-	cfg          config.PublicConfigDTO
-	doms         config.DomainsDTO
-	report       diag.CausalReport
-	tgOpened     bool
-	setModeCalls int
-	lastSetMode  string
-	lastSetFull  bool
-	setModeBlock chan struct{}
-	refreshCalls int
-	refreshBlock chan struct{}
-	adviceCalls  int
-	adviceBlock  chan struct{}
-	advicePanic  bool
-	dismissedID  string
+	mu                 sync.Mutex
+	status             engine.StatusDTO
+	cfg                config.PublicConfigDTO
+	doms               config.DomainsDTO
+	report             diag.CausalReport
+	tgOpened           bool
+	setModeCalls       int
+	lastSetMode        string
+	lastSetFull        bool
+	setModeBlock       chan struct{}
+	refreshCalls       int
+	refreshBlock       chan struct{}
+	updateSettingsCalls int
+	updateSettingsErr  error
+	diagCalls          int
+	autoFixBlock       chan struct{}
+	adviceCalls        int
+	adviceBlock        chan struct{}
+	advicePanic        bool
+	adviceErr          error
+	dismissedID        string
 }
 
 func (s *stubBackend) GetStatus() engine.StatusDTO {
@@ -68,6 +75,10 @@ func (s *stubBackend) SetStickyRegion(r string) (engine.StatusDTO, error) {
 func (s *stubBackend) UpdateSettings(p config.SettingsPatch) (config.PublicConfigDTO, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.updateSettingsCalls++
+	if s.updateSettingsErr != nil {
+		return config.PublicConfigDTO{}, s.updateSettingsErr
+	}
 	if p.Theme != nil {
 		s.cfg.Theme = *p.Theme
 	}
@@ -97,12 +108,19 @@ func (s *stubBackend) OpenTelegramProxy() error {
 func (s *stubBackend) RunDiagnostics() (diag.CausalReport, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.diagCalls++
 	return s.report, nil
 }
 func (s *stubBackend) RunDiagnosticsForSymptom(_, _ string) (diag.CausalReport, error) {
 	return s.RunDiagnostics()
 }
 func (s *stubBackend) AutoFix() (diag.CausalReport, error) {
+	s.mu.Lock()
+	blk := s.autoFixBlock
+	s.mu.Unlock()
+	if blk != nil {
+		<-blk
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.report, nil
@@ -115,6 +133,7 @@ func (s *stubBackend) ExecuteAdviceAction(actionID string) (string, error) {
 	s.mu.Lock()
 	blk := s.adviceBlock
 	doPanic := s.advicePanic
+	aErr := s.adviceErr
 	s.adviceCalls++
 	s.mu.Unlock()
 	if blk != nil {
@@ -122,6 +141,9 @@ func (s *stubBackend) ExecuteAdviceAction(actionID string) (string, error) {
 	}
 	if doPanic {
 		panic("simulated-advice-panic")
+	}
+	if aErr != nil {
+		return "", aErr
 	}
 	return "ok:" + actionID, nil
 }
@@ -212,11 +234,16 @@ type stubHooks struct {
 	elevateErr        error
 	elevateBlock      chan struct{}
 	openedWinSettings string
+	trayTooltipCalls  int
 }
 
-func (h *stubHooks) RequestRender()             {}
-func (h *stubHooks) UpdateThemeMode(_ bool)     {}
-func (h *stubHooks) UpdateTrayTooltip(_ string) {}
+func (h *stubHooks) RequestRender()         {}
+func (h *stubHooks) UpdateThemeMode(_ bool) {}
+func (h *stubHooks) UpdateTrayTooltip(_ string) {
+	h.mu.Lock()
+	h.trayTooltipCalls++
+	h.mu.Unlock()
+}
 func (h *stubHooks) SyncTimer(_ bool)           {}
 func (h *stubHooks) OpenExternalURL(_ string)   {}
 func (h *stubHooks) CopyToClipboard(text string) error {
@@ -916,6 +943,23 @@ func TestDiagPanelBoundsAndToastClearance(t *testing.T) {
 			}
 		}
 	}
+
+	// Settings panel must also keep noteCard text and Quit button strictly <= 448 (above floating toast y=448..478).
+	ctrl.SetPanel("settings")
+	setTexts := ctrl.RenderLogicalFrame(canvas, 1.0)
+	for _, it := range setTexts {
+		if it.Rect.Y+it.Rect.H > 448 {
+			t.Fatalf("settings text %q intrudes into floating toast zone y=448..478: %+v", it.Text, it.Rect)
+		}
+	}
+	ctrl.mu.Lock()
+	setHits := append([]hitAction(nil), ctrl.hits...)
+	ctrl.mu.Unlock()
+	for _, h := range setHits {
+		if h.Rect.Y+h.Rect.H > 448 {
+			t.Fatalf("settings hit %q intrudes into floating toast zone y=448..478: %+v", h.ID, h.Rect)
+		}
+	}
 }
 
 func rectsOverlap(a, b rectF) bool {
@@ -930,20 +974,11 @@ func rectsOverlap(a, b rectF) bool {
 }
 
 func TestDPIScalingBoundsAndNoOverlapAllPanels(t *testing.T) {
-	scales := []float64{1.0, 1.25, 1.5}
+	scales := []float64{1.0, 1.25, 1.5, 2.0}
 	dark := DarkTheme()
 
 	for _, scale := range scales {
-		t.Run(strings.ReplaceAll(strings.TrimRight(strings.TrimRight(
-			func() string {
-				if scale == 1.0 {
-					return "1.0"
-				}
-				if scale == 1.25 {
-					return "1.25"
-				}
-				return "1.5"
-			}(), "0"), "."), ".", "_"), func(t *testing.T) {
+		t.Run(strings.ReplaceAll(fmt.Sprintf("%.2f", scale), ".", "_"), func(t *testing.T) {
 			b := &stubBackend{
 				status: engine.StatusDTO{
 					State:             "connected",
@@ -1102,11 +1137,32 @@ func TestDPIScalingBoundsAndNoOverlapAllPanels(t *testing.T) {
 			ctrl.mu.Unlock()
 			checkFrame("diag-autofix-steps", ctrl.RenderLogicalFrame(canvas, scale))
 
-			// 4. Domains & Settings
+			// 4. Domains & Settings (both auto and ip-bypass profiles, asserting <= 448 toast clearance)
 			ctrl.SetPanel("domains")
 			checkFrame("domains", ctrl.RenderLogicalFrame(canvas, scale))
-			ctrl.SetPanel("settings")
-			checkFrame("settings", ctrl.RenderLogicalFrame(canvas, scale))
+
+			for _, prof := range []string{"auto", "ip-bypass"} {
+				ctrl.mu.Lock()
+				ctrl.cfg.Profile = prof
+				ctrl.mu.Unlock()
+				ctrl.SetPanel("settings")
+				setItems := ctrl.RenderLogicalFrame(canvas, scale)
+				checkFrame("settings-"+prof, setItems)
+				maxAllowedY := 448.0*scale + 0.5
+				for _, it := range setItems {
+					if it.Rect.Y+it.Rect.H > maxAllowedY {
+						t.Fatalf("[settings-%s @ %.2f] text %q intrudes into toast zone (>%.1f): %+v", prof, scale, it.Text, maxAllowedY, it.Rect)
+					}
+				}
+				ctrl.mu.Lock()
+				for _, h := range ctrl.hits {
+					if h.Rect.Y+h.Rect.H > 448.01 {
+						ctrl.mu.Unlock()
+						t.Fatalf("[settings-%s @ %.2f] hit %q intrudes into toast zone (>448): %+v", prof, scale, h.ID, h.Rect)
+					}
+				}
+				ctrl.mu.Unlock()
+			}
 		})
 	}
 }
@@ -1451,4 +1507,290 @@ func TestV42UXPolishHeaderLabelsAndDiag(t *testing.T) {
 		}
 	}
 	ctrl.mu.Unlock()
+}
+
+func TestSettingsDPIProfileSwitcherReturnsToAuto(t *testing.T) {
+	b := &stubBackend{
+		status: engine.StatusDTO{State: "connected", Mode: "pac", ActiveTransport: "PWP-5/hydra-16", ActiveNode: "Hydra-16:NL-Edge-443", ActiveRegion: "NL"},
+		cfg: config.PublicConfigDTO{
+			Mode:    "pac",
+			Profile: "ip-bypass",
+			Theme:   "dark",
+		},
+	}
+	hooks := &stubHooks{}
+	ctrl := NewController(b, hooks)
+	canvas := NewCanvas(BaseWindowWidth, BaseWindowHeight)
+	ctrl.SetPanel("settings")
+	texts := ctrl.RenderLogicalFrame(canvas, 1.0)
+	if !hasTextContaining(texts, "Профиль обхода DPI") || !hasTextContaining(texts, "Резерв CF") {
+		t.Fatalf("expected DPI profile switcher in Settings panel")
+	}
+	if !hasTextContaining(texts, "Резерв Hydra-16 · верните «Авто»") {
+		t.Fatalf("expected shortened warn profHint when on ip-bypass")
+	}
+	// Active profile pill ("Резерв CF") must use fontBadge; inactive pills must use fontSmall.
+	for _, it := range texts {
+		if it.Text == "Резерв CF" && it.Font != fontBadge {
+			t.Fatalf("expected active profile button to use fontBadge, got %v", it.Font)
+		}
+		if it.Text == "Авто" && it.Font != fontSmall {
+			t.Fatalf("expected inactive Авто button to use fontSmall, got %v", it.Font)
+		}
+	}
+
+	var autoRect rectF
+	found := false
+	ctrl.mu.Lock()
+	for _, h := range ctrl.hits {
+		if h.ID == "prof-auto" {
+			autoRect = h.Rect
+			found = true
+			break
+		}
+	}
+	ctrl.mu.Unlock()
+	if !found {
+		t.Fatal("expected prof-auto hit target in Settings panel")
+	}
+	ctrl.HandleClick(autoRect.X+autoRect.W/2, autoRect.Y+autoRect.H/2)
+	ctrl.WaitBackground()
+
+	if got := b.GetConfig().Profile; got != "auto" {
+		t.Fatalf("expected clicking prof-auto in Settings to switch profile to auto, got %q", got)
+	}
+	hooks.mu.Lock()
+	trayCalls := hooks.trayTooltipCalls
+	hooks.mu.Unlock()
+	if trayCalls == 0 {
+		t.Fatal("expected SetProfile to call UpdateTrayTooltip")
+	}
+	textsAfter := ctrl.RenderLogicalFrame(canvas, 1.0)
+	if !hasTextContaining(textsAfter, "Авто (Phantom-TLS) · оптимально") {
+		t.Fatalf("expected optimal profHint after switching to auto")
+	}
+
+	// When still degraded on Hydra-16 after switching to "auto", clicking "auto" MUST NOT short-circuit (allows retry).
+	b.mu.Lock()
+	beforeRetryCalls := b.updateSettingsCalls
+	b.mu.Unlock()
+	ctrl.SetProfile("auto")
+	ctrl.WaitBackground()
+	b.mu.Lock()
+	afterRetryCalls := b.updateSettingsCalls
+	b.status.ActiveTransport = "PWP-5/phantom-tls"
+	b.mu.Unlock()
+	if afterRetryCalls != beforeRetryCalls+1 {
+		t.Fatalf("expected SetProfile(auto) while activeTransport is still hydra-16 to retry (%d -> %d)", beforeRetryCalls, afterRetryCalls)
+	}
+
+	// Once healthy on Phantom-TLS and already on "auto", repeat SetProfile("auto") short-circuits with info toast.
+	ctrl.Refresh()
+	b.mu.Lock()
+	beforeCalls := b.updateSettingsCalls
+	b.mu.Unlock()
+	ctrl.SetProfile("auto")
+	ctrl.WaitBackground()
+	b.mu.Lock()
+	afterCalls := b.updateSettingsCalls
+	b.mu.Unlock()
+	if afterCalls != beforeCalls {
+		t.Fatalf("expected repeat SetProfile(auto) while connected on Phantom-TLS to short-circuit (%d -> %d)", beforeCalls, afterCalls)
+	}
+}
+
+func TestSetProfileErrorNeverZeroesConfigAndBusyAutoFixBlocks(t *testing.T) {
+	t.Run("UpdateSettings error never zeroes c.cfg", func(t *testing.T) {
+		b := &stubBackend{
+			status: engine.StatusDTO{State: "connected", Mode: "pac"},
+			cfg: config.PublicConfigDTO{
+				Mode:             "pac",
+				Profile:          "ip-bypass",
+				StickyRegion:     "NL",
+				ApplySystemProxy: true,
+				AlwaysTray:       true,
+				Theme:            "dark",
+			},
+			updateSettingsErr: errors.New("disk write failed"),
+		}
+		ctrl := NewController(b, &stubHooks{})
+		ctrl.SetProfile("auto")
+		ctrl.WaitBackground()
+
+		ctrl.mu.Lock()
+		gotCfg := ctrl.cfg
+		gotTone := ctrl.toastTone
+		ctrl.mu.Unlock()
+		if gotCfg.Profile != "ip-bypass" || !gotCfg.AlwaysTray || !gotCfg.ApplySystemProxy || gotCfg.StickyRegion != "NL" {
+			t.Fatalf("SetProfile error zero-clobbered c.cfg: %+v", gotCfg)
+		}
+		if gotTone != "err" {
+			t.Fatalf("expected error toast tone on UpdateSettings error, got %q", gotTone)
+		}
+	})
+
+	t.Run("SetProfile allows retry after failed reconnect even when config saved auto", func(t *testing.T) {
+		b := &stubBackend{
+			status: engine.StatusDTO{State: "connected", Mode: "pac", ActiveTransport: "PWP-5/phantom-tls"},
+			cfg:    config.PublicConfigDTO{Mode: "pac", Profile: "auto", Theme: "dark"},
+			updateSettingsErr: errors.New("transient dial timeout"),
+		}
+		ctrl := NewController(b, &stubHooks{})
+		// Force previous error state by failing first switch from ip-bypass -> auto while store holds auto.
+		ctrl.mu.Lock()
+		ctrl.cfg.Profile = "ip-bypass"
+		ctrl.mu.Unlock()
+		ctrl.SetProfile("auto")
+		ctrl.WaitBackground()
+
+		// Now c.cfg.Profile is "auto" (reloaded from backend) and previous switch failed; retry MUST NOT short-circuit.
+		b.mu.Lock()
+		b.updateSettingsErr = nil
+		beforeRetry := b.updateSettingsCalls
+		b.mu.Unlock()
+
+		ctrl.SetProfile("auto")
+		ctrl.WaitBackground()
+
+		b.mu.Lock()
+		afterRetry := b.updateSettingsCalls
+		b.mu.Unlock()
+		if afterRetry != beforeRetry+1 {
+			t.Fatalf("expected SetProfile(auto) retry after previous failure to invoke UpdateSettings (%d -> %d)", beforeRetry, afterRetry)
+		}
+	})
+
+	t.Run("busyAutoFix blocks SetProfile and TriggerAutoFix acquires busyLifecycle", func(t *testing.T) {
+		blk := make(chan struct{})
+		b := &stubBackend{
+			status:       engine.StatusDTO{State: "connected", Mode: "pac"},
+			cfg:          config.PublicConfigDTO{Mode: "pac", Profile: "ip-bypass", Theme: "dark"},
+			autoFixBlock: blk,
+		}
+		ctrl := NewController(b, &stubHooks{})
+
+		// Direct busyAutoFix flag blocks SetProfile cleanly.
+		ctrl.mu.Lock()
+		ctrl.busyAutoFix = true
+		ctrl.mu.Unlock()
+		ctrl.SetProfile("auto")
+		ctrl.WaitBackground()
+		b.mu.Lock()
+		callsBlockedFlag := b.updateSettingsCalls
+		b.mu.Unlock()
+		if callsBlockedFlag != 0 {
+			t.Fatalf("expected busyAutoFix=true to block SetProfile, got %d UpdateSettings calls", callsBlockedFlag)
+		}
+
+		// Live running TriggerAutoFix blocks SetProfile via mutual exclusion.
+		ctrl.mu.Lock()
+		ctrl.busyAutoFix = false
+		ctrl.mu.Unlock()
+		ctrl.TriggerAutoFix()
+		ctrl.SetProfile("auto")
+		close(blk)
+		ctrl.WaitBackground()
+
+		b.mu.Lock()
+		callsDuringAutoFix := b.updateSettingsCalls
+		b.mu.Unlock()
+		if callsDuringAutoFix != 0 {
+			t.Fatalf("expected running TriggerAutoFix to block concurrent SetProfile, got %d calls", callsDuringAutoFix)
+		}
+	})
+}
+
+func TestTriggerAdviceActionRefreshesDiagOnProfileAndRegionSwitch(t *testing.T) {
+	b := &stubBackend{
+		status: engine.StatusDTO{State: "connected", Mode: "pac"},
+		cfg:    config.PublicConfigDTO{Mode: "pac", Profile: "ip-bypass", Theme: "dark"},
+		report: diag.CausalReport{
+			RootCauseID: "OK_HEALTHY",
+			Severity:    "ok",
+			Headline:    "Все ключевые узлы работают штатно",
+		},
+	}
+	ctrl := NewController(b, &stubHooks{})
+	stale := diag.CausalReport{
+		RootCauseID: "CAUSE_TSPU_16KB",
+		Severity:    "warn",
+		Headline:    "Сбой через резервный профиль Hydra-16",
+		Actions: []diag.AdviceCard{
+			{ID: "profile_auto", Severity: "warn", Title: "Вернуть «Авто»", ButtonLabel: "Режим «Авто»", Action: "set_auto_profile"},
+		},
+	}
+	ctrl.diagReport = &stale
+	ctrl.SetPanel("diag")
+
+	b.mu.Lock()
+	beforeDiag := b.diagCalls
+	b.mu.Unlock()
+
+	ctrl.TriggerAdviceAction("set_auto_profile")
+	ctrl.WaitBackground()
+
+	b.mu.Lock()
+	afterDiag := b.diagCalls
+	b.mu.Unlock()
+	if afterDiag != beforeDiag+1 {
+		t.Fatalf("expected set_auto_profile on diag panel to re-run diagnostics (%d -> %d)", beforeDiag, afterDiag)
+	}
+	ctrl.mu.Lock()
+	gotRep := ctrl.diagReport
+	ctrl.mu.Unlock()
+	if gotRep == nil || gotRep.RootCauseID != "OK_HEALTHY" {
+		t.Fatalf("expected stale diag report to refresh to OK_HEALTHY, got %+v", gotRep)
+	}
+
+	// If set_auto_profile saves "auto" to disk but reconnect returns an error, stale ip-bypass diagReport must still be cleared.
+	b.mu.Lock()
+	b.cfg.Profile = "auto"
+	b.adviceErr = errors.New("reconnect timeout")
+	b.mu.Unlock()
+	ctrl.mu.Lock()
+	ctrl.diagReport = &stale
+	ctrl.mu.Unlock()
+
+	ctrl.TriggerAdviceAction("set_auto_profile")
+	ctrl.WaitBackground()
+
+	ctrl.mu.Lock()
+	clearedRep := ctrl.diagReport
+	ctrl.mu.Unlock()
+	if clearedRep != nil {
+		t.Fatalf("expected stale diagReport to clear when set_auto_profile saved auto before reconnect error, got %+v", clearedRep)
+	}
+}
+
+func TestProfileLabelAndShortTransportLabelConsistency(t *testing.T) {
+	if got := profileLabel("stealth"); got != "Анти-16КБ" {
+		t.Fatalf("profileLabel(stealth) = %q, want Анти-16КБ", got)
+	}
+	if got := profileLabel("ip-bypass"); got != "Резерв CF" {
+		t.Fatalf("profileLabel(ip-bypass) = %q, want Резерв CF", got)
+	}
+	if got := profileLabel("auto"); got != "Авто" {
+		t.Fatalf("profileLabel(auto) = %q, want Авто", got)
+	}
+
+	cases := []struct {
+		name      string
+		transport string
+		node      string
+		profile   string
+		want      string
+	}{
+		{"direct NL-Edge-443 fallback under ip-bypass must not say CF", "PWP-5/hydra-16", "Hydra-16:NL-Edge-443", "ip-bypass", "Hydra-16"},
+		{"CF WS node under ip-bypass says CF", "PWP-5/hydra-16", "Hydra-16:Cloudflare-CDN-WS", "ip-bypass", "CF"},
+		{"Phantom-TLS active overrides stale profile", "PWP-5/phantom-tls", "Phantom-TLS:ptls-nl-heise", "ip-bypass", "Phantom-TLS"},
+		{"disconnected falls back to cfgProfile stealth", "", "", "stealth", "Анти-16КБ"},
+		{"disconnected falls back to cfgProfile ip-bypass", "", "", "ip-bypass", "CF"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := shortTransportLabel(tc.transport, tc.node, tc.profile); got != tc.want {
+				t.Fatalf("shortTransportLabel(%q, %q, %q) = %q, want %q", tc.transport, tc.node, tc.profile, got, tc.want)
+			}
+		})
+	}
 }

@@ -237,8 +237,9 @@ type Controller struct {
 	busyRefresh       bool
 	busyDiag          bool
 	busySite          bool
-	busySave          bool
-	busyDomains       bool
+	busySave             bool
+	busyDomains          bool
+	lastProfileSwitchErr bool
 	prevRX            int64
 	prevTX            int64
 	prevSampleAt      time.Time
@@ -553,7 +554,7 @@ func (c *Controller) setToast(msg, tone string) {
 // ToggleConnect starts or stops the tunnel asynchronously.
 func (c *Controller) ToggleConnect() {
 	c.mu.Lock()
-	if c.busyConnect || c.busyLifecycle {
+	if c.busyConnect || c.busyLifecycle || c.busyAutoFix {
 		c.mu.Unlock()
 		return
 	}
@@ -649,7 +650,7 @@ func (c *Controller) ToggleTheme() {
 // SelectRegion changes Sticky Region asynchronously.
 func (c *Controller) SelectRegion(code string) {
 	c.mu.Lock()
-	if c.busyLifecycle {
+	if c.busyLifecycle || c.busyAutoFix {
 		c.mu.Unlock()
 		return
 	}
@@ -681,32 +682,54 @@ func (c *Controller) SelectRegion(code string) {
 
 // SetProfile updates the PWP-5 transport profile ("auto" | "stealth" | "ip-bypass") with live reconnect.
 func (c *Controller) SetProfile(profile string) {
+	prof := strings.ToLower(strings.TrimSpace(profile))
+	if prof == "" {
+		prof = "auto"
+	}
 	c.mu.Lock()
-	if c.busyLifecycle {
+	if c.busyLifecycle || c.busyAutoFix {
 		c.mu.Unlock()
+		return
+	}
+	curProf := strings.ToLower(strings.TrimSpace(c.cfg.Profile))
+	if curProf == "" {
+		curProf = "auto"
+	}
+	transportDegradedForAuto := prof == "auto" && (strings.Contains(strings.ToLower(c.status.ActiveTransport), "hydra") ||
+		strings.Contains(strings.ToLower(c.status.ActiveTransport), "cf") ||
+		c.status.PrismState == "heal" || c.status.PrismState == "warn")
+	if strings.EqualFold(curProf, prof) && c.status.State == "connected" && !c.lastProfileSwitchErr && !transportDegradedForAuto {
+		c.mu.Unlock()
+		c.setToast("Профиль «"+profileLabel(prof)+"» уже активен", "info")
 		return
 	}
 	c.busyLifecycle = true
 	c.mu.Unlock()
-	c.setToast("Профиль PWP-5: "+profileLabel(profile)+"…", "info")
+	c.setToast("Профиль PWP-5: "+profileLabel(prof)+"…", "info")
 	c.goRun("SetProfile", func() {
 		defer func() {
 			c.mu.Lock()
 			c.busyLifecycle = false
 			c.mu.Unlock()
 		}()
-		pub, err := c.backend.UpdateSettings(config.SettingsPatch{Profile: &profile})
+		pub, err := c.backend.UpdateSettings(config.SettingsPatch{Profile: &prof})
 		st := c.backend.GetStatus()
+		if err != nil {
+			// Guard against zero-clobbering c.cfg when UpdateSettings returns an error; reload persisted config.
+			pub = c.backend.GetConfig()
+		}
 		c.mu.Lock()
 		c.cfg = pub
 		c.status = st
+		c.lastProfileSwitchErr = (err != nil)
 		c.mu.Unlock()
 		if err != nil {
 			c.setToast("Ошибка профиля: "+err.Error(), "err")
 		} else {
-			c.setToast("Профиль: "+profileLabel(profile), "ok")
+			c.setToast("Профиль: "+profileLabel(prof), "ok")
 		}
 		if c.hooks != nil {
+			c.hooks.UpdateTrayTooltip(c.TrayTooltip())
 			c.hooks.RequestRender()
 		}
 	})
@@ -716,7 +739,7 @@ func (c *Controller) SetProfile(profile string) {
 // When switching to TUN without Administrator rights, it requests UAC elevation via HostHooks.
 func (c *Controller) SetMode(mode string, fullTUN bool) {
 	c.mu.Lock()
-	if c.busyMode || c.busyLifecycle {
+	if c.busyMode || c.busyLifecycle || c.busyAutoFix {
 		c.mu.Unlock()
 		return
 	}
@@ -899,7 +922,7 @@ func (c *Controller) TriggerDiagnostics() {
 // TriggerAutoFix runs Closed-Loop AutoFix with live step streaming and refreshes the diagnostic report.
 func (c *Controller) TriggerAutoFix() {
 	c.mu.Lock()
-	if c.busyDiag || c.busyAutoFix {
+	if c.busyDiag || c.busyAutoFix || c.busyLifecycle {
 		c.mu.Unlock()
 		return
 	}
@@ -909,6 +932,7 @@ func (c *Controller) TriggerAutoFix() {
 	}
 	c.busyDiag = true
 	c.busyAutoFix = true
+	c.busyLifecycle = true
 	c.autoFixSteps = nil
 	c.lastAutoFixFailed = false
 	c.diagStatusMsg = "Применяю пошаговое восстановление маршрута…"
@@ -920,6 +944,7 @@ func (c *Controller) TriggerAutoFix() {
 			c.mu.Lock()
 			c.busyDiag = false
 			c.busyAutoFix = false
+			c.busyLifecycle = false
 			c.mu.Unlock()
 		}()
 		out, err := c.backend.AutoFixForSymptom(sym, "", func(step diag.FixStepResult) {
@@ -954,6 +979,9 @@ func (c *Controller) TriggerAutoFix() {
 			c.diagStatusMsg = "Ошибка автопочинки: " + err.Error()
 		}
 		c.mu.Unlock()
+		if c.hooks != nil {
+			c.hooks.UpdateTrayTooltip(c.TrayTooltip())
+		}
 		if err != nil {
 			c.setToast("Ошибка автопочинки: "+err.Error(), "err")
 			return
@@ -994,6 +1022,7 @@ func (c *Controller) TriggerAdviceAction(action string) {
 	}
 	isAddDomain := strings.HasPrefix(act, "add_domain:")
 	isNonMutatingOS := act == "open_telegram" || act == "open_hosts_dir" || act == "reveal_exe"
+	isProfileOrRegion := act == "set_auto_profile" || act == "set_stealth" || act == "set_ip_bypass" || strings.HasPrefix(act, "switch_region:")
 
 	if isAddDomain {
 		c.mu.Lock()
@@ -1005,7 +1034,7 @@ func (c *Controller) TriggerAdviceAction(action string) {
 		c.mu.Unlock()
 	} else if !isNonMutatingOS {
 		c.mu.Lock()
-		if c.busyLifecycle {
+		if c.busyLifecycle || c.busyAutoFix {
 			c.mu.Unlock()
 			return
 		}
@@ -1014,16 +1043,19 @@ func (c *Controller) TriggerAdviceAction(action string) {
 	}
 
 	c.goRun("AdviceAction", func() {
+		lifecycleHeld := !isAddDomain && !isNonMutatingOS
 		if isAddDomain {
 			defer func() {
 				c.mu.Lock()
 				c.busyDomains = false
 				c.mu.Unlock()
 			}()
-		} else if !isNonMutatingOS {
+		} else if lifecycleHeld {
 			defer func() {
 				c.mu.Lock()
-				c.busyLifecycle = false
+				if lifecycleHeld {
+					c.busyLifecycle = false
+				}
 				c.mu.Unlock()
 			}()
 		}
@@ -1041,10 +1073,35 @@ func (c *Controller) TriggerAdviceAction(action string) {
 		st := c.backend.GetStatus()
 		cfg := c.backend.GetConfig()
 		doms := c.backend.GetDomains()
+		var rerunDiag bool
+		var sym string
 		c.mu.Lock()
 		c.status = st
 		c.cfg = cfg
 		c.domains = doms
+		if isProfileOrRegion {
+			c.lastProfileSwitchErr = (err != nil)
+		}
+		if isProfileOrRegion && c.activePanel == "diag" && !c.busyDiag && !c.busyAutoFix {
+			if err == nil {
+				rerunDiag = true
+				c.busyDiag = true
+				c.diagReport = nil
+				c.diagStatusMsg = "Обновляю диагностику после переключения…"
+				sym = strings.TrimSpace(c.diagSymptom)
+				if sym == "" {
+					sym = "full"
+				}
+				if lifecycleHeld {
+					c.busyLifecycle = false
+					lifecycleHeld = false
+				}
+			} else if act == "set_auto_profile" && strings.EqualFold(cfg.Profile, "auto") {
+				// Config already persisted "auto" even though live reconnect failed; clear stale backup-profile report.
+				c.diagReport = nil
+				c.diagStatusMsg = "Профиль «Авто» сохранён, но переподключение не удалось — повторите проверку."
+			}
+		}
 		c.mu.Unlock()
 		if err != nil {
 			c.setToast("Ошибка действия: "+err.Error(), "err")
@@ -1055,6 +1112,29 @@ func (c *Controller) TriggerAdviceAction(action string) {
 			c.hooks.UpdateTrayTooltip(c.TrayTooltip())
 			c.hooks.SyncTimer(c.ShouldRunTimer())
 			c.hooks.RequestRender()
+		}
+		if rerunDiag {
+			defer func() {
+				c.mu.Lock()
+				c.busyDiag = false
+				c.mu.Unlock()
+			}()
+			rep, dErr := c.backend.RunDiagnosticsForSymptom(sym, "")
+			st2 := c.backend.GetStatus()
+			c.mu.Lock()
+			c.status = st2
+			if dErr == nil {
+				repCopy := rep
+				c.diagReport = &repCopy
+				c.diagStatusMsg = fmt.Sprintf("Проверено в %s: %s", time.Now().Format("15:04:05"), rep.Headline)
+			} else {
+				c.diagStatusMsg = "Ошибка проверки: " + dErr.Error()
+			}
+			c.mu.Unlock()
+			if c.hooks != nil {
+				c.hooks.UpdateTrayTooltip(c.TrayTooltip())
+				c.hooks.RequestRender()
+			}
 		}
 	})
 }
@@ -1573,7 +1653,7 @@ func (c *Controller) drawPrismChamberContent(
 
 	// Bottom-left context badge
 	regCode := extractRegionCode(st.ActiveRegion, cfg.StickyRegion)
-	profTxt := shortTransportLabel(st.ActiveTransport, cfg.Profile)
+	profTxt := shortTransportLabel(st.ActiveTransport, st.ActiveNode, cfg.Profile)
 	badgeTxt := "Готов · Smart PAC"
 	if strings.EqualFold(cfg.Mode, "tun") {
 		if !st.IsElevated {
@@ -2171,9 +2251,9 @@ func shortRegionLabel(code string) string {
 func profileLabel(p string) string {
 	switch strings.ToLower(strings.TrimSpace(p)) {
 	case "stealth":
-		return "Скрытность"
+		return "Анти-16КБ"
 	case "ip-bypass":
-		return "Обход IP"
+		return "Резерв CF"
 	default:
 		return "Авто"
 	}
@@ -2227,20 +2307,30 @@ func conciseRegionLabel(activeRegion, stickyRegion string, isConnected bool) str
 	return shortRegionLabel(stickyRegion)
 }
 
-func shortTransportLabel(activeTransport, cfgProfile string) string {
-	switch strings.ToLower(strings.TrimSpace(cfgProfile)) {
-	case "stealth":
-		return "Анти-16КБ"
-	case "ip-bypass":
-		return "CF"
-	}
+func shortTransportLabel(activeTransport, activeNode, cfgProfile string) string {
 	low := strings.ToLower(strings.TrimSpace(activeTransport))
+	nodeLow := strings.ToLower(strings.TrimSpace(activeNode))
+	isCF := low == "cf" || nodeLow == "cf" ||
+		strings.Contains(low, "cloudflare") || strings.Contains(low, " cf") || strings.Contains(low, "/cf") ||
+		strings.Contains(nodeLow, "cloudflare") || strings.Contains(nodeLow, "-ws") ||
+		strings.Contains(nodeLow, "ws.") || strings.Contains(nodeLow, "cf-") || strings.Contains(nodeLow, "-cf")
 	switch {
 	case strings.Contains(low, "phantom"):
 		return "Phantom-TLS"
 	case strings.Contains(low, "hydra"):
+		if isCF {
+			return "CF"
+		}
 		return "Hydra-16"
-	case strings.Contains(low, "cf") || strings.Contains(low, "cloudflare"):
+	case isCF:
+		return "CF"
+	case strings.Contains(low, "mux"):
+		return "PWP-5"
+	}
+	switch strings.ToLower(strings.TrimSpace(cfgProfile)) {
+	case "stealth":
+		return "Анти-16КБ"
+	case "ip-bypass":
 		return "CF"
 	default:
 		return "PWP-5"

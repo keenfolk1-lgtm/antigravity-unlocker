@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -380,5 +382,269 @@ func TestAppSiteSymptomAutoPicksNonRuBlockedDomainFromRadar(t *testing.T) {
 	repExplicit, err := app.RunDiagnosticsForSymptom("site", "https://claude.ai/chat")
 	if err != nil || len(repExplicit.Services) == 0 || repExplicit.Services[0].Host != "claude.ai" {
 		t.Fatalf("expected explicit claude.ai, got err=%v services=%+v", err, repExplicit.Services)
+	}
+}
+
+func TestStoreOneTimeV422ProfileMigrationAndPostMigrationPersistence(t *testing.T) {
+	cases := []struct {
+		name            string
+		initialJSON     string
+		wantAfterLoad   string
+		wantFlagOnDisk  bool
+		skipExplicitSet bool
+	}{
+		{
+			name:           "v421 ip-bypass auto-migrates once to auto",
+			initialJSON:    `{"mode":"pac","profile":"ip-bypass","sticky_region":"NL"}`,
+			wantAfterLoad:  "auto",
+			wantFlagOnDisk: true,
+		},
+		{
+			name:           "v421 stealth auto-migrates once to auto",
+			initialJSON:    `{"mode":"pac","profile":"stealth","sticky_region":"auto"}`,
+			wantAfterLoad:  "auto",
+			wantFlagOnDisk: true,
+		},
+		{
+			name:            "already migrated ip-bypass stays ip-bypass on reload",
+			initialJSON:     `{"mode":"pac","profile":"ip-bypass","profile_auto_migrated_v422":true}`,
+			wantAfterLoad:   "ip-bypass",
+			wantFlagOnDisk:  true,
+			skipExplicitSet: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfgPath := filepath.Join(t.TempDir(), "config.json")
+			if err := os.WriteFile(cfgPath, []byte(tc.initialJSON), 0o600); err != nil {
+				t.Fatalf("write legacy config: %v", err)
+			}
+
+			store, err := config.NewStore(cfgPath)
+			if err != nil {
+				t.Fatalf("NewStore: %v", err)
+			}
+			snap := store.Snapshot()
+			if snap.Profile != tc.wantAfterLoad {
+				t.Fatalf("after Load() profile = %q, want %q", snap.Profile, tc.wantAfterLoad)
+			}
+			if !snap.ProfileAutoMigratedV422 {
+				t.Fatalf("expected ProfileAutoMigratedV422=true after Load()")
+			}
+
+			// Verify persisted JSON on disk has migrated flag & profile.
+			rawDisk, err := os.ReadFile(cfgPath)
+			if err != nil {
+				t.Fatalf("read config after load: %v", err)
+			}
+			var persisted config.AppConfig
+			if err := json.Unmarshal(rawDisk, &persisted); err != nil {
+				t.Fatalf("unmarshal persisted config: %v", err)
+			}
+			if persisted.Profile != tc.wantAfterLoad || persisted.ProfileAutoMigratedV422 != tc.wantFlagOnDisk {
+				t.Fatalf("persisted config = {Profile:%q, Migrated:%v}, want {%q, %v}",
+					persisted.Profile, persisted.ProfileAutoMigratedV422, tc.wantAfterLoad, tc.wantFlagOnDisk)
+			}
+
+			if tc.skipExplicitSet {
+				return
+			}
+
+			// Subsequent explicit user choice of "ip-bypass" in Settings must persist across restarts.
+			explicit := "ip-bypass"
+			if _, err := store.UpdateSettings(config.SettingsPatch{Profile: &explicit}); err != nil {
+				t.Fatalf("UpdateSettings(ip-bypass): %v", err)
+			}
+			reloaded, err := config.NewStore(cfgPath)
+			if err != nil {
+				t.Fatalf("reload NewStore: %v", err)
+			}
+			if got := reloaded.Snapshot().Profile; got != "ip-bypass" {
+				t.Fatalf("post-migration explicit ip-bypass was overwritten on reload: got %q", got)
+			}
+			if !reloaded.Snapshot().ProfileAutoMigratedV422 {
+				t.Fatalf("expected ProfileAutoMigratedV422=true to persist after UpdateSettings")
+			}
+		})
+	}
+}
+
+func TestAppUpdateSettingsAutoPurgesNegCacheAndPropagatesError(t *testing.T) {
+	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "1")
+
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	app, err := NewApp(cfgPath)
+	if err != nil {
+		t.Fatalf("NewApp: %v", err)
+	}
+	defer func() { _, _ = app.Disconnect() }()
+
+	// Move to ip-bypass first.
+	ipBypass := "ip-bypass"
+	if _, err := app.UpdateSettings(config.SettingsPatch{Profile: &ipBypass}); err != nil {
+		t.Fatalf("initial ip-bypass UpdateSettings: %v", err)
+	}
+
+	var callOrder []string
+	app.clearNegCachesHook = func() {
+		callOrder = append(callOrder, "clear_neg_cache")
+	}
+	reconnectErr := errors.New("dial phantom failed")
+	app.reconnectProfileHook = func(_ context.Context, profile string) error {
+		callOrder = append(callOrder, "reconnect:"+profile)
+		return reconnectErr
+	}
+
+	autoProf := "auto"
+	pub, uErr := app.UpdateSettings(config.SettingsPatch{Profile: &autoProf})
+	if !errors.Is(uErr, reconnectErr) {
+		t.Fatalf("expected ReconnectForProfile error to be returned (not swallowed), got err=%v", uErr)
+	}
+	if pub.Profile != "auto" || app.GetConfig().Profile != "auto" {
+		t.Fatalf("expected config saved as auto even on reconnect error, got pub=%q store=%q", pub.Profile, app.GetConfig().Profile)
+	}
+	if len(callOrder) != 2 || callOrder[0] != "clear_neg_cache" || callOrder[1] != "reconnect:auto" {
+		t.Fatalf("expected clear_neg_cache BEFORE reconnect:auto, got %v", callOrder)
+	}
+
+	// ExecuteAdviceAction("set_auto_profile") must follow the same error-propagating path.
+	if _, actErr := app.ExecuteAdviceAction("set_auto_profile"); !errors.Is(actErr, reconnectErr) {
+		t.Fatalf("expected ExecuteAdviceAction(set_auto_profile) to surface reconnect error, got %v", actErr)
+	}
+
+	// Switching to stealth must NOT purge negative caches.
+	callOrder = nil
+	app.reconnectProfileHook = func(_ context.Context, profile string) error {
+		callOrder = append(callOrder, "reconnect:"+profile)
+		return nil
+	}
+	stealth := "stealth"
+	if _, err := app.UpdateSettings(config.SettingsPatch{Profile: &stealth}); err != nil {
+		t.Fatalf("UpdateSettings(stealth): %v", err)
+	}
+	if len(callOrder) != 1 || callOrder[0] != "reconnect:stealth" {
+		t.Fatalf("expected stealth switch without negative cache purge, got %v", callOrder)
+	}
+}
+
+func TestAppRunDiagnosticsForSymptomPropagatesProfileAndDiagMatrixAndVersion(t *testing.T) {
+	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "1")
+
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	rawCfg, _ := json.Marshal(map[string]any{
+		"mode":                     "pac",
+		"pac_port":                 0,
+		"http_proxy_port":          0,
+		"socks_port":               0,
+		"apply_system_proxy":       false,
+		"profile":                  "ip-bypass",
+		"profile_auto_migrated_v422": true,
+	})
+	if err := os.WriteFile(cfgPath, rawCfg, 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	app, err := NewApp(cfgPath)
+	if err != nil {
+		t.Fatalf("NewApp: %v", err)
+	}
+	defer func() { _, _ = app.Disconnect() }()
+
+	if _, err := app.Connect(); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+
+	// 1. CF_ONLY_16KB while on ip-bypass must propagate into CausalReport and emit priority set_auto_profile card.
+	app.diagMatrixHook = func(context.Context) core.DiagMatrixReport {
+		return core.DiagMatrixReport{Classification: "CF_ONLY_16KB"}
+	}
+	repCF, err := app.RunDiagnosticsForSymptom("full", "")
+	if err != nil {
+		t.Fatalf("RunDiagnosticsForSymptom(CF_ONLY_16KB): %v", err)
+	}
+	if repCF.DiagMatrixClass != "CF_ONLY_16KB" {
+		t.Fatalf("expected DiagMatrixClass=CF_ONLY_16KB, got %q", repCF.DiagMatrixClass)
+	}
+	if repCF.SystemInfo["profile"] != "ip-bypass" {
+		t.Fatalf("expected SystemInfo[profile]=ip-bypass, got %q", repCF.SystemInfo["profile"])
+	}
+	if repCF.RootCauseID != "CAUSE_TSPU_16KB" || repCF.Severity != "warn" {
+		t.Fatalf("expected CAUSE_TSPU_16KB warn on ip-bypass+CF_ONLY_16KB, got %s (%s)", repCF.RootCauseID, repCF.Severity)
+	}
+	if len(repCF.Actions) == 0 || repCF.Actions[0].Action != "set_auto_profile" {
+		t.Fatalf("expected set_auto_profile at index 0, got %+v", repCF.Actions)
+	}
+
+	// 2. FOREIGN_ASN_16KB while on ip-bypass must NOT advise switching back to auto.
+	app.diagMatrixHook = func(context.Context) core.DiagMatrixReport {
+		return core.DiagMatrixReport{Classification: "FOREIGN_ASN_16KB"}
+	}
+	repASN, err := app.RunDiagnosticsForSymptom("full", "")
+	if err != nil {
+		t.Fatalf("RunDiagnosticsForSymptom(FOREIGN_ASN_16KB): %v", err)
+	}
+	if repASN.DiagMatrixClass != "FOREIGN_ASN_16KB" {
+		t.Fatalf("expected DiagMatrixClass=FOREIGN_ASN_16KB, got %q", repASN.DiagMatrixClass)
+	}
+	for _, act := range repASN.Actions {
+		if act.Action == "set_auto_profile" {
+			t.Fatalf("must NOT advise set_auto_profile under FOREIGN_ASN_16KB, got %+v", repASN.Actions)
+		}
+	}
+
+	// 3. Support passport reports bumped AppVersion v4.2.2.
+	passport := app.BuildSupportPassport(repCF, nil)
+	if !strings.Contains(passport, "v4.2.2") {
+		t.Fatalf("expected Support Passport to contain v4.2.2, got:\n%s", passport)
+	}
+}
+
+func TestAppAutoFixEndToEndEscapesIPBypassOnCFOnly16KB(t *testing.T) {
+	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "1")
+
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	rawCfg, _ := json.Marshal(map[string]any{
+		"mode":                       "pac",
+		"pac_port":                   0,
+		"http_proxy_port":            0,
+		"socks_port":                 0,
+		"apply_system_proxy":         false,
+		"profile":                    "ip-bypass",
+		"profile_auto_migrated_v422": true,
+	})
+	if err := os.WriteFile(cfgPath, rawCfg, 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	app, err := NewApp(cfgPath)
+	if err != nil {
+		t.Fatalf("NewApp: %v", err)
+	}
+	defer func() { _, _ = app.Disconnect() }()
+
+	if _, err := app.Connect(); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	app.diagMatrixHook = func(context.Context) core.DiagMatrixReport {
+		return core.DiagMatrixReport{Classification: "CF_ONLY_16KB"}
+	}
+
+	out, err := app.AutoFixForSymptom("full", "", nil)
+	if err != nil {
+		t.Fatalf("AutoFixForSymptom: %v", err)
+	}
+	if !out.Fixed || out.RolledBack {
+		t.Fatalf("expected end-to-end AutoFix to rescue stuck ip-bypass on CF_ONLY_16KB, got fixed=%v rolledBack=%v final=%+v steps=%+v",
+			out.Fixed, out.RolledBack, out.FinalReport, out.Steps)
+	}
+	if got := app.GetConfig().Profile; got != "auto" {
+		t.Fatalf("expected persisted config profile=auto after AutoFix rescue, got %q", got)
+	}
+	if got := app.manager.EffectiveProfile(); got != "auto" {
+		t.Fatalf("expected manager.EffectiveProfile()=auto after AutoFix rescue, got %q", got)
+	}
+	if out.FinalReport.RootCauseID != "OK_HEALTHY" {
+		t.Fatalf("expected FinalReport.RootCauseID=OK_HEALTHY, got %q", out.FinalReport.RootCauseID)
 	}
 }

@@ -193,7 +193,7 @@ func (c *Controller) renderDiagPanel(
 					cBrd = th.WarnBorder
 				}
 				canvas.DrawCard(px(cr.X), px(cr.Y), px(cr.W), px(cr.H), px(8), px(1), th.Surface, cBrd)
-				addText(card.Title, rectF{cr.X + 12, cr.Y + 8, cr.W - 24, 18}, th.Ink, fontBodyBold, alignLeft, true)
+				addText(card.Title, rectF{cr.X + 12, cr.Y + 7, cr.W - 24, 20}, th.Ink, fontBodyBold, alignLeft, true)
 				textW := cr.W - 24
 				if strings.TrimSpace(card.ButtonLabel) != "" && strings.TrimSpace(card.Action) != "" {
 					textW = cr.W - 116
@@ -568,11 +568,11 @@ func (c *Controller) renderSettingsPanel(
 			modeTxt = "Весь ПК (TUN · не запущен)"
 		}
 	}
-	noteCard := rectF{pad, 366, leftW, 96}
+	noteCard := rectF{pad, 366, leftW, 80}
 	canvas.DrawCard(px(noteCard.X), px(noteCard.Y), px(noteCard.W), px(noteCard.H), px(10), px(1), th.StatusCardBg, th.Border)
-	addText("Быстрое переключение", rectF{noteCard.X + 14, noteCard.Y + 12, noteCard.W - 28, 18}, th.Ink, fontBodyBold, alignLeft, true)
-	addText(fmt.Sprintf("Сейчас активен режим: %s", modeTxt), rectF{noteCard.X + 14, noteCard.Y + 36, noteCard.W - 28, 18}, th.Muted, fontSmall, alignLeft, true)
-	addText("Режим трафика и страна выхода переключаются на главном экране. Обход DPI подбирается автоматически.", rectF{noteCard.X + 14, noteCard.Y + 56, noteCard.W - 28, 32}, th.Faint, fontSmall, alignLeft, false)
+	addText("Быстрое переключение", rectF{noteCard.X + 14, noteCard.Y + 6, noteCard.W - 28, 19}, th.Ink, fontBodyBold, alignLeft, true)
+	addText(fmt.Sprintf("Сейчас активен режим: %s", modeTxt), rectF{noteCard.X + 14, noteCard.Y + 26, noteCard.W - 28, 16}, th.Muted, fontSmall, alignLeft, true)
+	addText("Режим трафика и страна выхода переключаются на главном экране. Профиль DPI (Авто / Анти-16КБ / CF) — справа.", rectF{noteCard.X + 14, noteCard.Y + 43, noteCard.W - 28, 34}, th.Faint, fontSmall, alignLeft, false)
 
 	// --- Right Column: Theme, Local Ports & Quit ---
 	addText("Оформление и программа", rectF{rightX, 62, rightW, 18}, th.Muted, fontSmall, alignLeft, true)
@@ -607,12 +607,12 @@ func (c *Controller) renderSettingsPanel(
 	if socksAddr == "" {
 		socksAddr = fmt.Sprintf("127.0.0.1:%d", config.DefaultSOCKSPort)
 	}
-	infoCard := rectF{rightX, 156, rightW, 134}
+	infoCard := rectF{rightX, 156, rightW, 122}
 	canvas.DrawCard(px(infoCard.X), px(infoCard.Y), px(infoCard.W), px(infoCard.H), px(10), px(1), th.StatusCardBg, th.Border)
-	addText("Локальные адреса и сборка", rectF{rightX + 14, 168, rightW - 28, 18}, th.Ink, fontBodyBold, alignLeft, true)
-	addText("HTTP / PAC: "+httpAddr, rectF{rightX + 14, 192, rightW - 28, 18}, th.Muted, fontSmall, alignLeft, true)
-	addText("SOCKS5 (TG): "+socksAddr, rectF{rightX + 14, 212, rightW - 28, 18}, th.Muted, fontSmall, alignLeft, true)
-	addText(fmt.Sprintf("Манифест PTM3: v%d · Win32 Go", st.ManifestVersion), rectF{rightX + 14, 234, rightW - 28, 18}, th.Faint, fontSmall, alignLeft, true)
+	addText("Локальные адреса и сборка", rectF{rightX + 14, 166, rightW - 28, 18}, th.Ink, fontBodyBold, alignLeft, true)
+	addText("HTTP / PAC: "+httpAddr, rectF{rightX + 14, 188, rightW - 28, 16}, th.Muted, fontSmall, alignLeft, true)
+	addText("SOCKS5 (TG): "+socksAddr, rectF{rightX + 14, 206, rightW - 28, 16}, th.Muted, fontSmall, alignLeft, true)
+	addText(fmt.Sprintf("Манифест PTM3: v%d · Win32 Go", st.ManifestVersion), rectF{rightX + 14, 226, rightW - 28, 16}, th.Faint, fontSmall, alignLeft, true)
 	tunLine, tunLineCol := "Права: пользователь (UAC для TUN)", th.Faint
 	if st.TUNActive {
 		tunLine, tunLineCol = fmt.Sprintf("TUN UP · TCP:%d · IP:%d", st.TUNTCPFlows, st.TUNFakeIPs), th.Ok
@@ -621,17 +621,57 @@ func (c *Controller) renderSettingsPanel(
 	} else if st.IsElevated {
 		tunLine, tunLineCol = "Права: Администратор (TUN готов)", th.Muted
 	}
-	addText(tunLine, rectF{rightX + 14, 256, rightW - 28, 18}, tunLineCol, fontSmall, alignLeft, true)
+	addText(tunLine, rectF{rightX + 14, 246, rightW - 28, 18}, tunLineCol, fontSmall, alignLeft, true)
 
-	// Explicit Full Exit Button (y=420, h=42)
-	quitR := rectF{rightX, 420, rightW, 42}
+	// DPI Transport Profile Switcher (y=288, h=102; strictly above toast clearance <= 448)
+	activeProf := strings.ToLower(strings.TrimSpace(cfg.Profile))
+	if activeProf == "" {
+		activeProf = "auto"
+	}
+	profCard := rectF{rightX, 288, rightW, 102}
+	canvas.DrawCard(px(profCard.X), px(profCard.Y), px(profCard.W), px(profCard.H), px(10), px(1), th.StatusCardBg, th.Border)
+	addText("Профиль обхода DPI", rectF{rightX + 14, 298, rightW - 28, 18}, th.Ink, fontBodyBold, alignLeft, true)
+	profHint, profHintCol := "Авто (Phantom-TLS) · оптимально", th.Faint
+	if activeProf == "ip-bypass" || activeProf == "stealth" {
+		profHint, profHintCol = "Резерв Hydra-16 · верните «Авто»", th.Warn
+	}
+	addText(profHint, rectF{rightX + 14, 318, rightW - 28, 16}, profHintCol, fontSmall, alignLeft, true)
+
+	profOpts := []struct {
+		id    string
+		code  string
+		label string
+	}{
+		{"prof-auto", "auto", "Авто"},
+		{"prof-stealth", "stealth", "Анти-16КБ"},
+		{"prof-cf", "ip-bypass", "Резерв CF"},
+	}
+	const profGap = 6.0
+	profBtnW := (rightW - 24 - 2*profGap) / 3.0
+	for i, po := range profOpts {
+		bx := rightX + 12 + float64(i)*(profBtnW+profGap)
+		br := rectF{bx, 342, profBtnW, 38}
+		bFill, bBrd, bInk, bFont := th.Surface, th.Border, th.Muted, fontSmall
+		if activeProf == po.code {
+			bFill, bBrd, bInk, bFont = th.Well, th.Ink, th.Ink, fontBadge
+		} else if hoverID == po.id {
+			bFill, bBrd, bInk = th.SurfaceHover, th.BorderStrong, th.Ink
+		}
+		canvas.DrawCard(px(br.X), px(br.Y), px(br.W), px(br.H), px(8), px(1), bFill, bBrd)
+		addText(po.label, rectF{br.X + 4, br.Y + 10, br.W - 8, 18}, bInk, bFont, alignCenter, true)
+		code := po.code
+		addHit(po.id, br, func() { c.SetProfile(code) })
+	}
+
+	// Explicit Full Exit Button (y=402, h=40 -> bottom 442 <= 448 toast clearance)
+	quitR := rectF{rightX, 402, rightW, 40}
 	qFill, qBrd, qInk := th.Surface, th.Border, th.Ink
 	if hoverID == "set-quit" {
 		qFill, qBrd, qInk = th.ErrSoft, th.ErrBorder, th.Err
 	}
 	canvas.DrawCard(px(quitR.X), px(quitR.Y), px(quitR.W), px(quitR.H), px(8), px(1), qFill, qBrd)
-	DrawIcon(canvas, "exit", px(quitR.X+38), px(quitR.Y+14), px(14), qInk)
-	addText("Выйти из PixelTunnel", rectF{quitR.X + 58, quitR.Y + 11, quitR.W - 66, 20}, qInk, fontBodyBold, alignLeft, true)
+	DrawIcon(canvas, "exit", px(quitR.X+38), px(quitR.Y+13), px(14), qInk)
+	addText("Выйти из PixelTunnel", rectF{quitR.X + 58, quitR.Y + 10, quitR.W - 66, 20}, qInk, fontBodyBold, alignLeft, true)
 	addHit("set-quit", quitR, func() {
 		if c.hooks != nil {
 			c.hooks.QuitApp()

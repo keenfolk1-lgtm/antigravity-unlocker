@@ -534,10 +534,11 @@ type MuxManager struct {
 	connectGen       atomic.Uint64
 
 	// Optional hook to customize dialing in unit tests without live network.
-	dialNodeOverride          func(ctx context.Context, node NodeConfig, forcePWP3 bool) (*ClientMuxSession, string, error)
-	pwp5FallbackOverride      func(ctx context.Context, role, targetHost string, targetPort int, initialData []byte) (net.Conn, string, error)
-	wsAntiFreezeProbeOverride func(*ClientMuxSession) error
-	wsFallbackIPsOverride     []string
+	dialNodeOverride           func(ctx context.Context, node NodeConfig, forcePWP3 bool) (*ClientMuxSession, string, error)
+	pwp5FallbackOverride       func(ctx context.Context, role, targetHost string, targetPort int, initialData []byte) (net.Conn, string, error)
+	wsAntiFreezeProbeOverride  func(*ClientMuxSession) error
+	directMux36KBProbeOverride func(ctx context.Context, address, sni, utlsProfile, edgeSecret, uuid, hwid string, dpiProfile DPIProfile, enableSplit bool, pins []string, requirePin bool, rootCAs *x509.CertPool, insecure bool, dialControl func(network, address string, c syscall.RawConn) error) error
+	wsFallbackIPsOverride      []string
 	wsVerifiedIPs             map[string]wsCleanEndpoint
 	cf16KBClamped             map[string]time.Time
 
@@ -575,8 +576,9 @@ type MuxManager struct {
 	pwp5BulkOriginHost   string
 	pwp5BulkMigrating    atomic.Bool
 	pwp5BulkLastUsedNano atomic.Int64
-	pwp5StreamPingGrace  time.Duration
-	pwp5UpgradeRunning   atomic.Bool
+	pwp5StreamPingGrace    time.Duration
+	pwp5UpgradeRunning     atomic.Bool
+	pwp5LastUpgradeTryNano atomic.Int64
 	drainingPWP5         []*PWP5Session
 	retiredBytesUp       atomic.Uint64
 	retiredBytesDown     atomic.Uint64
@@ -3209,6 +3211,20 @@ func shouldClosePrimaryAfterPingFailure(sess *ClientMuxSession, activeRxGrace ti
 	return sess.TimeSinceLastRx() >= activeRxGrace
 }
 
+func (m *MuxManager) shouldTryAutoPhantomUpgrade() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	cfg := m.cfg
+	m.mu.Unlock()
+	if cfg == nil || !hasPhantomTLSConfigured(cfg) {
+		return false
+	}
+	profile := strings.ToLower(strings.TrimSpace(cfg.TransportProfile))
+	return profile == "" || profile == "auto"
+}
+
 func (m *MuxManager) checkPWP5SessionWatchdog(sess *PWP5Session, role string, isBulk bool, now time.Time) {
 	if m == nil || sess == nil || sess.Closed() || sess.IsDraining() {
 		return
@@ -3217,6 +3233,7 @@ func (m *MuxManager) checkPWP5SessionWatchdog(sess *PWP5Session, role string, is
 	activeStreams := sess.ActiveStreamCount()
 	queuedFrames, _, _ := sess.QueueStats()
 	if activeStreams == 0 && queuedFrames == 0 {
+		sess.hydraCongestTicks.Store(0)
 		// Keep idle stream carriers (Phantom-TLS / DirectMux) alive across ISP/NAT 30-45m idle timeouts.
 		if sess.IsReliableStream() && !lastRx.IsZero() && now.Sub(lastRx) >= 40*time.Second {
 			_ = sess.SendPing()
@@ -3235,8 +3252,29 @@ func (m *MuxManager) checkPWP5SessionWatchdog(sess *PWP5Session, role string, is
 	unackedAge := sess.OldestUnackedAge(now)
 	gapAge := sess.OutOfOrderGapAge(now)
 	if unackedAge > stallThresh || gapAge > stallThresh {
+		sess.hydraCongestTicks.Store(0)
 		go m.migratePWP5SessionForSlot(sess, nil, role, isBulk, fmt.Errorf("proactive stall watchdog: unacked=%v gap=%v thresh=%v", unackedAge.Round(time.Second), gapAge.Round(time.Second), stallThresh.Round(time.Second)))
 		return
+	}
+	// Detect sustained Hydra-16 congestion collapse (e.g. activeStreams > 0 with unackedAge >= 2s
+	// across 3 consecutive 10s ticks = 30s) even when background frames keep lastRx fresh.
+	if sess.ActiveCarrierName() == "hydra-16" && activeStreams > 0 && unackedAge >= 2*time.Second {
+		if sess.hydraCongestTicks.Add(1) >= 3 {
+			sess.hydraCongestTicks.Store(0)
+			if !isBulk && m.shouldTryAutoPhantomUpgrade() {
+				go func(s *PWP5Session) {
+					m.TryUpgradeFromHydra16ToPhantomTLS()
+					if !s.Closed() && !s.IsDraining() && s.ActiveCarrierName() == "hydra-16" {
+						m.migratePWP5SessionForSlot(s, nil, role, isBulk, fmt.Errorf("sustained hydra-16 congestion: streams=%d unacked=%v", activeStreams, unackedAge.Round(time.Millisecond)))
+					}
+				}(sess)
+			} else {
+				go m.migratePWP5SessionForSlot(sess, nil, role, isBulk, fmt.Errorf("sustained hydra-16 congestion: streams=%d unacked=%v", activeStreams, unackedAge.Round(time.Millisecond)))
+			}
+			return
+		}
+	} else {
+		sess.hydraCongestTicks.Store(0)
 	}
 	// Run active Ping + lastRx liveness verification for ALL carriers (both Phantom-TLS AND Hydra-16),
 	// catching silent blackholes, one-way channels, and txLoop/scheduler backpressure stalls.
@@ -3302,6 +3340,15 @@ func (m *MuxManager) standbyMaintenanceLoop() {
 			if aiSess != nil || bulkSess != nil {
 				now := time.Now()
 				m.checkPWP5SessionWatchdog(aiSess, "ai", false, now)
+				// Periodically attempt to self-heal active Hydra-16 sessions back to Phantom-TLS in "auto" profile
+				// (throttled to once every 2 minutes) so users recover once phantomNegCacheTTL expires.
+				if aiSess != nil && !aiSess.Closed() && !aiSess.IsDraining() && aiSess.ActiveCarrierName() == "hydra-16" && m.shouldTryAutoPhantomUpgrade() {
+					nowNs := now.UnixNano()
+					lastTry := m.pwp5LastUpgradeTryNano.Load()
+					if (lastTry == 0 || nowNs-lastTry >= int64(2*time.Minute)) && m.pwp5LastUpgradeTryNano.CompareAndSwap(lastTry, nowNs) {
+						go m.TryUpgradeFromHydra16ToPhantomTLS()
+					}
+				}
 				if bulkSess != nil {
 					if bulkSess.ActiveStreamCount() > 0 {
 						m.pwp5BulkLastUsedNano.Store(now.UnixNano())

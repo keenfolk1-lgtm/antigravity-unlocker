@@ -772,6 +772,12 @@ func (re *pwp5Reliability) AckState() (ackBase uint64, sackMask uint64, hadPendi
 	return re.rxContiguous, re.computeSackMaskLocked(), had
 }
 
+func (re *pwp5Reliability) PeekAckState() (ackBase uint64, sackMask uint64, hadPendingAck bool) {
+	re.mu.Lock()
+	defer re.mu.Unlock()
+	return re.rxContiguous, re.computeSackMaskLocked(), re.rxDirtyAck
+}
+
 func (re *pwp5Reliability) PendingAckAge(now time.Time) (age time.Duration, hasGap bool, dirty bool) {
 	re.mu.Lock()
 	defer re.mu.Unlock()
@@ -1638,6 +1644,7 @@ type PWP5Session struct {
 	rxBytes               atomic.Uint64
 	rttNanos              atomic.Int64
 	pingWatchdogActive    atomic.Bool
+	hydraCongestTicks     atomic.Int32
 }
 
 func NewPWP5Session(parentCtx context.Context, initialCarrier PWP5Carrier, cfg PWP5SessionConfig) *PWP5Session {
@@ -1846,6 +1853,7 @@ func (s *PWP5Session) SwitchCarrierWithPeerAck(newCarrier PWP5Carrier, peerAckBa
 	gen := s.carrierGen
 	s.carrier = newCarrier
 	s.carrierAttachedNano.Store(time.Now().UnixNano())
+	s.hydraCongestTicks.Store(0)
 	s.wg.Add(1)
 	s.carrierMu.Unlock()
 
@@ -2089,9 +2097,13 @@ func (s *PWP5Session) maintenanceLoop() {
 					txBusy = true
 				}
 				if !txBusy {
-					due := s.reliability.CollectDueRetransmissionsLimited(now, 4)
-					for _, f := range due {
-						_, _ = s.scheduler.tryEnqueueNonBlocking(ClassifyPWP5Frame(f, true, false), f)
+					_, qBytes, _ := s.scheduler.Stats()
+					headroom := min(12288, s.cfg.MaxQueueBytes/2)
+					if qBytes+headroom <= s.cfg.MaxQueueBytes {
+						due := s.reliability.CollectDueRetransmissionsLimited(now, 4)
+						for _, f := range due {
+							_, _ = s.scheduler.tryEnqueueNonBlocking(ClassifyPWP5Frame(f, true, false), f)
+						}
 					}
 				}
 				if !s.cfg.IsServer && !s.draining.Load() {
@@ -2295,7 +2307,7 @@ func (s *PWP5Session) OpenStream(ctx context.Context, targetAddr string, initial
 		return nil, ErrPWP5PayloadTooLarge
 	}
 
-	if err := s.reliability.WaitReplaySpace(ctx, nil, time.Time{}, PWP5FrameHeaderSize+len(synPayload)); err != nil {
+	if err := s.reliability.WaitReplaySpace(ctx, s.ctx.Done(), time.Time{}, PWP5FrameHeaderSize+len(synPayload)); err != nil {
 		return nil, err
 	}
 
@@ -2310,12 +2322,13 @@ func (s *PWP5Session) OpenStream(ctx context.Context, targetAddr string, initial
 	s.streams[id] = st
 	s.streamsMu.Unlock()
 
-	if err := s.enqueueFrame(PWP5Frame{
+	synFrame := PWP5Frame{
 		Type:     PWP5FrameSyn,
 		StreamID: id,
 		Payload:  synPayload,
 		PadLen:   24,
-	}, st.IsAI(), false); err != nil {
+	}
+	if err := s.scheduler.enqueueWith(ctx, s.ctx.Done(), time.Time{}, ClassifyPWP5Frame(synFrame, st.IsAI(), false), synFrame); err != nil {
 		s.removeStream(id)
 		return nil, err
 	}

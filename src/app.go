@@ -22,6 +22,11 @@ type App struct {
 	ctx     context.Context
 	store   *config.Store
 	manager *engine.Manager
+
+	// Optional unexported hooks for deterministic offline unit tests.
+	clearNegCachesHook   func()
+	reconnectProfileHook func(ctx context.Context, profile string) error
+	diagMatrixHook       func(ctx context.Context) core.DiagMatrixReport
 }
 
 // NewApp creates an isolated App instance with its own config store and engine manager.
@@ -89,15 +94,6 @@ func (a *App) SetMode(mode string, fullTUN bool) (engine.StatusDTO, error) {
 	return a.manager.Status(), nil
 }
 
-// SetProfile updates the PWP-5 transport profile ("auto", "stealth", "ip-bypass").
-func (a *App) SetProfile(profile string) (engine.StatusDTO, error) {
-	if _, err := a.store.SetProfile(profile); err != nil {
-		return a.manager.Status(), err
-	}
-	_ = a.manager.ReconnectForProfile(a.workCtx(), profile)
-	return a.manager.Status(), nil
-}
-
 // SetStickyRegion pins exit country ("auto", "SE", "NL", "AT") for AI & OAuth continuity and switches live sessions.
 func (a *App) SetStickyRegion(region string) (engine.StatusDTO, error) {
 	if _, err := a.store.SetStickyRegion(region); err != nil {
@@ -137,23 +133,42 @@ func (a *App) GetConfig() config.PublicConfigDTO {
 // UpdateSettings updates UI theme, transport profile, fail-closed policy, or system proxy setting.
 func (a *App) UpdateSettings(patch config.SettingsPatch) (config.PublicConfigDTO, error) {
 	pub, err := a.store.UpdateSettings(patch)
-	if patchErr := err; patchErr == nil {
-		if patch.Autostart != nil {
-			if exePath, exeErr := os.Executable(); exeErr == nil {
-				_ = core.SetWindowsAutostart(*patch.Autostart, exePath)
-			}
-		}
-		if patch.Profile != nil {
-			a.manager.ClearLiveOverrides(true, false)
-			_ = a.manager.ReconnectForProfile(a.workCtx(), *patch.Profile)
-		} else if patch.StickyRegion != nil {
-			a.manager.ClearLiveOverrides(false, true)
-			_ = a.manager.SwitchRegion(a.workCtx(), *patch.StickyRegion, false)
-		} else {
-			a.manager.ApplyLiveSettings()
+	if err != nil {
+		return pub, err
+	}
+	if patch.Autostart != nil {
+		if exePath, exeErr := os.Executable(); exeErr == nil {
+			_ = core.SetWindowsAutostart(*patch.Autostart, exePath)
 		}
 	}
-	return pub, err
+	if patch.Profile != nil {
+		prof := pub.Profile
+		a.manager.ClearLiveOverrides(true, false)
+		if prof == "auto" {
+			if a.clearNegCachesHook != nil {
+				a.clearNegCachesHook()
+			} else {
+				a.manager.ClearNegativeCachesForNetFP()
+			}
+		}
+		var rErr error
+		if a.reconnectProfileHook != nil {
+			rErr = a.reconnectProfileHook(a.workCtx(), prof)
+		} else {
+			rErr = a.manager.ReconnectForProfile(a.workCtx(), prof)
+		}
+		if rErr != nil {
+			return pub, fmt.Errorf("переключение профиля %s: %w", prof, rErr)
+		}
+	} else if patch.StickyRegion != nil {
+		a.manager.ClearLiveOverrides(false, true)
+		if rErr := a.manager.SwitchRegion(a.workCtx(), *patch.StickyRegion, false); rErr != nil {
+			return pub, fmt.Errorf("переключение региона %s: %w", *patch.StickyRegion, rErr)
+		}
+	} else {
+		a.manager.ApplyLiveSettings()
+	}
+	return pub, nil
 }
 
 // GetDomains returns user custom domains and built-in counts.
@@ -245,6 +260,19 @@ func (a *App) RunDiagnosticsForSymptom(symptom, customHost string) (diag.CausalR
 			availRegs = append(availRegs, r.Code)
 		}
 	}
+	var diagMatrixFn func(context.Context) string
+	if st.State != "disconnected" {
+		if a.diagMatrixHook != nil {
+			hook := a.diagMatrixHook
+			diagMatrixFn = func(dmCtx context.Context) string {
+				return hook(dmCtx).Classification
+			}
+		} else if !a.manager.IsSandbox() && os.Getenv("PIXEL_TEST_LOCAL_SANDBOX") != "1" {
+			diagMatrixFn = func(dmCtx context.Context) string {
+				return a.manager.RunDiagMatrix(dmCtx).Classification
+			}
+		}
+	}
 	rep := diag.RunSymptomProbes(a.workCtx(), symptom, resolvedHost, diag.ProbeInputs{
 		Symptom:             symptom,
 		CustomHost:          resolvedHost,
@@ -257,6 +285,7 @@ func (a *App) RunDiagnosticsForSymptom(symptom, customHost string) (diag.CausalR
 		AvailableRegions:    availRegs,
 		ApplySystemProxy:    cfg.ApplySystemProxy,
 		Mode:                st.Mode,
+		Profile:             a.manager.EffectiveProfile(),
 		ExternalDesyncTool:  st.ExternalDesyncTool,
 		SystemAutoConfigURL: autoURL,
 		ProxyEnable:         proxyEnable,
@@ -268,6 +297,7 @@ func (a *App) RunDiagnosticsForSymptom(symptom, customHost string) (diag.CausalR
 		IsElevated:          st.IsElevated,
 		ClockOffsetSec:      a.manager.ClockOffsetSec(),
 		Clamped16KB:         a.manager.Clamped16KB(),
+		DiagMatrixFn:        diagMatrixFn,
 		DPIStrategy:         snap.Carrier,
 		CustomDomains:       cfg.CustomDomains,
 		BypassHosts:         a.manager.BypassHosts(),
@@ -537,7 +567,7 @@ func (a *App) BuildSupportPassport(rep diag.CausalReport, fix *diag.AutoFixOutco
 		cancel()
 	}
 	return diag.BuildSupportPassport(rep, fix, diag.PassportEnv{
-		AppVersion:        "v4.2.1",
+		AppVersion:        "v4.2.2",
 		StickyRegion:      cfg.StickyRegion,
 		ActiveRegion:      st.ActiveRegion,
 		Profile:           cfg.Profile,

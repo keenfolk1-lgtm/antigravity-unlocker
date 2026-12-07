@@ -112,6 +112,11 @@ type fakeAutoFixOps struct {
 	curSymptom403    bool
 	hit403OnProfile  string
 	advisoryOnlyWarn bool
+	diagMatrixClass  string
+	fixOnReconnect   bool
+	reconnected      bool
+	triedProfiles    []string
+	negCacheCleared  int
 }
 
 func (f *fakeAutoFixOps) SnapshotState() (string, string, string, bool, bool, int, []string, string) {
@@ -124,12 +129,14 @@ func (f *fakeAutoFixOps) StartEngine(context.Context) error        { f.running =
 func (f *fakeAutoFixOps) ReclaimPrimaryPortIfFree(context.Context) error {
 	return nil
 }
-func (f *fakeAutoFixOps) ClearNegativeCaches() {}
+func (f *fakeAutoFixOps) ClearNegativeCaches() { f.negCacheCleared++ }
 func (f *fakeAutoFixOps) ReconnectSession(context.Context) error {
+	f.reconnected = true
 	return nil
 }
 func (f *fakeAutoFixOps) TrySwitchProfile(_ context.Context, profile string, commit bool) error {
 	f.switchProfCalls++
+	f.triedProfiles = append(f.triedProfiles, profile)
 	f.profile = profile
 	if commit {
 		f.committedProfile = profile
@@ -176,23 +183,27 @@ func (f *fakeAutoFixOps) RunCheck(_ context.Context, symptom string) CausalRepor
 		return CausalReport{RootCauseID: "CAUSE_ANTIGRAVITY_BLOCKED", Severity: "critical", Symptom: symptom}
 	}
 	if f.fixOnReapply && f.applySys && f.running {
-		return CausalReport{RootCauseID: "OK_HEALTHY", Severity: "ok", Symptom: symptom}
+		return CausalReport{RootCauseID: "OK_HEALTHY", Severity: "ok", Symptom: symptom, DiagMatrixClass: f.diagMatrixClass}
 	}
 	if f.fixOnProfile != "" && f.profile == f.fixOnProfile {
-		return CausalReport{RootCauseID: "OK_HEALTHY", Severity: "ok", Symptom: symptom}
+		return CausalReport{RootCauseID: "OK_HEALTHY", Severity: "ok", Symptom: symptom, DiagMatrixClass: f.diagMatrixClass}
+	}
+	if f.fixOnReconnect && f.reconnected {
+		return CausalReport{RootCauseID: "OK_HEALTHY", Severity: "ok", Symptom: symptom, DiagMatrixClass: f.diagMatrixClass}
 	}
 	if f.fixOnRegion != "" && strings.EqualFold(f.stickyRegion, f.fixOnRegion) {
-		return CausalReport{RootCauseID: "OK_HEALTHY", Severity: "ok", Symptom: symptom}
+		return CausalReport{RootCauseID: "OK_HEALTHY", Severity: "ok", Symptom: symptom, DiagMatrixClass: f.diagMatrixClass}
 	}
 	if f.curSymptom403 || (f.hit403OnProfile != "" && f.profile == f.hit403OnProfile) {
 		return CausalReport{
-			RootCauseID: "CAUSE_AI_GEOBLOCK_403",
-			Severity:    "critical",
-			Symptom:     symptom,
-			RootCauses:  []RootCause{{ID: "CAUSE_AI_GEOBLOCK_403", Severity: "critical"}},
+			RootCauseID:     "CAUSE_AI_GEOBLOCK_403",
+			Severity:        "critical",
+			Symptom:         symptom,
+			DiagMatrixClass: f.diagMatrixClass,
+			RootCauses:      []RootCause{{ID: "CAUSE_AI_GEOBLOCK_403", Severity: "critical"}},
 		}
 	}
-	return CausalReport{RootCauseID: "CAUSE_ANTIGRAVITY_BLOCKED", Severity: "critical", Symptom: symptom}
+	return CausalReport{RootCauseID: "CAUSE_ANTIGRAVITY_BLOCKED", Severity: "critical", Symptom: symptom, DiagMatrixClass: f.diagMatrixClass}
 }
 
 func TestAutoFixPlaybookOutcomes(t *testing.T) {
@@ -275,6 +286,49 @@ func TestAutoFixPlaybookOutcomes(t *testing.T) {
 	if !out8.Fixed || out8.RolledBack || ops8.committedProfile != "auto" {
 		t.Fatalf("expected AutoFix to escape stuck stealth profile back to auto, got fixed=%v rb=%v committed=%q",
 			out8.Fixed, out8.RolledBack, ops8.committedProfile)
+	}
+
+	// 9. Stuck "ip-bypass" user MUST test "auto" BEFORE Step 2 ReconnectSession can exit early on ip-bypass.
+	ops9 := &fakeAutoFixOps{
+		mode: "pac", profile: "ip-bypass", stickyRegion: "auto", applySys: true, running: true,
+		httpPort: 17890, diagMatrixClass: "CF_ONLY_16KB", fixOnReconnect: true, fixOnProfile: "auto",
+	}
+	out9 := RunAutoFixPlaybook(ctx, "full", ops9, nil)
+	if !out9.Fixed || out9.RolledBack || ops9.committedProfile != "auto" {
+		t.Fatalf("expected AutoFix to upgrade stuck ip-bypass to auto before reconnect exit, got fixed=%v rb=%v committed=%q",
+			out9.Fixed, out9.RolledBack, ops9.committedProfile)
+	}
+	if ops9.reconnected {
+		t.Fatalf("expected AutoFix to test auto first without running Step 2 reconnect on broken ip-bypass")
+	}
+	if ops9.negCacheCleared == 0 {
+		t.Fatalf("expected AutoFix to clear negative caches before trying auto")
+	}
+
+	// 10. Under FOREIGN_ASN_16KB while on "ip-bypass", AutoFix MUST NOT force "auto" first; Step 2 reconnect recovers ip-bypass.
+	ops10 := &fakeAutoFixOps{
+		mode: "pac", profile: "ip-bypass", stickyRegion: "auto", applySys: true, running: true,
+		httpPort: 17890, diagMatrixClass: "FOREIGN_ASN_16KB", fixOnReconnect: true, fixOnProfile: "auto",
+	}
+	out10 := RunAutoFixPlaybook(ctx, "full", ops10, nil)
+	if !out10.Fixed || out10.RolledBack || !ops10.reconnected || len(ops10.triedProfiles) != 0 {
+		t.Fatalf("expected FOREIGN_ASN_16KB to recover via Step 2 reconnect without trying auto, got fixed=%v rb=%v reconnected=%v tried=%v",
+			out10.Fixed, out10.RolledBack, ops10.reconnected, ops10.triedProfiles)
+	}
+
+	// 11. Step 3 escalation from "auto" under CF_ONLY_16KB MUST skip "ip-bypass" (Cloudflare is the clamped path).
+	ops11 := &fakeAutoFixOps{
+		mode: "pac", profile: "auto", stickyRegion: "NL", applySys: true, running: true,
+		httpPort: 17890, diagMatrixClass: "CF_ONLY_16KB",
+	}
+	out11 := RunAutoFixPlaybook(ctx, "full", ops11, nil)
+	if out11.Fixed || !out11.RolledBack {
+		t.Fatalf("expected exhausted escalation on CF_ONLY_16KB to roll back, got fixed=%v rb=%v", out11.Fixed, out11.RolledBack)
+	}
+	for _, tried := range ops11.triedProfiles {
+		if tried == "ip-bypass" {
+			t.Fatalf("Step 3 MUST skip ip-bypass when DiagMatrixClass==CF_ONLY_16KB, tried=%v", ops11.triedProfiles)
+		}
 	}
 }
 
@@ -408,5 +462,209 @@ func TestBuildSupportPassportRedactsAndBounds(t *testing.T) {
 		if !strings.Contains(txt, marker) {
 			t.Fatalf("expected marker %q in passport:\n%s", marker, txt)
 		}
+	}
+}
+
+func TestEvaluateCausalityHydra16ProfileSuggestsAuto(t *testing.T) {
+	tests := []struct {
+		name               string
+		snap               SignalSnapshot
+		wantRootCause      string
+		wantSeverity       string
+		wantAction         string
+		forbidActions      []string
+		wantMaxActionIndex int // >=0 checks action index <= wantMaxActionIndex
+		wantHeadline       string
+		checkExplMaxRunes  int
+		forbidDetailSubstr string
+	}{
+		{
+			name: "ip-bypass with TSPU16KBSuspected suggests auto",
+			snap: SignalSnapshot{
+				Symptom: "full", InternetReachable: true, PACReachable: true, PACPort: 17900,
+				EngineState: "connected", Profile: "ip-bypass", TSPU16KBSuspected: true,
+			},
+			wantRootCause:      "CAUSE_TSPU_16KB",
+			wantSeverity:       "warn",
+			wantAction:         "set_auto_profile",
+			forbidActions:      []string{"set_stealth"},
+			wantMaxActionIndex: 0,
+			wantHeadline:       "Сбой через резервный профиль Hydra-16",
+			checkExplMaxRunes:  125,
+		},
+		{
+			name: "stealth with TSPU16KBSuspected suggests auto",
+			snap: SignalSnapshot{
+				Symptom: "full", InternetReachable: true, PACReachable: true, PACPort: 17900,
+				EngineState: "connected", Profile: "stealth", TSPU16KBSuspected: true,
+			},
+			wantRootCause:      "CAUSE_TSPU_16KB",
+			wantSeverity:       "warn",
+			wantAction:         "set_auto_profile",
+			forbidActions:      []string{"set_stealth"},
+			wantMaxActionIndex: 0,
+			wantHeadline:       "Сбой через резервный профиль Hydra-16",
+			checkExplMaxRunes:  125,
+		},
+		{
+			name: "whitespace and uppercase ip-bypass normalization",
+			snap: SignalSnapshot{
+				Symptom: "full", InternetReachable: true, PACReachable: true, PACPort: 17900,
+				EngineState: "connected", Profile: "  IP-BYPASS ", DiagMatrixClass: "cf_only_16kb", AIReachable: true,
+			},
+			wantRootCause:      "CAUSE_TSPU_16KB",
+			wantSeverity:       "warn",
+			wantAction:         "set_auto_profile",
+			forbidActions:      []string{"set_stealth"},
+			wantMaxActionIndex: 0,
+			wantHeadline:       "Сбой через резервный профиль Hydra-16",
+			checkExplMaxRunes:  125,
+		},
+		{
+			name: "ip-bypass with CF_ONLY_16KB warns even when 4KB probes pass",
+			snap: SignalSnapshot{
+				Symptom: "full", InternetReachable: true, PACReachable: true, PACPort: 17900,
+				EngineState: "connected", Profile: "ip-bypass", AIReachable: true, DiagMatrixClass: "CF_ONLY_16KB",
+			},
+			wantRootCause:      "CAUSE_TSPU_16KB",
+			wantSeverity:       "warn",
+			wantAction:         "set_auto_profile",
+			wantMaxActionIndex: 0,
+			wantHeadline:       "Сбой через резервный профиль Hydra-16",
+			checkExplMaxRunes:  125,
+		},
+		{
+			name: "stealth with HEALTHY matrix advises returning to auto",
+			snap: SignalSnapshot{
+				Symptom: "full", InternetReachable: true, PACReachable: true, PACPort: 17900,
+				EngineState: "connected", Profile: "stealth", AIReachable: true, DiagMatrixClass: "HEALTHY",
+			},
+			wantRootCause:      "CAUSE_TSPU_16KB",
+			wantSeverity:       "warn",
+			wantAction:         "set_auto_profile",
+			wantMaxActionIndex: 0,
+			wantHeadline:       "Сбой через резервный профиль Hydra-16",
+			checkExplMaxRunes:  125,
+		},
+		{
+			name: "ip-bypass with FOREIGN_ASN_16KB must NOT advise auto",
+			snap: SignalSnapshot{
+				Symptom: "full", InternetReachable: true, PACReachable: true, PACPort: 17900,
+				EngineState: "connected", Profile: "ip-bypass", TSPU16KBSuspected: true, DiagMatrixClass: "FOREIGN_ASN_16KB",
+			},
+			wantRootCause:      "CAUSE_TSPU_16KB",
+			wantSeverity:       "warn",
+			wantAction:         "autofix",
+			forbidActions:      []string{"set_auto_profile", "set_stealth"},
+			wantMaxActionIndex: 1,
+			checkExplMaxRunes:  125,
+		},
+		{
+			name: "stealth with FOREIGN_ASN_16KB must NOT advise auto or stealth",
+			snap: SignalSnapshot{
+				Symptom: "full", InternetReachable: true, PACReachable: true, PACPort: 17900,
+				EngineState: "connected", Profile: "stealth", TSPU16KBSuspected: true, DiagMatrixClass: "FOREIGN_ASN_16KB",
+			},
+			wantRootCause:      "CAUSE_TSPU_16KB",
+			wantSeverity:       "warn",
+			wantAction:         "set_ip_bypass",
+			forbidActions:      []string{"set_auto_profile", "set_stealth"},
+			wantMaxActionIndex: 1,
+			checkExplMaxRunes:  125,
+		},
+		{
+			name: "auto profile with TSPU16KBSuspected suggests set_stealth with updated Settings copy",
+			snap: SignalSnapshot{
+				Symptom: "full", InternetReachable: true, PACReachable: true, PACPort: 17900,
+				EngineState: "connected", Profile: "auto", TSPU16KBSuspected: true,
+			},
+			wantRootCause:      "CAUSE_TSPU_16KB",
+			wantSeverity:       "warn",
+			wantAction:         "set_stealth",
+			forbidActions:      []string{"set_auto_profile"},
+			wantMaxActionIndex: 1,
+			forbidDetailSubstr: "На главном экране",
+		},
+		{
+			name: "empty profile defaults to auto and suggests set_stealth",
+			snap: SignalSnapshot{
+				Symptom: "full", InternetReachable: true, PACReachable: true, PACPort: 17900,
+				EngineState: "connected", Profile: "", TSPU16KBSuspected: true,
+			},
+			wantRootCause:      "CAUSE_TSPU_16KB",
+			wantSeverity:       "warn",
+			wantAction:         "set_stealth",
+			forbidActions:      []string{"set_auto_profile"},
+			wantMaxActionIndex: 1,
+			forbidDetailSubstr: "На главном экране",
+		},
+		{
+			name: "disconnected overrides ip-bypass CF_ONLY_16KB and emits CAUSE_IDLE",
+			snap: SignalSnapshot{
+				Symptom: "full", InternetReachable: true, EngineState: "disconnected",
+				Profile: "ip-bypass", TSPU16KBSuspected: true, DiagMatrixClass: "CF_ONLY_16KB",
+			},
+			wantRootCause:      "CAUSE_IDLE",
+			wantSeverity:       "ok",
+			wantAction:         "connect",
+			forbidActions:      []string{"set_auto_profile", "set_stealth"},
+			wantMaxActionIndex: 0,
+		},
+		{
+			name: "set_auto_profile card stays <= index 1 even with AV MITM + hosts + ForeignTUN + AntigravityFailed",
+			snap: SignalSnapshot{
+				Symptom: "full", InternetReachable: true, PACReachable: true, PACPort: 17900,
+				EngineState: "connected", Profile: "ip-bypass", TSPU16KBSuspected: true, DiagMatrixClass: "CF_ONLY_16KB",
+				ForeignTUNActive: true, ForeignTUNName: "WireGuard",
+				AVMitmIssuer:      "Kaspersky",
+				HostsAnomalies:    []string{"1.2.3.4 api.openai.com"},
+				AntigravityFailed: true,
+			},
+			wantAction:         "set_auto_profile",
+			wantMaxActionIndex: 1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rep := EvaluateCausality(tt.snap)
+			if tt.wantRootCause != "" && rep.RootCauseID != tt.wantRootCause {
+				t.Fatalf("RootCauseID = %q, want %q (causes=%+v)", rep.RootCauseID, tt.wantRootCause, rep.RootCauses)
+			}
+			if tt.wantSeverity != "" && rep.Severity != tt.wantSeverity {
+				t.Fatalf("Severity = %q, want %q", rep.Severity, tt.wantSeverity)
+			}
+			if tt.wantHeadline != "" && rep.Headline != tt.wantHeadline {
+				t.Fatalf("Headline = %q, want %q", rep.Headline, tt.wantHeadline)
+			}
+			if tt.checkExplMaxRunes > 0 {
+				if n := utf8.RuneCountInString(rep.Explanation); n > tt.checkExplMaxRunes {
+					t.Fatalf("Explanation too long (%d > %d runes): %q", n, tt.checkExplMaxRunes, rep.Explanation)
+				}
+			}
+			foundIdx := -1
+			for i, act := range rep.Actions {
+				if act.Action == tt.wantAction {
+					foundIdx = i
+				}
+				for _, f := range tt.forbidActions {
+					if act.Action == f {
+						t.Fatalf("unexpected forbidden action %q in %+v", f, rep.Actions)
+					}
+				}
+				if tt.forbidDetailSubstr != "" && strings.Contains(act.Detail, tt.forbidDetailSubstr) {
+					t.Fatalf("stale detail substring %q found in card %+v", tt.forbidDetailSubstr, act)
+				}
+			}
+			if tt.wantAction != "" {
+				if foundIdx < 0 {
+					t.Fatalf("expected action %q in %+v", tt.wantAction, rep.Actions)
+				}
+				if tt.wantMaxActionIndex >= 0 && foundIdx > tt.wantMaxActionIndex {
+					t.Fatalf("action %q landed at index %d (want <= %d so 2-card UI cap never hides it): %+v",
+						tt.wantAction, foundIdx, tt.wantMaxActionIndex, rep.Actions)
+				}
+			}
+		})
 	}
 }

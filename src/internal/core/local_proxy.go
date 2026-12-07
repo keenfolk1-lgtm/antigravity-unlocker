@@ -3006,8 +3006,11 @@ func (s *LocalProxyServer) relayBidirectionalWithErr(a, b net.Conn) (up int64, d
 		s.bytesUp.Add(n)
 		if copyErr != nil {
 			_ = b.SetReadDeadline(time.Now())
-		} else if cw, ok := b.(interface{ CloseWrite() error }); ok {
-			_ = cw.CloseWrite()
+		} else {
+			if cw, ok := b.(interface{ CloseWrite() error }); ok {
+				_ = cw.CloseWrite()
+			}
+			_ = b.SetReadDeadline(time.Now().Add(5 * time.Second))
 		}
 	}()
 	go func() {

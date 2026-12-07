@@ -46,10 +46,11 @@ type ServiceCheck struct {
 
 // CausalReport is the Diagnostics output across all 5 chain nodes, root causes, and actionable advice.
 type CausalReport struct {
-	RootCauseID string            `json:"root_cause_id"`
-	RootCauses  []RootCause       `json:"root_causes,omitempty"`
-	Symptom     string            `json:"symptom,omitempty"`
-	Severity    string            `json:"severity"` // "ok" | "warn" | "critical"
+	RootCauseID     string            `json:"root_cause_id"`
+	RootCauses      []RootCause       `json:"root_causes,omitempty"`
+	Symptom         string            `json:"symptom,omitempty"`
+	DiagMatrixClass string            `json:"diag_matrix_class,omitempty"`
+	Severity        string            `json:"severity"` // "ok" | "warn" | "critical"
 	Headline    string            `json:"headline"`
 	Explanation string            `json:"explanation"`
 	Actions     []AdviceCard      `json:"actions"`
@@ -80,6 +81,7 @@ type SignalSnapshot struct {
 	ClockOffsetSec        int64
 	TSPU16KBSuspected     bool
 	Clamped16KB           bool
+	DiagMatrixClass       string
 	DPIStrategy           string
 	AIReachable           bool
 	AILatencyMs           int64
@@ -89,6 +91,7 @@ type SignalSnapshot struct {
 	IneligibleTiers       int
 	ApplySystemProxy      bool
 	Mode                  string
+	Profile               string
 	ExternalDesyncTool    string
 	SystemAutoConfigURL   string
 	ProxyEnable           uint32
@@ -171,19 +174,26 @@ func EvaluateCausality(s SignalSnapshot) CausalReport {
 		tunAdapter = "PixelTunnel v4"
 	}
 
+	prof := strings.ToLower(strings.TrimSpace(s.Profile))
+	matrixClass := strings.ToUpper(strings.TrimSpace(s.DiagMatrixClass))
+
 	sysInfo := map[string]string{
-		"pac_registry":    pacReg,
-		"ag_ls_proxy":     agEnv,
-		"ports":           portsStr,
-		"mode":            modeStr,
-		"external_desync": desync,
-		"is_elevated":     fmt.Sprintf("%v", s.IsElevated),
-		"tun_active":      fmt.Sprintf("%v", s.TUNActive),
-		"tun_adapter":     tunAdapter,
-		"clock_skew_sec":  fmt.Sprintf("%d", s.ClockOffsetSec),
-		"clamped_16kb":    fmt.Sprintf("%v", s.Clamped16KB),
-		"ipv6_leak":       fmt.Sprintf("%v", s.IPv6LeakDetected),
+		"pac_registry":     pacReg,
+		"ag_ls_proxy":      agEnv,
+		"ports":            portsStr,
+		"mode":             modeStr,
+		"profile":          nonEmptyStr(prof, "auto"),
+		"external_desync":  desync,
+		"is_elevated":      fmt.Sprintf("%v", s.IsElevated),
+		"tun_active":       fmt.Sprintf("%v", s.TUNActive),
+		"tun_adapter":      tunAdapter,
+		"clock_skew_sec":   fmt.Sprintf("%d", s.ClockOffsetSec),
+		"clamped_16kb":     fmt.Sprintf("%v", s.Clamped16KB),
+		"ipv6_leak":        fmt.Sprintf("%v", s.IPv6LeakDetected),
 		"ineligible_tiers": fmt.Sprintf("%d", s.IneligibleTiers),
+	}
+	if matrixClass != "" {
+		sysInfo["diag_matrix_class"] = matrixClass
 	}
 	if s.Port17890Owner != "" {
 		sysInfo["port_17890_owner"] = s.Port17890Owner
@@ -213,13 +223,14 @@ func EvaluateCausality(s SignalSnapshot) CausalReport {
 	}
 
 	rep := CausalReport{
-		Symptom:     s.Symptom,
-		Severity:    "ok",
-		Actions:     []AdviceCard{},
-		Nodes:       nodes,
-		Services:    append([]ServiceCheck(nil), s.Services...),
-		SystemInfo:  sysInfo,
-		GeneratedAt: time.Now().Format("2006-01-02 15:04:05"),
+		Symptom:         s.Symptom,
+		DiagMatrixClass: matrixClass,
+		Severity:        "ok",
+		Actions:         []AdviceCard{},
+		Nodes:           nodes,
+		Services:        append([]ServiceCheck(nil), s.Services...),
+		SystemInfo:      sysInfo,
+		GeneratedAt:     time.Now().Format("2006-01-02 15:04:05"),
 	}
 
 	var causes []RootCause
@@ -564,18 +575,89 @@ func EvaluateCausality(s SignalSnapshot) CausalReport {
 				Action:      "connect",
 			})
 	}
-	if s.TSPU16KBSuspected && !isDisconnected {
-		addCause("CAUSE_TSPU_16KB", "warn",
-			"ТСПУ-лимит 16 КБ / сбой прямого канала",
-			"Транспорт наткнулся на 16 КБ лимит или обрыв у провайдера. Переключите профиль обхода DPI на «Анти-16КБ» (Hydra-16).",
-			&AdviceCard{
-				ID:          "profile_stealth",
+	insertPriorityCard := func(card AdviceCard) {
+		filtered := make([]AdviceCard, 0, len(rep.Actions)+1)
+		for _, ex := range rep.Actions {
+			if ex.ID != card.ID {
+				filtered = append(filtered, ex)
+			}
+		}
+		pos := 0
+		if len(filtered) > 0 && filtered[0].Severity == "critical" {
+			pos = 1
+		}
+		out := make([]AdviceCard, 0, len(filtered)+1)
+		out = append(out, filtered[:pos]...)
+		out = append(out, card)
+		out = append(out, filtered[pos:]...)
+		if len(out) > 4 {
+			out = out[:4]
+		}
+		rep.Actions = out
+	}
+
+	isBackupProf := prof == "stealth" || prof == "ip-bypass"
+	if !isDisconnected {
+		if isBackupProf && matrixClass != "FOREIGN_ASN_16KB" && (s.TSPU16KBSuspected || matrixClass == "CF_ONLY_16KB" || matrixClass == "HEALTHY") {
+			head := "Сбой через резервный профиль Hydra-16"
+			expl := "Активен резервный профиль Hydra-16 — он режет скорость и даёт высокий пинг. Верните «Авто» (Phantom-TLS)."
+			if !s.TSPU16KBSuspected && matrixClass == "CF_ONLY_16KB" {
+				expl = "Cloudflare ограничен на 16 КБ, а прямой канал работает. Верните профиль «Авто» (Phantom-TLS)."
+			} else if !s.TSPU16KBSuspected && matrixClass == "HEALTHY" {
+				expl = "Прямой канал работает без ограничений, но закреплён резервный Hydra-16. Верните «Авто» (Phantom-TLS)."
+			}
+			card := AdviceCard{
+				ID:          "profile_auto",
 				Severity:    "warn",
-				Title:       "Включить режим «Анти-16КБ» (Hydra-16)",
-				Detail:      "На главном экране «Обход DPI → Анти-16КБ» или одной кнопкой справа.",
-				ButtonLabel: "Анти-16КБ",
-				Action:      "set_stealth",
-			})
+				Title:       "Вернуть профиль «Авто» (Phantom-TLS)",
+				Detail:      "Прямой быстрый канал Phantom-TLS с автооткатом при 16 КБ ТСПУ.",
+				ButtonLabel: "Режим «Авто»",
+				Action:      "set_auto_profile",
+			}
+			causes = append(causes, RootCause{ID: "CAUSE_TSPU_16KB", Severity: "warn", Headline: head})
+			if rep.RootCauseID == "" || isAdvisoryNonFixableCause(rep.RootCauseID) {
+				rep.RootCauseID = "CAUSE_TSPU_16KB"
+				rep.Severity = "warn"
+				rep.Headline = head
+				primaryExpl = expl
+			}
+			insertPriorityCard(card)
+		} else if isBackupProf && matrixClass == "FOREIGN_ASN_16KB" && s.TSPU16KBSuspected {
+			card := &AdviceCard{
+				ID:          "autofix_tspu_16kb",
+				Severity:    "warn",
+				Title:       "Запустить автопочинку канала",
+				Detail:      "Сбросит кэши и подберёт рабочий узел или регион при 16 КБ ТСПУ.",
+				ButtonLabel: "Починить",
+				Action:      "autofix",
+			}
+			if prof == "stealth" {
+				card = &AdviceCard{
+					ID:          "profile_ip_bypass",
+					Severity:    "warn",
+					Title:       "Попробовать резервный профиль CF",
+					Detail:      "Переключит Hydra-16 на Cloudflare (Резерв CF) для обхода 16 КБ ТСПУ.",
+					ButtonLabel: "Резерв CF",
+					Action:      "set_ip_bypass",
+				}
+			}
+			addCause("CAUSE_TSPU_16KB", "warn",
+				"Ограничение ТСПУ 16 КБ у провайдера",
+				"Прямой канал режется провайдером на 16 КБ — режим «Авто» не поможет. Запустите автопочинку или смените сеть.",
+				card)
+		} else if !isBackupProf && s.TSPU16KBSuspected {
+			addCause("CAUSE_TSPU_16KB", "warn",
+				"ТСПУ-лимит 16 КБ / сбой прямого канала",
+				"Транспорт наткнулся на 16 КБ лимит или обрыв у провайдера. Переключите профиль обхода DPI на «Анти-16КБ» (Hydra-16).",
+				&AdviceCard{
+					ID:          "profile_stealth",
+					Severity:    "warn",
+					Title:       "Включить режим «Анти-16КБ» (Hydra-16)",
+					Detail:      "В «Настройки → Профиль обхода DPI → Анти-16КБ» или кнопкой справа.",
+					ButtonLabel: "Анти-16КБ",
+					Action:      "set_stealth",
+				})
+		}
 	}
 	if s.IneligibleTiers > 0 {
 		addCause("CAUSE_INELIGIBLE_TIERS", "warn",
@@ -808,6 +890,9 @@ func formatPlainPassport(rep CausalReport, s SignalSnapshot) string {
 	b.WriteString("=== PIXELTUNNEL v4.2 DIAGNOSTICS (ZERO-TELEMETRY) ===\n")
 	b.WriteString(fmt.Sprintf("Time: %s | Symptom: %s\n", rep.GeneratedAt, nonEmptyStr(s.Symptom, "full")))
 	b.WriteString(fmt.Sprintf("State: %s | Transport: %s | Region: %s\n", s.EngineState, s.ActiveTransport, nonEmptyStr(s.ActiveRegion, "auto")))
+	if rep.DiagMatrixClass != "" {
+		b.WriteString(fmt.Sprintf("DiagMatrix: %s | Profile: %s\n", rep.DiagMatrixClass, rep.SystemInfo["profile"]))
+	}
 	b.WriteString(fmt.Sprintf("Ports: %s | Mode: %s | Desync: %s\n", rep.SystemInfo["ports"], rep.SystemInfo["mode"], rep.SystemInfo["external_desync"]))
 	b.WriteString(fmt.Sprintf("Registry AutoConfigURL: %s\n", rep.SystemInfo["pac_registry"]))
 	b.WriteString(fmt.Sprintf("AG_LS_PROXY: %s\n", rep.SystemInfo["ag_ls_proxy"]))

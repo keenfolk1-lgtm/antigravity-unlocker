@@ -34,8 +34,9 @@ type AppConfig struct {
 	Autostart        bool     `json:"autostart"`
 	AlwaysTray       bool     `json:"always_tray"`
 	Theme            string   `json:"theme"` // "system" | "light" | "dark"
-	CustomDomains    []string `json:"custom_domains,omitempty"`
-	LegacyKeyRetired bool     `json:"legacy_key_retired,omitempty"`
+	CustomDomains           []string `json:"custom_domains,omitempty"`
+	LegacyKeyRetired        bool     `json:"legacy_key_retired,omitempty"`
+	ProfileAutoMigratedV422 bool     `json:"profile_auto_migrated_v422,omitempty"`
 }
 
 // PublicConfigDTO is safe to return to the WebView frontend.
@@ -104,8 +105,9 @@ func DefaultAppConfig() AppConfig {
 		ApplySystemProxy: true,
 		Autostart:        false,
 		AlwaysTray:       true,
-		Theme:            "system",
-		CustomDomains:    []string{},
+		Theme:                   "system",
+		CustomDomains:           []string{},
+		ProfileAutoMigratedV422: true,
 	}
 }
 
@@ -173,11 +175,23 @@ func (s *Store) Load() error {
 		return err
 	}
 	cfg := DefaultAppConfig()
+	// Existing pre-v4.2.2 configs omit profile_auto_migrated_v422; reset before unmarshal so absence is detected.
+	cfg.ProfileAutoMigratedV422 = false
 	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return fmt.Errorf("parse config: %w", err)
 	}
 	normalizeAppConfig(&cfg)
+	if !cfg.ProfileAutoMigratedV422 {
+		cfg.ProfileAutoMigratedV422 = true
+		if cfg.Profile == "ip-bypass" || cfg.Profile == "stealth" {
+			cfg.Profile = "auto"
+			s.cfg = cfg
+			// Best-effort atomic persist; transient file locks (e.g. AV scan) must not abort startup.
+			_ = s.saveLocked()
+			return nil
+		}
+	}
 	s.cfg = cfg
 	return nil
 }
@@ -291,6 +305,7 @@ func (s *Store) SetProfile(profile string) (PublicConfigDTO, error) {
 	switch p {
 	case "auto", "stealth", "ip-bypass":
 		s.cfg.Profile = p
+		s.cfg.ProfileAutoMigratedV422 = true
 	default:
 		return PublicConfigDTO{}, fmt.Errorf("неизвестный профиль: %s", profile)
 	}
@@ -342,6 +357,7 @@ func (s *Store) UpdateSettings(patch SettingsPatch) (PublicConfigDTO, error) {
 	if patch.AlwaysTray != nil {
 		s.cfg.AlwaysTray = *patch.AlwaysTray
 	}
+	s.cfg.ProfileAutoMigratedV422 = true
 	if err := s.saveLocked(); err != nil {
 		return PublicConfigDTO{}, err
 	}
