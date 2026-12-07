@@ -593,10 +593,10 @@ func TestAppRunDiagnosticsForSymptomPropagatesProfileAndDiagMatrixAndVersion(t *
 		}
 	}
 
-	// 3. Support passport reports bumped AppVersion v4.2.2.
+	// 3. Support passport reports bumped AppVersion v4.2.3.
 	passport := app.BuildSupportPassport(repCF, nil)
-	if !strings.Contains(passport, "v4.2.2") {
-		t.Fatalf("expected Support Passport to contain v4.2.2, got:\n%s", passport)
+	if !strings.Contains(passport, "v4.2.3") {
+		t.Fatalf("expected Support Passport to contain v4.2.3, got:\n%s", passport)
 	}
 }
 

@@ -2,6 +2,15 @@ package engine
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -390,5 +399,239 @@ func TestManagerStopAGProxyEnvRaceAndLiveTrialOverridePreservation(t *testing.T)
 	envMu.Unlock()
 	if gotEnv != "" {
 		t.Fatalf("expected AG_LS_PROXY rolled back to empty after Stop(), got %q", gotEnv)
+	}
+}
+
+func encodeTestCNGECS1PubKey(t *testing.T, pub *ecdsa.PublicKey) string {
+	t.Helper()
+	blob := make([]byte, 72)
+	copy(blob[0:4], "ECS1")
+	binary.LittleEndian.PutUint32(blob[4:8], 32)
+	pub.X.FillBytes(blob[8:40])
+	pub.Y.FillBytes(blob[40:72])
+	return base64.StdEncoding.EncodeToString(blob)
+}
+
+func signTestPTM3Manifest(t *testing.T, priv *ecdsa.PrivateKey, aesKey []byte, doc core.ManifestDocument) string {
+	t.Helper()
+	plain, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatalf("marshal manifest doc: %v", err)
+	}
+	padLen := aes.BlockSize - (len(plain) % aes.BlockSize)
+	padded := make([]byte, len(plain)+padLen)
+	copy(padded, plain)
+	for i := len(plain); i < len(padded); i++ {
+		padded[i] = byte(padLen)
+	}
+	block, err := aes.NewCipher(aesKey)
+	if err != nil {
+		t.Fatalf("aes.NewCipher: %v", err)
+	}
+	ivAndCipher := make([]byte, aes.BlockSize+len(padded))
+	if _, err := rand.Read(ivAndCipher[:aes.BlockSize]); err != nil {
+		t.Fatalf("rand IV: %v", err)
+	}
+	cipher.NewCBCEncrypter(block, ivAndCipher[:aes.BlockSize]).CryptBlocks(ivAndCipher[aes.BlockSize:], padded)
+
+	digest := sha256.Sum256(ivAndCipher)
+	r, s, err := ecdsa.Sign(rand.Reader, priv, digest[:])
+	if err != nil {
+		t.Fatalf("ecdsa.Sign: %v", err)
+	}
+	sig := make([]byte, 64)
+	r.FillBytes(sig[0:32])
+	s.FillBytes(sig[32:64])
+
+	return "PTM3." + base64.RawURLEncoding.EncodeToString(ivAndCipher) + "." + base64.RawURLEncoding.EncodeToString(sig)
+}
+
+func TestManagerRefreshManifestHotAppliesAddedAndRemovedRegions(t *testing.T) {
+	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "1")
+
+	tmpDir := t.TempDir()
+	cfgPath := filepath.Join(tmpDir, "config.json")
+	cachePath := filepath.Join(tmpDir, "nodes_v3.cache.enc")
+	verPath := filepath.Join(tmpDir, "manifest_ver.dat")
+
+	rawCfg, _ := json.Marshal(map[string]any{
+		"pac_port":           0,
+		"http_proxy_port":    0,
+		"socks_port":         0,
+		"apply_system_proxy": false,
+	})
+	if err := os.WriteFile(cfgPath, rawCfg, 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	aesKey := make([]byte, 32)
+	if _, err := rand.Read(aesKey); err != nil {
+		t.Fatalf("rand aesKey: %v", err)
+	}
+	mOpts := core.ManifestVerifierOptions{
+		PubKeyB64:       encodeTestCNGECS1PubKey(t, &priv.PublicKey),
+		AesKeyHex:       hex.EncodeToString(aesKey),
+		VersionFilePath: verPath,
+		CacheFilePath:   cachePath,
+		AllowSameVer:    true,
+	}
+
+	nowUTC := time.Now().UTC().Format(time.RFC3339)
+	const testSecret = "test-manifest-secret-0123456789"
+	atNode := core.NodeConfig{
+		Name:    "Primary-Edge-443",
+		Region:  "at",
+		Host:    "198.51.100.1",
+		Port:    443,
+		TLS:     true,
+		Mux:     true,
+		PWP5:    true,
+		Hydra16: "/api/v5/c/sync",
+		Secret:  testSecret,
+	}
+	atV5 := core.V5TransportEntry{
+		ID:       "at-phantom-443",
+		Carrier:  "phantom-tls",
+		Endpoint: "198.51.100.1:443",
+		Region:   "AT",
+		SNI:      "www.orf.at",
+	}
+	fiNode := core.NodeConfig{
+		Name:    "FI-Edge-443",
+		Region:  "fi",
+		Host:    "198.51.100.2",
+		Port:    443,
+		TLS:     true,
+		Mux:     true,
+		PWP5:    true,
+		Hydra16: "/api/v5/c/sync",
+		Secret:  testSecret,
+	}
+	fiV5 := core.V5TransportEntry{
+		ID:       "fi-phantom-443",
+		Carrier:  "phantom-tls",
+		Endpoint: "198.51.100.2:443",
+		Region:   "FI",
+		SNI:      "www.heise.de",
+	}
+
+	v1Env := signTestPTM3Manifest(t, priv, aesKey, core.ManifestDocument{
+		Ver:          1,
+		IssuedUTC:    nowUTC,
+		Secret:       testSecret,
+		Nodes:        []core.NodeConfig{atNode},
+		V5Transports: []core.V5TransportEntry{atV5},
+	})
+	if err := core.WriteCachedManifestEnvelope(cachePath, v1Env); err != nil {
+		t.Fatalf("write v1 cache: %v", err)
+	}
+
+	store, err := config.NewStore(cfgPath)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	mgr := NewManager(store)
+	defer func() { _, _ = mgr.Stop() }()
+
+	mgr.mu.Lock()
+	mgr.manifestVer = 0
+	mgr.manifestDoc = nil
+	mgr.manifestOptsOverride = &mOpts
+	mgr.mu.Unlock()
+
+	if _, err := mgr.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	st1 := mgr.Status()
+	if st1.ManifestVersion != 1 {
+		t.Fatalf("expected initial ManifestVersion=1, got %d", st1.ManifestVersion)
+	}
+	if hasRegionCode(st1.AvailableRegions, "FI") {
+		t.Fatalf("expected FI absent in v1, got %+v", st1.AvailableRegions)
+	}
+	if mgr.RefreshManifest(context.Background(), false) {
+		t.Fatalf("expected RefreshManifest to return false when cache version is unchanged")
+	}
+
+	// v2 adds FI -> RefreshManifest hot-adds FI ("Финляндия", fast) without restart.
+	v2Env := signTestPTM3Manifest(t, priv, aesKey, core.ManifestDocument{
+		Ver:          2,
+		IssuedUTC:    nowUTC,
+		Secret:       testSecret,
+		Nodes:        []core.NodeConfig{atNode, fiNode},
+		V5Transports: []core.V5TransportEntry{atV5, fiV5},
+	})
+	if err := core.WriteCachedManifestEnvelope(cachePath, v2Env); err != nil {
+		t.Fatalf("write v2 cache: %v", err)
+	}
+	if !mgr.RefreshManifest(context.Background(), false) {
+		t.Fatalf("expected RefreshManifest(v2) to return true")
+	}
+
+	st2 := mgr.Status()
+	if st2.ManifestVersion != 2 {
+		t.Fatalf("expected ManifestVersion=2 after v2 refresh, got %d", st2.ManifestVersion)
+	}
+	var foundFI *RegionOptionDTO
+	for i := range st2.AvailableRegions {
+		if st2.AvailableRegions[i].Code == "FI" {
+			foundFI = &st2.AvailableRegions[i]
+			break
+		}
+	}
+	if foundFI == nil || foundFI.Label != "Финляндия" || foundFI.Status != "fast" {
+		t.Fatalf("expected FI (Финляндия, fast) in AvailableRegions, got %+v", st2.AvailableRegions)
+	}
+
+	// Verify newly added region labels (GB, CH, PL) match PixelRescue_v4 regions.
+	if regionLabelRU("GB") != "Великобритания" || regionLabelRU("CH") != "Швейцария" || regionLabelRU("PL") != "Польша" {
+		t.Fatalf("unexpected Russian labels for GB/CH/PL: %q %q %q", regionLabelRU("GB"), regionLabelRU("CH"), regionLabelRU("PL"))
+	}
+	if inferRegionCodeFromText("GB-Edge-443") != "GB" || inferRegionCodeFromText("ch-phantom-443") != "CH" || inferRegionCodeFromText("PL-Mux-25443") != "PL" {
+		t.Fatalf("failed to infer GB/CH/PL region codes from text")
+	}
+
+	// Pin sticky region to FI, then ship v3 (AT only) -> hot-removes FI and falls back StickyRegion to "auto" without restart.
+	if _, err := store.SetStickyRegion("FI"); err != nil {
+		t.Fatalf("SetStickyRegion(FI): %v", err)
+	}
+	if got := mgr.Status().StickyRegion; got != "FI" {
+		t.Fatalf("expected StickyRegion=FI while FI is present, got %q", got)
+	}
+
+	v3Env := signTestPTM3Manifest(t, priv, aesKey, core.ManifestDocument{
+		Ver:          3,
+		IssuedUTC:    nowUTC,
+		Secret:       testSecret,
+		Nodes:        []core.NodeConfig{atNode},
+		V5Transports: []core.V5TransportEntry{atV5},
+	})
+	if err := core.WriteCachedManifestEnvelope(cachePath, v3Env); err != nil {
+		t.Fatalf("write v3 cache: %v", err)
+	}
+	if !mgr.RefreshManifest(context.Background(), false) {
+		t.Fatalf("expected RefreshManifest(v3) to return true")
+	}
+
+	st3 := mgr.Status()
+	if st3.ManifestVersion != 3 {
+		t.Fatalf("expected ManifestVersion=3 after v3 refresh, got %d", st3.ManifestVersion)
+	}
+	if st3.State == "disconnected" {
+		t.Fatalf("expected Manager to remain running without restart, got state=%q", st3.State)
+	}
+	if hasRegionCode(st3.AvailableRegions, "FI") {
+		t.Fatalf("expected FI hot-removed in v3, got %+v", st3.AvailableRegions)
+	}
+	if !hasRegionCode(st3.AvailableRegions, "AT") {
+		t.Fatalf("expected AT preserved in v3, got %+v", st3.AvailableRegions)
+	}
+	if st3.StickyRegion != "auto" {
+		t.Fatalf("expected sticky FI to auto-fall back to 'auto' when FI removed, got %q", st3.StickyRegion)
 	}
 }

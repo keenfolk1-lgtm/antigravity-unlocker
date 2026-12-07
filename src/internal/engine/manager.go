@@ -164,6 +164,7 @@ type Manager struct {
 	legacyRunningNotice  string
 	manifestVer          int64
 	manifestDoc          *core.ManifestDocument
+	manifestOptsOverride *core.ManifestVerifierOptions
 
 	incidents     *IncidentDetector
 	pulseMu       sync.Mutex
@@ -202,7 +203,7 @@ func NewManager(store *config.Store) *Manager {
 		initDoc = doc
 		initVer = doc.Ver
 	}
-	return &Manager{
+	mgr := &Manager{
 		store:               store,
 		logs:                newLogRing(200),
 		sandboxMode:         sandbox,
@@ -216,6 +217,95 @@ func NewManager(store *config.Store) *Manager {
 		incidents:           NewIncidentDetector(),
 		regionHealth:        make(map[string]regionHealthEntry),
 	}
+	if !sandbox {
+		go func() {
+			rCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			mgr.RefreshManifest(rCtx, true)
+		}()
+	}
+	return mgr
+}
+
+func effectiveManifestOpts(override *core.ManifestVerifierOptions) core.ManifestVerifierOptions {
+	if override != nil {
+		mOpts := *override
+		mOpts.AllowSameVer = true
+		return mOpts
+	}
+	return core.ManifestVerifierOptions{
+		VersionFilePath: core.DefaultManifestVerPath(),
+		CacheFilePath:   core.DefaultManifestCachePath(),
+		AllowSameVer:    true,
+	}
+}
+
+// RefreshManifest checks local cache and optionally remote channels for a newer signed manifest
+// and hot-applies it to the running proxy and mux without requiring a reconnect.
+func (m *Manager) RefreshManifest(ctx context.Context, includeRemote bool) bool {
+	if m == nil {
+		return false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	m.mu.Lock()
+	curVer := m.manifestVer
+	sandbox := m.sandboxMode
+	resolver := m.resolver
+	optsOverride := m.manifestOptsOverride
+	m.mu.Unlock()
+
+	mOpts := effectiveManifestOpts(optsOverride)
+
+	var bestDoc *core.ManifestDocument
+	var bestSrc string
+
+	if doc, src, err := core.LoadCachedOrEmbeddedManifest(mOpts); err == nil && doc != nil && doc.Ver > curVer {
+		bestDoc = doc
+		bestSrc = src
+	}
+
+	if includeRemote && !sandbox && ctx.Err() == nil {
+		rCtx, rCancel := context.WithTimeout(ctx, 5*time.Second)
+		res := resolver
+		if res == nil {
+			res = core.NewDohResolver(nil, nil)
+		}
+		remoteDoc, remoteSrc, err := core.FetchLatestManifest(rCtx, res, mOpts, "")
+		rCancel()
+		if err == nil && remoteDoc != nil && (bestDoc == nil || remoteDoc.Ver > bestDoc.Ver) && remoteDoc.Ver > curVer {
+			bestDoc = remoteDoc
+			bestSrc = remoteSrc
+		}
+	}
+
+	if bestDoc == nil || bestDoc.Ver <= curVer {
+		return false
+	}
+
+	m.mu.Lock()
+	if bestDoc.Ver <= m.manifestVer {
+		m.mu.Unlock()
+		return false
+	}
+	m.manifestDoc = bestDoc
+	m.manifestVer = bestDoc.Ver
+	proxySrv := m.proxySrv
+	mux := m.mux
+	m.mu.Unlock()
+
+	if proxySrv != nil {
+		proxySrv.UpdateManifestDoc(bestDoc, bestSrc)
+	}
+	if mux != nil {
+		go mux.TryUpgradeFromHydra16ToPhantomTLS()
+	}
+	if m.logs != nil {
+		m.logs.Add("INFO", "Список серверов обновлён", fmt.Sprintf("v%d (%s)", bestDoc.Ver, bestSrc))
+	}
+	return true
 }
 
 // SetSandboxMode toggles offline sandbox protections (used by headless/live probe callers).
@@ -318,6 +408,7 @@ func (m *Manager) startLocked(ctx context.Context) (StatusDTO, error) {
 	}
 	sandbox := m.sandboxMode
 	resolver := m.resolver
+	optsOverride := m.manifestOptsOverride
 	m.mu.Unlock()
 
 	gen := m.lifecycleGen.Add(1)
@@ -363,11 +454,7 @@ func (m *Manager) startLocked(ctx context.Context) (StatusDTO, error) {
 
 	var manifestVer int64
 	var manifestSrc string
-	mOpts := core.ManifestVerifierOptions{
-		VersionFilePath: core.DefaultManifestVerPath(),
-		CacheFilePath:   core.DefaultManifestCachePath(),
-		AllowSameVer:    true,
-	}
+	mOpts := effectiveManifestOpts(optsOverride)
 	var manifestDoc *core.ManifestDocument
 	if doc, src, err := core.LoadCachedOrEmbeddedManifest(mOpts); err == nil && doc != nil {
 		core.ApplyManifestToConfig(engCfg, doc)
@@ -518,17 +605,24 @@ func (m *Manager) backgroundConnectAndWatch(
 			return
 		}
 		if merr == nil && doc != nil {
-			proxySrv.UpdateManifestDoc(doc, src)
 			m.mu.Lock()
-			m.manifestDoc = doc
-			m.manifestVer = doc.Ver
+			newer := doc.Ver > m.manifestVer
+			if newer {
+				m.manifestDoc = doc
+				m.manifestVer = doc.Ver
+			}
 			m.mu.Unlock()
-			m.logs.Add("INFO", "Список серверов обновлён", fmt.Sprintf("v%d (%s)", doc.Ver, src))
-			go muxMgr.TryUpgradeFromHydra16ToPhantomTLS()
+			if newer {
+				proxySrv.UpdateManifestDoc(doc, src)
+				m.logs.Add("INFO", "Список серверов обновлён", fmt.Sprintf("v%d (%s)", doc.Ver, src))
+				go muxMgr.TryUpgradeFromHydra16ToPhantomTLS()
+			}
 		} else if merr != nil {
 			m.logs.Add("WARN", "Свежий манифест недоступен, используется кэш/встроенный", merr.Error())
 		}
 	}()
+
+	go m.watchManifestLoop(ctx)
 
 	if ctx.Err() != nil {
 		return
@@ -576,6 +670,23 @@ func (m *Manager) backgroundConnectAndWatch(
 				wCancel3()
 				return
 			}
+		}
+	}
+}
+
+func (m *Manager) watchManifestLoop(ctx context.Context) {
+	localTicker := time.NewTicker(15 * time.Second)
+	remoteTicker := time.NewTicker(5 * time.Minute)
+	defer localTicker.Stop()
+	defer remoteTicker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-localTicker.C:
+			m.RefreshManifest(ctx, false)
+		case <-remoteTicker.C:
+			m.RefreshManifest(ctx, true)
 		}
 	}
 }
@@ -1881,6 +1992,12 @@ func regionLabelRU(code string) string {
 		return "Латвия"
 	case "US":
 		return "США"
+	case "GB":
+		return "Великобритания"
+	case "CH":
+		return "Швейцария"
+	case "PL":
+		return "Польша"
 	case "EU":
 		return "Европа"
 	default:
@@ -1899,7 +2016,7 @@ func inferRegionCodeFromText(raw ...string) string {
 		})
 		for _, tok := range tokens {
 			switch tok {
-			case "NL", "AT", "SE", "DE", "FI", "LV", "US":
+			case "NL", "AT", "SE", "DE", "FI", "LV", "US", "GB", "CH", "PL":
 				return tok
 			case "AMSTERDAM":
 				return "NL"
