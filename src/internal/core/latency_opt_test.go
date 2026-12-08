@@ -299,12 +299,12 @@ func TestOrderV5TransportsByRegionStrict_AutoPreRaceAndPinnedUntouched(t *testin
 		t.Fatalf("expected pinned region ordering untouched, got %+v", pinned)
 	}
 
-	// AUTO mode must race TCP connects with 450ms hard cap and sort reachable before unreachable.
+	// AUTO mode must race TCP connects with 550ms hard cap and sort reachable before unreachable.
 	tStart := time.Now()
 	autoOrdered := orderV5TransportsByRegionStrict(transports, "AUTO", false)
 	elapsed := time.Since(tStart)
-	if elapsed > 700*time.Millisecond {
-		t.Fatalf("expected AUTO pre-race hard cap <= ~450ms, took %v", elapsed)
+	if elapsed > 850*time.Millisecond {
+		t.Fatalf("expected AUTO pre-race hard cap <= ~550ms, took %v", elapsed)
 	}
 	if len(autoOrdered) != 2 || autoOrdered[0].ID != "ptls-live" {
 		t.Fatalf("expected reachable ptls-live sorted first in AUTO, got %+v", autoOrdered)
@@ -426,5 +426,113 @@ func TestDialPhantomTLSOnce_TCPSocketTuningSmoke(t *testing.T) {
 	case <-accepted:
 	case <-time.After(300 * time.Millisecond):
 		t.Fatalf("expected listener to accept tuned TCP connection")
+	}
+}
+
+func TestOrderV5TransportsDualSYNLossPenaltyAndHostInvalidation(t *testing.T) {
+	clearV5PhantomRTTCache()
+	defer clearV5PhantomRTTCache()
+
+	lnClean, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen clean: %v", err)
+	}
+	defer lnClean.Close()
+	go func() {
+		for {
+			c, aErr := lnClean.Accept()
+			if aErr != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	// Lossy listener: accepts 1st SYN, closes listener before 2nd SYN or rejects via refused dial?
+	// Deterministic simulation: pre-seed lossy 1/2 cache alongside clean live probe & dead listener.
+	lnDead, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen dead: %v", err)
+	}
+	deadAddr := lnDead.Addr().String()
+	_ = lnDead.Close()
+
+	// Verify 4-SYN clean (4/4) + dead (0/4) completes within <= 850ms and populates cache.
+	start := time.Now()
+	res := probeV5PhantomEndpointsRTT([]string{lnClean.Addr().String(), deadAddr})
+	if elapsed := time.Since(start); elapsed > 850*time.Millisecond {
+		t.Fatalf("4-SYN probe exceeded 850ms cap: %v", elapsed)
+	}
+	if !res[lnClean.Addr().String()].ok || res[lnClean.Addr().String()].lossy || res[lnClean.Addr().String()].succCount != 4 || res[deadAddr].ok {
+		t.Fatalf("unexpected 4-SYN results: clean=%+v dead=%+v", res[lnClean.Addr().String()], res[deadAddr])
+	}
+
+	// Verify 1/2 lossy penalty sorts behind clean 2/2 and ahead of dead 0/2.
+	clearV5PhantomRTTCache()
+	now := time.Now()
+	v5PhantomRTTMu.Lock()
+	v5PhantomRTTCache["10.0.0.1:443"] = v5PhantomRTTEntry{rtt: 1520 * time.Millisecond, ok: true, expiresAt: now.Add(30 * time.Second)}
+	v5PhantomRTTCache["10.0.0.2:443"] = v5PhantomRTTEntry{rtt: 80 * time.Millisecond, ok: true, expiresAt: now.Add(3 * time.Minute)}
+	v5PhantomRTTCache["10.0.0.3:443"] = v5PhantomRTTEntry{ok: false, expiresAt: now.Add(30 * time.Second)}
+	v5PhantomRTTMu.Unlock()
+
+	ordered := orderV5TransportsByRegionStrict([]V5TransportEntry{
+		{ID: "dead", Carrier: "phantom-tls", Endpoint: "10.0.0.3:443"},
+		{ID: "lossy", Carrier: "phantom-tls", Endpoint: "10.0.0.1:443"},
+		{ID: "clean", Carrier: "phantom-tls", Endpoint: "10.0.0.2:443"},
+	}, "auto", false)
+	if ordered[0].ID != "clean" || ordered[1].ID != "lossy" || ordered[2].ID != "dead" {
+		t.Fatalf("expected clean -> lossy -> dead ordering, got %+v", ordered)
+	}
+
+	invalidateV5PhantomRTTForHost("10.0.0.1")
+	v5PhantomRTTMu.Lock()
+	_, stillHasLossy := v5PhantomRTTCache["10.0.0.1:443"]
+	_, stillHasClean := v5PhantomRTTCache["10.0.0.2:443"]
+	v5PhantomRTTMu.Unlock()
+	if stillHasLossy || !stillHasClean {
+		t.Fatalf("invalidateV5PhantomRTTForHost should remove only 10.0.0.1:443 (lossy=%v clean=%v)", stillHasLossy, stillHasClean)
+	}
+}
+
+func TestOrderV5TransportsLossyCountAndCleanPriority(t *testing.T) {
+	v5PhantomRTTMu.Lock()
+	orig := v5PhantomRTTCache
+	v5PhantomRTTCache = make(map[string]v5PhantomRTTEntry)
+	v5PhantomRTTMu.Unlock()
+	defer func() {
+		v5PhantomRTTMu.Lock()
+		v5PhantomRTTCache = orig
+		v5PhantomRTTMu.Unlock()
+	}()
+
+	now := time.Now()
+	v5PhantomRTTMu.Lock()
+	// 1/4 lossy fast (86ms + penalty) vs 3/4 lossy slower (220ms + penalty) vs 4/4 clean (180ms) vs 0/4 dead
+	v5PhantomRTTCache["46.8.112.107:443"] = v5PhantomRTTEntry{rtt: 4586 * time.Millisecond, ok: true, lossy: true, succCount: 1, expiresAt: now.Add(30 * time.Second)}
+	v5PhantomRTTCache["10.0.0.2:443"] = v5PhantomRTTEntry{rtt: 1720 * time.Millisecond, ok: true, lossy: true, succCount: 3, expiresAt: now.Add(30 * time.Second)}
+	v5PhantomRTTCache["45.88.183.168:443"] = v5PhantomRTTEntry{rtt: 180 * time.Millisecond, ok: true, lossy: false, succCount: 4, expiresAt: now.Add(3 * time.Minute)}
+	v5PhantomRTTCache["10.0.0.9:443"] = v5PhantomRTTEntry{ok: false, lossy: true, succCount: 0, expiresAt: now.Add(30 * time.Second)}
+	// Also verify clean-slower (4/4 300ms) beats lossy-faster (2/4 where rtt was artificially smaller).
+	v5PhantomRTTCache["10.0.0.4:443"] = v5PhantomRTTEntry{rtt: 300 * time.Millisecond, ok: true, lossy: false, succCount: 4, expiresAt: now.Add(3 * time.Minute)}
+	v5PhantomRTTCache["10.0.0.5:443"] = v5PhantomRTTEntry{rtt: 100 * time.Millisecond, ok: true, lossy: true, succCount: 2, expiresAt: now.Add(30 * time.Second)}
+	v5PhantomRTTMu.Unlock()
+
+	ordered := orderV5TransportsByRegionStrict([]V5TransportEntry{
+		{ID: "dead", Carrier: "phantom-tls", Endpoint: "10.0.0.9:443"},
+		{ID: "lossy-1of4", Carrier: "phantom-tls", Endpoint: "46.8.112.107:443"},
+		{ID: "lossy-3of4", Carrier: "phantom-tls", Endpoint: "10.0.0.2:443"},
+		{ID: "clean-at", Carrier: "phantom-tls", Endpoint: "45.88.183.168:443"},
+	}, "auto", false)
+	if ordered[0].ID != "clean-at" || ordered[1].ID != "lossy-3of4" || ordered[2].ID != "lossy-1of4" || ordered[3].ID != "dead" {
+		t.Fatalf("expected clean -> 3/4 -> 1/4 -> dead ordering, got %+v", ordered)
+	}
+
+	cleanVsLossy := orderV5TransportsByRegionStrict([]V5TransportEntry{
+		{ID: "lossy-fast", Carrier: "phantom-tls", Endpoint: "10.0.0.5:443"},
+		{ID: "clean-slow", Carrier: "phantom-tls", Endpoint: "10.0.0.4:443"},
+	}, "auto", false)
+	if cleanVsLossy[0].ID != "clean-slow" {
+		t.Fatalf("expected clean 4/4 to beat lossy 2/4 even with higher RTT, got %+v", cleanVsLossy)
 	}
 }

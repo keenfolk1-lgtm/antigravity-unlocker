@@ -19,7 +19,7 @@
       theme_to_dark: 'Переключить на тёмную тему',
       hero_badge: 'GO 1.26 · WIN32 GDI · БЕЗ КЛЮЧА · OPEN SOURCE',
       hero_title: 'Точечный прокси для&nbsp;Antigravity&nbsp;IDE и&nbsp;AI&#8209;инструментов',
-      hero_lead: 'Проксирует только запросы к&nbsp;AI&#8209;сервисам и&nbsp;IDE, оставляя банки и&nbsp;сайты&nbsp;РФ напрямую. Один&nbsp;EXE <span class="tabular">~12,4&nbsp;МБ</span> без&nbsp;Node.js и&nbsp;WebView2.',
+      hero_lead: 'Проксирует только запросы к&nbsp;AI&#8209;сервисам и&nbsp;IDE, оставляя банки и&nbsp;сайты&nbsp;РФ напрямую. Один&nbsp;EXE <span class="tabular">~12,5&nbsp;МБ</span> без&nbsp;Node.js и&nbsp;WebView2.',
       hero_cta_win: 'Скачать PixelTunnel_v4.exe',
       hero_cta_unix: 'macOS и Linux',
       link_sha: 'SHA256SUMS.txt',
@@ -82,7 +82,7 @@
       mode_tun_desc: 'Виртуальный адаптер Wintun на&nbsp;Windows для&nbsp;CLI&#8209;утилит и&nbsp;дочерних процессов, игнорирующих системный PAC. Локальные подсети остаются в&nbsp;обходе, а&nbsp;при&nbsp;сбоях на&nbsp;Windows&nbsp;10/11 работает <span class="tabular">4&#8209;шаговое</span> самовосстановление драйвера.',
       ui_kicker: '03 · ИНТЕРФЕЙС',
       ui_title: 'Нативный Win32&#8209;интерфейс без&nbsp;Electron и&nbsp;WebView2',
-      ui_sub: 'Переписан в&nbsp;v4.2 с&nbsp;Wails/React на&nbsp;чистый Go и&nbsp;Win32&nbsp;GDI с&nbsp;ClearType. Размер файла снизился с&nbsp;<span class="tabular">16,3&nbsp;МБ</span> до&nbsp;<span class="tabular">~12,4&nbsp;МБ</span>.',
+      ui_sub: 'Переписан в&nbsp;v4.2 с&nbsp;Wails/React на&nbsp;чистый Go и&nbsp;Win32&nbsp;GDI с&nbsp;ClearType. Размер файла снизился с&nbsp;<span class="tabular">16,3&nbsp;МБ</span> до&nbsp;<span class="tabular">~12,5&nbsp;МБ</span>.',
       ui_tabs_aria: 'Скриншоты интерфейса PixelTunnel',
       tab_ui_dark: 'Тёмная тема · Carbon #0A0A0A',
       tab_ui_light: 'Светлая тема · Warm Paper #F7F7F5',
@@ -102,10 +102,10 @@
       wsl_desc: 'Задайте переменные окружения в&nbsp;PowerShell для&nbsp;Claude Code, Codex CLI или Gemini CLI, либо используйте <code>eval "$(pixeltunnel env)"</code> на&nbsp;Linux/macOS и&nbsp;WSL2:',
       wsl_note: 'В&nbsp;WSL2 локальный мост автоматически слушает подсеть виртуального адаптера <code>vEthernet&nbsp;(WSL)</code> (<code>172.16.0.0/12</code>) и&nbsp;никогда не&nbsp;публикует порты на&nbsp;<code>0.0.0.0</code>.',
       src_desc: 'Требуется только <strong>Go&nbsp;1.26+</strong> (<code>CGO_ENABLED=0</code>). Компилятор&nbsp;C и&nbsp;Node.js больше не&nbsp;нужны:',
-      release_title: 'Что нового в&nbsp;релизе v4.2.5',
-      rel_li1: 'Добавлено автообновление по&nbsp;подписанному манифесту (<code>platform_assets["windows_v4_amd64"]</code>) с&nbsp;потоковой проверкой SHA&#8209;256, <code>--selftest</code> до&nbsp;замены EXE, мгновенным перехватом <code>--replace</code> и&nbsp;статусом в&nbsp;Ghost&#8209;Bar.',
-      rel_li2: 'В&nbsp;PWP&#8209;5 внедрены EWMA&#8209;сглаживание Ping/Pong (периодический Ping каждые <code>20&nbsp;с</code>), исправление батч&#8209;RTT в&nbsp;<code>ProcessPeerAckAt</code>, быстрая TCP&#8209;гонка <code>AUTO</code> (<code>450&nbsp;мс</code>) и&nbsp;тюнинг <code>Phantom&#8209;TLS</code>.',
-      rel_li3: 'Обновлён встроенный манифест <code>embedded_nodes_v3.enc</code> до&nbsp;<code>v179606018</code> (<code>4.2.5</code>), а&nbsp;опубликованный <code>manifest/nodes_v3.enc</code> — до&nbsp;<code>v179606019</code>.',
+      release_title: 'Что нового в&nbsp;релизе v4.2.6',
+      rel_li1: 'Сетка стран выхода расширена под&nbsp;4+ регионов (<code>AUTO</code>, <code>NL</code>, <code>AT</code>, <code>SE</code>, <code>FI</code>); в&nbsp;PWP&#8209;5 устранены ложные 5&#8209;секундные обрывы на&nbsp;джиттере и&nbsp;закрытие последней живой сессии.',
+      rel_li2: 'Добавлены <code>AckStallAge</code>&#8209;фильтр при загрузке, 36&nbsp;КБ&#8209;гейт MBB <code>PWP5&#8209;Mux</code>, скользящие <code>60/90&nbsp;с</code> таймауты plain&#8209;HTTP и&nbsp;живой подхват более быстрых новых серверов (<code>ReevaluateManifestUpdate</code>).',
+      rel_li3: 'Обновлён встроенный манифест <code>embedded_nodes_v3.enc</code> до&nbsp;<code>v179606020</code> (<code>4.2.6</code>), а&nbsp;опубликованный <code>manifest/nodes_v3.enc</code> — до&nbsp;<code>v179606021</code> (<code>NL</code>, <code>AT</code>, <code>SE</code>, <code>FI</code>).',
       rel_cta: 'Открыть полный Changelog',
       faq_kicker: '05 · ВОПРОСЫ',
       faq_title: 'Частые вопросы',
@@ -179,7 +179,7 @@
       theme_to_dark: 'Switch to dark theme',
       hero_badge: 'PURE GO 1.26 · WIN32 GDI · NO LICENSE KEY · OPEN SOURCE',
       hero_title: 'Split-tunnel proxy for&nbsp;Antigravity&nbsp;IDE and&nbsp;AI&nbsp;tools',
-      hero_lead: 'Routes only AI&nbsp;platforms and&nbsp;IDEs through the tunnel while keeping domestic sites and&nbsp;LAN direct. Single <span class="tabular">~12.4&nbsp;MB</span> Win32 binary.',
+      hero_lead: 'Routes only AI&nbsp;platforms and&nbsp;IDEs through the tunnel while keeping domestic sites and&nbsp;LAN direct. Single <span class="tabular">~12.5&nbsp;MB</span> Win32 binary.',
       hero_cta_win: 'Download PixelTunnel_v4.exe',
       hero_cta_unix: 'macOS & Linux',
       link_sha: 'SHA256SUMS.txt',
@@ -242,7 +242,7 @@
       mode_tun_desc: 'Optional L3 Wintun adapter on Windows for CLI tools and child processes that ignore WinINet PAC rules, keeping LAN routes direct with <span class="tabular">4-step</span> driver self-healing on Windows 10/11.',
       ui_kicker: '03 · INTERFACE',
       ui_title: 'Native Win32 UI without Electron or WebView2',
-      ui_sub: 'Rewritten in v4.2 from Wails/React to pure Go and Win32 GDI with ClearType. Binary size dropped from <span class="tabular">16.3&nbsp;MB</span> to <span class="tabular">~12.4&nbsp;MB</span>.',
+      ui_sub: 'Rewritten in v4.2 from Wails/React to pure Go and Win32 GDI with ClearType. Binary size dropped from <span class="tabular">16.3&nbsp;MB</span> to <span class="tabular">~12.5&nbsp;MB</span>.',
       ui_tabs_aria: 'PixelTunnel UI screenshots',
       tab_ui_dark: 'Dark Carbon · #0A0A0A',
       tab_ui_light: 'Warm Paper · #F7F7F5',
@@ -262,10 +262,10 @@
       wsl_desc: 'Export proxy environment variables in PowerShell for Claude Code, Codex CLI, or Gemini CLI, or run <code>eval "$(pixeltunnel env)"</code> on Linux/macOS and WSL2:',
       wsl_note: 'On WSL2, the bridge listens only on the <code>vEthernet (WSL)</code> subnet (<code>172.16.0.0/12</code>) and never binds publicly to <code>0.0.0.0</code>.',
       src_desc: 'Requires only <strong>Go 1.26+</strong> (<code>CGO_ENABLED=0</code>). No C compiler or Node.js needed:',
-      release_title: 'What changed in v4.2.5',
-      rel_li1: 'Added signed manifest auto-update via <code>platform_assets["windows_v4_amd64"]</code> with streaming SHA-256 and <code>--selftest</code> verification, instant <code>--replace</code> handoff, and live Ghost-Bar status.',
-      rel_li2: 'Implemented PWP-5 EWMA Ping/Pong RTT smoothing (20s periodic Ping), <code>ProcessPeerAckAt</code> batch RTT fix, fast parallel <code>AUTO</code> TCP pre-race (<code>450&nbsp;ms</code>), and <code>Phantom-TLS</code> tuning.',
-      rel_li3: 'Updated embedded offline manifest <code>embedded_nodes_v3.enc</code> to <code>v179606018</code> (<code>4.2.5</code>) and published <code>manifest/nodes_v3.enc</code> to <code>v179606019</code>.',
+      release_title: 'What changed in v4.2.6',
+      rel_li1: 'Expanded Exit Country chip grid for 4+ regions (<code>AUTO</code>, <code>NL</code>, <code>AT</code>, <code>SE</code>, <code>FI</code>); eliminated false 5s PWP-5 jitter drops and preserved the last surviving live session.',
+      rel_li2: 'Added upload <code>AckStallAge</code> guard, 36 KB MBB <code>PWP5-Mux</code> gating, <code>60/90s</code> sliding plain-HTTP idle deadlines, and live adoption of faster new servers (<code>ReevaluateManifestUpdate</code>).',
+      rel_li3: 'Updated embedded offline manifest <code>embedded_nodes_v3.enc</code> to <code>v179606020</code> (<code>4.2.6</code>) and published <code>manifest/nodes_v3.enc</code> to <code>v179606021</code> (<code>NL</code>, <code>AT</code>, <code>SE</code>, <code>FI</code>).',
       rel_cta: 'Read full Changelog',
       faq_kicker: '05 · FAQ',
       faq_title: 'Frequently asked questions',
@@ -329,14 +329,14 @@
   };
 
   let currentLang = document.documentElement.lang === 'en' ? 'en' : 'ru';
-  let releaseSizeRaw = '12.4';
+  let releaseSizeRaw = '12.5';
 
   function t(key) {
     return (I18N[currentLang] && I18N[currentLang][key]) || I18N.ru[key] || key;
   }
 
   function formatSize(mbStr, lang) {
-    const clean = String(mbStr || '12.4');
+    const clean = String(mbStr || '12.5');
     if (lang === 'en') {
       return `${clean.replace(',', '.')}\u00A0MB`;
     }
@@ -1794,7 +1794,7 @@
         }
       }
     } catch (_) {
-      // Offline / rate-limited fallback silently keeps static v4.2.5 values
+      // Offline / rate-limited fallback silently keeps static v4.2.6 values
     } finally {
       window.clearTimeout(timer);
     }

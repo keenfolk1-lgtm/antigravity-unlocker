@@ -326,10 +326,11 @@ type XRayRunner struct {
 	resolver    *DohResolver
 	radar       *RouteRadar
 	tunFn       func() TUNStatusSnapshot
-	pulseMu     sync.Mutex
-	cachedPulse *AIPulseResponse
-	pulseExp    time.Time
-	pulseFlight *aiPulseCall
+	pulseMu         sync.Mutex
+	cachedPulse     *AIPulseResponse
+	cachedPulseNode string
+	pulseExp        time.Time
+	pulseFlight     *aiPulseCall
 }
 
 // NewXRayRunner creates an XRayRunner tied to MuxManager and DohResolver.
@@ -349,13 +350,43 @@ func (x *XRayRunner) SetTUNStatusProvider(fn func() TUNStatusSnapshot) {
 	}
 }
 
+// InvalidateAIPulseCache clears the cached AI Pulse response so the next check probes the active node freshly.
+func (x *XRayRunner) InvalidateAIPulseCache() {
+	if x == nil {
+		return
+	}
+	x.pulseMu.Lock()
+	x.cachedPulse = nil
+	x.cachedPulseNode = ""
+	x.pulseExp = time.Time{}
+	x.pulseMu.Unlock()
+}
+
+func (x *XRayRunner) currentActiveNodeKey() string {
+	if x == nil {
+		return ""
+	}
+	if x.mux != nil {
+		if snap := x.mux.Snapshot(); strings.TrimSpace(snap.ActiveNode) != "" {
+			return strings.TrimSpace(snap.ActiveNode)
+		}
+	}
+	if x.cfgFn != nil {
+		if cfg := x.cfgFn(); cfg != nil {
+			return strings.TrimSpace(cfg.ActiveNode.Name)
+		}
+	}
+	return ""
+}
+
 // QueryAIPulse fetches AI provider reachability over the authenticated mux session
 // (`diag.internal.pixel:443` AI_PULSE), falling back to signed /api/v4/ai-pulse and
 // finally direct mux TLS probes for v1.9.0 nodes. Concurrent callers share a single flight
 // so replay nonces on /api/v4/ai-pulse are never collided.
 func (x *XRayRunner) QueryAIPulse(ctx context.Context) *AIPulseResponse {
+	nodeKey := x.currentActiveNodeKey()
 	x.pulseMu.Lock()
-	if x.cachedPulse != nil && time.Now().Before(x.pulseExp) {
+	if x.cachedPulse != nil && time.Now().Before(x.pulseExp) && (nodeKey == "" || x.cachedPulseNode == nodeKey) {
 		cp := *x.cachedPulse
 		cp.Cached = true
 		x.pulseMu.Unlock()
@@ -388,8 +419,12 @@ func (x *XRayRunner) QueryAIPulse(ctx context.Context) *AIPulseResponse {
 	x.pulseMu.Unlock()
 
 	resp := x.queryAIPulseUncached(ctx)
-	if resp != nil {
-		x.storeCachedPulse(resp)
+	if resp != nil && len(resp.Providers) > 0 {
+		storeKey := nodeKey
+		if strings.TrimSpace(resp.Node) != "" {
+			storeKey = strings.TrimSpace(resp.Node)
+		}
+		x.storeCachedPulse(resp, storeKey)
 	}
 
 	x.pulseMu.Lock()
@@ -422,11 +457,19 @@ func (x *XRayRunner) queryAIPulseUncached(ctx context.Context) *AIPulseResponse 
 		return resp
 	}
 
-	if resp, ok := x.fetchNodeAIPulse(ctx, cfg); ok {
-		if resp.Node == "" {
-			resp.Node = nodeName
+	skipStaticNodeFallback := false
+	if x.mux != nil && cfg != nil {
+		if activeOrigin := x.mux.ActivePWP5OriginHost(); activeOrigin != "" && !strings.EqualFold(activeOrigin, strings.TrimSpace(cfg.ActiveNode.Host)) {
+			skipStaticNodeFallback = true
 		}
-		return resp
+	}
+	if !skipStaticNodeFallback {
+		if resp, ok := x.fetchNodeAIPulse(ctx, cfg); ok {
+			if resp.Node == "" {
+				resp.Node = nodeName
+			}
+			return resp
+		}
 	}
 
 	// Fallback: probe Gemini / Claude / OpenAI over active mux session
@@ -470,7 +513,7 @@ func (x *XRayRunner) fetchMuxDiagAIPulse(ctx context.Context, nodeName string) (
 	var st net.Conn
 	var err error
 	if p5, _ := x.mux.ActivePWP5Session(); p5 != nil {
-		oCtx, cancel := context.WithTimeout(ctx, remainingTimeout(ctx, 4*time.Second))
+		oCtx, cancel := context.WithTimeout(ctx, remainingTimeout(ctx, 6*time.Second))
 		st, err = p5.OpenStream(oCtx, "diag.internal.pixel:443", nil)
 		cancel()
 	} else {
@@ -478,14 +521,14 @@ func (x *XRayRunner) fetchMuxDiagAIPulse(ctx context.Context, nodeName string) (
 		if sess == nil || sess.IsClosed() {
 			return nil, false
 		}
-		st, err = sess.OpenTCPStream("diag.internal.pixel", 443, remainingTimeout(ctx, 3*time.Second))
+		st, err = sess.OpenTCPStream("diag.internal.pixel", 443, remainingTimeout(ctx, 6*time.Second))
 	}
 	if err != nil || st == nil {
 		return nil, false
 	}
 	defer st.Close()
 
-	_ = st.SetDeadline(time.Now().Add(4 * time.Second))
+	_ = st.SetDeadline(time.Now().Add(remainingTimeout(ctx, 6*time.Second)))
 	if _, err := st.Write([]byte("AI_PULSE\n")); err != nil {
 		return nil, false
 	}
@@ -503,9 +546,10 @@ func (x *XRayRunner) fetchMuxDiagAIPulse(ctx context.Context, nodeName string) (
 	return &parsed, true
 }
 
-func (x *XRayRunner) storeCachedPulse(resp *AIPulseResponse) {
+func (x *XRayRunner) storeCachedPulse(resp *AIPulseResponse, nodeKey string) {
 	x.pulseMu.Lock()
 	x.cachedPulse = resp
+	x.cachedPulseNode = strings.TrimSpace(nodeKey)
 	ttl := time.Duration(resp.TTLSec) * time.Second
 	if ttl <= 0 {
 		ttl = 30 * time.Second

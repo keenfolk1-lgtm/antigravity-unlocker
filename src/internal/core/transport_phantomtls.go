@@ -378,17 +378,24 @@ func dialPhantomTLSWithMode(
 	if cfg.PreservePQ != nil {
 		attempts = []bool{*cfg.PreservePQ}
 	}
-	attemptTimeout := 2500 * time.Millisecond
-	if cfg.ConnectTimeout > 0 && cfg.ConnectTimeout < attemptTimeout {
-		attemptTimeout = cfg.ConnectTimeout
-	}
 	var lastErr error
-	for _, pq := range attempts {
+	for idx, pq := range attempts {
 		if ctx.Err() != nil {
 			if lastErr == nil {
 				lastErr = ctx.Err()
 			}
 			break
+		}
+		attemptTimeout := 3500 * time.Millisecond
+		if cfg.PreservePQ == nil {
+			if idx == 0 {
+				attemptTimeout = 2500 * time.Millisecond
+			} else {
+				attemptTimeout = 3000 * time.Millisecond
+			}
+		}
+		if cfg.ConnectTimeout > 0 && cfg.ConnectTimeout < attemptTimeout {
+			attemptTimeout = cfg.ConnectTimeout
 		}
 		attemptCtx, attemptCancel := context.WithTimeout(ctx, attemptTimeout)
 		res, err := dialPhantomTLSOnce(attemptCtx, cfg, pq, isResume, sessionID, peerAckBase, peerSackMask, resumeTicket)
@@ -414,9 +421,9 @@ func dialPhantomTLSOnce(
 	peerAckBase, peerSackMask uint64,
 	resumeTicket []byte,
 ) (*PhantomTLSHandshakeResult, error) {
-	timeout := cfg.ConnectTimeout
-	if timeout <= 0 {
-		timeout = 2500 * time.Millisecond
+	timeout := 2000 * time.Millisecond
+	if cfg.ConnectTimeout > 0 && cfg.ConnectTimeout < timeout {
+		timeout = cfg.ConnectTimeout
 	}
 	d := &net.Dialer{Timeout: timeout, Control: cfg.DialControl}
 	rawConn, err := d.DialContext(ctx, "tcp", cfg.Address)

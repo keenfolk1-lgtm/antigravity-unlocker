@@ -830,7 +830,7 @@ func testUpdateManifestDoc(ver, sha string) *core.ManifestDocument {
 		LatestVersion: ver,
 		PlatformAssets: map[string]core.PlatformAsset{
 			core.PlatformAssetKeyWindowsV4AMD64: {
-				URL:    "https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/download/v4.2.6/PixelTunnel_v4.exe",
+				URL:    "https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/download/v" + strings.TrimPrefix(ver, "v") + "/PixelTunnel_v4.exe",
 				SHA256: sha,
 			},
 		},
@@ -839,7 +839,7 @@ func testUpdateManifestDoc(ver, sha string) *core.ManifestDocument {
 
 func TestManagerAutoUpdateGuardsAndDeduplication(t *testing.T) {
 	sha := strings.Repeat("a", 64)
-	doc := testUpdateManifestDoc("4.2.6", sha)
+	doc := testUpdateManifestDoc("4.2.7", sha)
 
 	t.Run("nil quit hook skips automatic update", func(t *testing.T) {
 		t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "")
@@ -855,7 +855,7 @@ func TestManagerAutoUpdateGuardsAndDeduplication(t *testing.T) {
 		if dlCalls.Load() != 0 {
 			t.Fatalf("expected nil quit hook to skip automatic update, got %d calls", dlCalls.Load())
 		}
-		if st := mgr.Status(); st.UpdateAvailableVersion != "v4.2.6" || st.UpdateState != "" {
+		if st := mgr.Status(); st.UpdateAvailableVersion != "v4.2.7" || st.UpdateState != "" {
 			t.Fatalf("unexpected status with nil quit hook: %+v", st)
 		}
 	})
@@ -903,7 +903,7 @@ func TestManagerSelfUpdateLifecycleTransitionsAndLaunch(t *testing.T) {
 	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "")
 
 	sha := strings.Repeat("b", 64)
-	doc := testUpdateManifestDoc("4.2.6", sha)
+	doc := testUpdateManifestDoc("4.2.7", sha)
 
 	var (
 		mu           sync.Mutex
@@ -992,7 +992,7 @@ func TestManagerSelfUpdateFailureAndManualRetry(t *testing.T) {
 	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "")
 
 	sha := strings.Repeat("c", 64)
-	doc := testUpdateManifestDoc("4.2.6", sha)
+	doc := testUpdateManifestDoc("4.2.7", sha)
 
 	var (
 		dlAttempts atomic.Int32
@@ -1072,5 +1072,80 @@ func TestManagerSelfUpdateFailureAndManualRetry(t *testing.T) {
 	}
 	if dlAttempts.Load() != 2 || !quitCalled.Load() {
 		t.Fatalf("expected retry attempt=2 and quitCalled=true, got attempts=%d quit=%v", dlAttempts.Load(), quitCalled.Load())
+	}
+}
+
+func TestRegionPulseHealthClassificationTTLAndCacheKey(t *testing.T) {
+	if st, valid := classifyRegionPulseHealth(&core.AIPulseResponse{Providers: map[string]core.AIProviderPulse{}}); valid || st != "" {
+		t.Fatalf("empty Providers must be invalid, got (%q, %v)", st, valid)
+	}
+	// Single-provider 403 (even if probeSingleAIHost tagged Status="ok") -> warn, not fail.
+	stSingle403, valid := classifyRegionPulseHealth(&core.AIPulseResponse{
+		OK: true,
+		Providers: map[string]core.AIProviderPulse{
+			"gemini": {Status: "ok", HTTPCode: 200},
+			"claude": {Status: "ok", HTTPCode: 200},
+			"openai": {Status: "ok", HTTPCode: 403},
+		},
+	})
+	if !valid || stSingle403 != "warn" {
+		t.Fatalf("expected single 403 with healthy peers -> warn, got (%q, %v)", stSingle403, valid)
+	}
+	// Single-provider down/timeout with healthy peers -> warn, not fail.
+	stSingleDown, _ := classifyRegionPulseHealth(&core.AIPulseResponse{
+		OK: true,
+		Providers: map[string]core.AIProviderPulse{
+			"gemini": {Status: "ok", HTTPCode: 200},
+			"claude": {Status: "ok", HTTPCode: 200},
+			"openai": {Status: "down", HTTPCode: 0},
+		},
+	})
+	if stSingleDown != "warn" {
+		t.Fatalf("expected single down with healthy peers -> warn, got %q", stSingleDown)
+	}
+	// Multi-provider 403 or all-down -> fail.
+	stMulti403, _ := classifyRegionPulseHealth(&core.AIPulseResponse{
+		OK: true,
+		Providers: map[string]core.AIProviderPulse{
+			"gemini": {Status: "ok", HTTPCode: 200},
+			"claude": {Status: "ok", HTTPCode: 403},
+			"openai": {Status: "ok", HTTPCode: 403},
+		},
+	})
+	if stMulti403 != "fail" {
+		t.Fatalf("expected >=2 403s -> fail, got %q", stMulti403)
+	}
+
+	// snapshotRegionHealth uses m.now() cleanly for 3m warn/fail vs 10m ok expiry.
+	mgr := NewManager(newTestUpdateStore(t))
+	cur := time.Date(2026, 12, 8, 19, 0, 0, 0, time.UTC)
+	mgr.nowFn = func() time.Time { return cur }
+	mgr.pulseMu.Lock()
+	mgr.regionHealth["NL"] = regionHealthEntry{state: "warn", expiresAt: cur.Add(3 * time.Minute)}
+	mgr.regionHealth["AT"] = regionHealthEntry{state: "ok", expiresAt: cur.Add(10 * time.Minute)}
+	mgr.pulseMu.Unlock()
+
+	cur = cur.Add(4 * time.Minute)
+	snap := mgr.snapshotRegionHealth()
+	if _, hasNL := snap["NL"]; hasNL {
+		t.Fatalf("expected 3m warn entry for NL to expire at +4m, got %+v", snap)
+	}
+	if snap["AT"] != "ok" {
+		t.Fatalf("expected 10m ok entry for AT to remain at +4m, got %+v", snap)
+	}
+
+	// XRayRunner.QueryAIPulse cache bypasses stale node entry when ActiveNode changes.
+	cfg := core.DefaultEngineConfig()
+	cfg.ActiveNode = core.NodeConfig{Name: "Phantom-TLS:ptls-nl-heise"}
+	xr := core.NewXRayRunner(func() *core.EngineConfig { return cfg }, nil, nil, nil)
+	xr.InvalidateAIPulseCache()
+	first := xr.QueryAIPulse(context.Background())
+	if first == nil || first.Cached {
+		t.Fatalf("expected initial uncached QueryAIPulse response, got %+v", first)
+	}
+	cfg.ActiveNode.Name = "Phantom-TLS:ptls-at-heise"
+	second := xr.QueryAIPulse(context.Background())
+	if second != nil && second.Cached {
+		t.Fatalf("expected QueryAIPulse to bypass cache when ActiveNode changed, got Cached=true")
 	}
 }

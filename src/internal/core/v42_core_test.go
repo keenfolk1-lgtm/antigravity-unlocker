@@ -1843,3 +1843,711 @@ func TestWatchdogSustainedHydra16CongestionAndDiagMatrix(t *testing.T) {
 		}
 	})
 }
+
+type frameFeedCarrier struct {
+	name   string
+	rxCh   chan []byte
+	closeC chan struct{}
+	closed atomic.Bool
+}
+
+func (c *frameFeedCarrier) SendFrameRecord(_ context.Context, _ []byte) error {
+	if c.closed.Load() {
+		return errors.New("closed")
+	}
+	return nil
+}
+
+func (c *frameFeedCarrier) RecvFrameRecord(ctx context.Context) ([]byte, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-c.closeC:
+		return nil, io.EOF
+	case b := <-c.rxCh:
+		return b, nil
+	}
+}
+
+func (c *frameFeedCarrier) IsReliableStream() bool { return true }
+func (c *frameFeedCarrier) Name() string           { return c.name }
+func (c *frameFeedCarrier) Close() error {
+	if c.closed.CompareAndSwap(false, true) && c.closeC != nil {
+		close(c.closeC)
+	}
+	return nil
+}
+
+func TestCarrierAgeMonotonicAcrossFramesAndResetOnSwitch(t *testing.T) {
+	c1 := &frameFeedCarrier{name: "phantom-tls", rxCh: make(chan []byte, 4), closeC: make(chan struct{})}
+	sess := NewPWP5Session(context.Background(), c1, PWP5SessionConfig{
+		SessionID:      701,
+		MaxReplayBytes: PWP5DefaultClientReplayBytes,
+	})
+	defer func() { _ = sess.Close() }()
+
+	sess.carrierAttachedNano.Store(time.Now().Add(-60 * time.Second).UnixNano())
+	sess.pingRTTNanos.Store(int64(1500 * time.Millisecond))
+	sess.lastPongNanos.Store(time.Now().UnixNano())
+	sess.lastPongRawRTTNanos.Store(int64(1500 * time.Millisecond))
+	sess.rttNanos.Store(int64(1500 * time.Millisecond))
+	sess.phantomDegradeTicks.Store(2)
+
+	wasteWire, err := (PWP5Frame{Type: PWP5FrameWaste, Payload: []byte("ok")}).Marshal()
+	if err != nil {
+		t.Fatalf("marshal waste frame: %v", err)
+	}
+	c1.rxCh <- wasteWire
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && sess.rxBytes.Load() == 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if sess.rxBytes.Load() == 0 {
+		t.Fatal("expected runCarrierReader to deliver frame")
+	}
+	if age := sess.CarrierAge(time.Now()); age < 55*time.Second {
+		t.Fatalf("CarrierAge must NOT reset on incoming frames: got %v", age)
+	}
+
+	c2 := &frameFeedCarrier{name: "phantom-tls", rxCh: make(chan []byte, 4), closeC: make(chan struct{})}
+	if err := sess.SwitchCarrierWithPeerAck(c2, 0, 0, false); err != nil {
+		t.Fatalf("SwitchCarrierWithPeerAck: %v", err)
+	}
+	if got := sess.phantomDegradeTicks.Load(); got != 0 {
+		t.Fatalf("expected phantomDegradeTicks reset on switch, got %d", got)
+	}
+	if raw, age := sess.LastPongRawRTT(); raw != 0 || age != -1 {
+		t.Fatalf("expected LastPongRawRTT reset on switch, got raw=%v age=%v", raw, age)
+	}
+	if _, _, _, rtt := sess.Stats(); rtt != 0 {
+		t.Fatalf("expected Stats() rtt reset on switch, got %v", rtt)
+	}
+}
+
+func TestGraduatedPhantomNegCacheAndHydrationNoStretch(t *testing.T) {
+	store := NewNetProfileStore(filepath.Join(t.TempDir(), "net_profile_v1.json"))
+	defer store.Close()
+
+	cfg := DefaultEngineConfig()
+	m := NewMuxManager(cfg, nil)
+	m.netProfiles = store
+	defer m.Close()
+
+	netFP := m.currentNetFingerprint()
+	vtID := "ptls-at-heise"
+
+	// 1. 1st transient failure -> 90s in-memory only (NOT persisted to netProfiles).
+	m.recordPhantomFailure(netFP, vtID, context.DeadlineExceeded)
+	if !m.isPhantomNegCached(netFP, vtID) {
+		t.Fatalf("expected %s to be negative-cached after 1st transient failure", vtID)
+	}
+	if ent, ok := store.Get(netFP); ok && ent.PhantomNegUntil[vtID] > 0 {
+		t.Fatalf("1st transient failure must NOT persist 10m disk ban: %+v", ent.PhantomNegUntil)
+	}
+
+	// 2. Concurrent/duplicate failure inside active neg-cache window must NOT escalate to disk ban.
+	m.recordPhantomFailure(netFP, vtID, context.DeadlineExceeded)
+	if ent, ok := store.Get(netFP); ok && ent.PhantomNegUntil[vtID] > 0 {
+		t.Fatalf("duplicate failure during active 90s window must NOT escalate to disk: %+v", ent.PhantomNegUntil)
+	}
+
+	// 3. Simulate 90s expiry + past 10s debounce -> 2nd transient failure escalates to 10m + disk.
+	m.phantomNegMu.Lock()
+	m.phantomNegCache[phantomNegKey(netFP, vtID)] = time.Now().Add(-time.Second)
+	ft := m.phantomTransientFails[phantomNegKey(netFP, vtID)]
+	ft.lastAt = time.Now().Add(-15 * time.Second)
+	m.phantomTransientFails[phantomNegKey(netFP, vtID)] = ft
+	m.phantomNegMu.Unlock()
+
+	m.recordPhantomFailure(netFP, vtID, context.DeadlineExceeded)
+	if ent, ok := store.Get(netFP); !ok || ent.PhantomNegUntil[vtID] == 0 {
+		t.Fatalf("expected 2nd transient failure within 5m window to persist 10m disk ban")
+	}
+
+	// 4. Genuine partial-bytes ErrTSPUFreeze16KB -> immediate 10m + disk; 0-byte timeout -> NOT ErrTSPUFreeze16KB.
+	m.recordPhantomFailure(netFP, "ptls-16kb", fmt.Errorf("%w: read 16384/36864", ErrTSPUFreeze16KB))
+	if ent, ok := store.Get(netFP); !ok || ent.PhantomNegUntil["ptls-16kb"] == 0 {
+		t.Fatalf("expected genuine ErrTSPUFreeze16KB to persist 10m disk ban immediately")
+	}
+
+	deadStub := &stubPWP5Carrier{name: "phantom-tls", recvCh: make(chan struct{})}
+	deadSess := NewPWP5Session(context.Background(), deadStub, PWP5SessionConfig{SessionID: 702, MaxReplayBytes: PWP5DefaultClientReplayBytes})
+	defer func() { _ = deadSess.Close() }()
+	probeErr := probePWP5Session36KB(context.Background(), deadSess, 40*time.Millisecond)
+	if probeErr == nil || errors.Is(probeErr, ErrTSPUFreeze16KB) {
+		t.Fatalf("0-byte 36KB probe timeout must NOT be classified as ErrTSPUFreeze16KB, got %v", probeErr)
+	}
+
+	// 5. Hydration with 30s remaining TTL must NOT stretch to 10m.
+	shortUntil := time.Now().Add(30 * time.Second)
+	m.recordPhantomNegCacheUntil(netFP, "ptls-hydrate", shortUntil)
+	m.phantomNegMu.Lock()
+	gotUntil := m.phantomNegCache[phantomNegKey(netFP, "ptls-hydrate")]
+	m.phantomNegMu.Unlock()
+	if rem := time.Until(gotUntil); rem <= 15*time.Second || rem > 40*time.Second {
+		t.Fatalf("expected hydrated TTL ~30s without 10m stretch, got %v", rem)
+	}
+}
+
+func TestWatchdogPhantomSustainedDegradationAndAutoCrossOriginMBB(t *testing.T) {
+	resetRTT := func() {
+		v5PhantomRTTMu.Lock()
+		v5PhantomRTTCache = make(map[string]v5PhantomRTTEntry)
+		v5PhantomRTTMu.Unlock()
+	}
+	resetRTT()
+	defer resetRTT()
+
+	cfg := DefaultEngineConfig()
+	cfg.TransportProfile = "auto"
+	cfg.PreferredRegion = "auto"
+	cfg.V5Transports = []V5TransportEntry{
+		{ID: "ptls-nl-heise", Region: "NL", Carrier: "phantom-tls", Endpoint: "46.8.112.107:443", SNI: "www.heise.de"},
+		{ID: "ptls-at-heise", Region: "AT", Carrier: "phantom-tls", Endpoint: "45.88.183.168:443", SNI: "www.heise.de"},
+	}
+	m := NewMuxManager(cfg, nil)
+	defer m.Close()
+
+	// 1. Stale Pong (> 25s) with high rawRTT must NOT trip phantomDegradeTicks.
+	ptStub := &stubPWP5Carrier{name: "phantom-tls", recvCh: make(chan struct{})}
+	sess := NewPWP5Session(context.Background(), ptStub, PWP5SessionConfig{
+		SessionID:      703,
+		MaxReplayBytes: PWP5DefaultClientReplayBytes,
+	})
+	defer func() { _ = sess.Close() }()
+	if _, err := sess.OpenStream(context.Background(), "example.com:443", nil); err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	sess.reliability.mu.Lock()
+	sess.reliability.unacked = make(map[uint64]*pwp5InflightEntry)
+	sess.reliability.unackedBytes = 0
+	sess.reliability.mu.Unlock()
+	sess.lastRxNano.Store(time.Now().UnixNano())
+	sess.lastPongNanos.Store(time.Now().Add(-35 * time.Second).UnixNano())
+	sess.lastPongRawRTTNanos.Store(int64(1800 * time.Millisecond))
+
+	m.checkPWP5SessionWatchdog(sess, "ai", false, time.Now())
+	if got := sess.phantomDegradeTicks.Load(); got != 0 {
+		t.Fatalf("stale Pong must not increment phantomDegradeTicks, got %d", got)
+	}
+
+	// 2. Bulk session saturation must NOT increment phantomDegradeTicks or degrade originHost.
+	sess.lastPongNanos.Store(time.Now().UnixNano())
+	m.checkPWP5SessionWatchdog(sess, "media", true, time.Now())
+	if got := sess.phantomDegradeTicks.Load(); got != 0 {
+		t.Fatalf("bulk session must not trip phantomDegradeTicks, got %d", got)
+	}
+
+	// 3. Fresh Pong >= 1200ms for 3 ticks on primary AI Phantom-TLS triggers migration, degrades originHost & invalidates RTT cache.
+	v5PhantomRTTMu.Lock()
+	v5PhantomRTTCache["46.8.112.107:443"] = v5PhantomRTTEntry{rtt: 50 * time.Millisecond, ok: true, expiresAt: time.Now().Add(3 * time.Minute)}
+	v5PhantomRTTMu.Unlock()
+	m.pwp5Mu.Lock()
+	m.pwp5Sess = sess
+	m.pwp5Label = "Phantom-TLS:ptls-nl-heise"
+	m.pwp5OriginHost = "46.8.112.107"
+	m.pwp5Mu.Unlock()
+
+	for tick := 0; tick < 3; tick++ {
+		sess.lastPongNanos.Store(time.Now().UnixNano())
+		sess.lastPongRawRTTNanos.Store(int64(1800 * time.Millisecond))
+		m.checkPWP5SessionWatchdog(sess, "ai", false, time.Now())
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !m.isPhantomHostDegraded("46.8.112.107") {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !m.isPhantomHostDegraded("46.8.112.107") {
+		t.Fatalf("expected 3 consecutive degraded Phantom-TLS ticks to mark 46.8.112.107 degraded")
+	}
+	v5PhantomRTTMu.Lock()
+	_, rttStillCached := v5PhantomRTTCache["46.8.112.107:443"]
+	v5PhantomRTTMu.Unlock()
+	if rttStillCached {
+		t.Fatalf("expected degraded host RTT cache entry to be invalidated")
+	}
+
+	// 4. Non-failClosed sticky region NL keeps NL ordered ahead of AT even when degraded.
+	pinnedNL := orderV5TransportsByRegionStrict(cfg.V5Transports, "NL", false)
+	if len(pinnedNL) != 2 || pinnedNL[0].ID != "ptls-nl-heise" {
+		t.Fatalf("non-failClosed sticky NL must keep NL first, got %+v", pinnedNL)
+	}
+}
+
+func TestDiagMatrixSummaryNotesPartialDirectFailure(t *testing.T) {
+	clsCF, sumCF := classifyDiagMatrix([]DiagMatrixProbe{
+		{Target: "Direct-NL (46.8.112.107:443)", TCPMs: 0, Detail: "tcp_fail: timeout"},
+		{Target: "Standby-AT (45.88.183.168:443)", TCPMs: 60, TLSOK: true, PhantomOK: true, Probe36KB: true},
+		{Target: "Cloudflare (ws.pixelstore.space)", TCPMs: 41, TLSOK: true, Hydra4KBMs: 630, Probe36KB: false},
+	})
+	if clsCF != "CF_ONLY_16KB" || !strings.Contains(sumCF, "недоступен") {
+		t.Fatalf("expected CF_ONLY_16KB noting partial outage, got (%q, %q)", clsCF, sumCF)
+	}
+	clsOK, sumOK := classifyDiagMatrix([]DiagMatrixProbe{
+		{Target: "Direct-NL (46.8.112.107:443)", TCPMs: 0, Detail: "tcp_fail: timeout"},
+		{Target: "Standby-AT (45.88.183.168:443)", TCPMs: 60, TLSOK: true, PhantomOK: true, Probe36KB: true},
+		{Target: "Cloudflare (ws.pixelstore.space)", TCPMs: 41, TLSOK: true, Probe36KB: true},
+	})
+	if clsOK != "HEALTHY" || !strings.Contains(sumOK, "недоступен") {
+		t.Fatalf("expected HEALTHY noting partial outage, got (%q, %q)", clsOK, sumOK)
+	}
+}
+
+func TestWatchdogUnackedBlindSpotAckProgressAndBulkStall(t *testing.T) {
+	cfg := DefaultEngineConfig()
+	cfg.TransportProfile = "auto"
+	cfg.PreferredRegion = "auto"
+	m := NewMuxManager(cfg, nil)
+	defer m.Close()
+
+	// 1. Slow-uplink continuous ACK progress (unackedAge=4.5s, lastAckProgress=now-500ms) must NOT false-trigger stall.
+	slowStub := &stubPWP5Carrier{name: "phantom-tls", recvCh: make(chan struct{})}
+	slowSess := NewPWP5Session(context.Background(), slowStub, PWP5SessionConfig{
+		SessionID:      801,
+		MaxReplayBytes: PWP5DefaultClientReplayBytes,
+	})
+	defer func() { _ = slowSess.Close() }()
+	now := time.Now()
+	slowSess.reliability.mu.Lock()
+	slowSess.reliability.unacked[1] = &pwp5InflightEntry{
+		frame:       PWP5Frame{Type: PWP5FrameData, StreamID: 3, ReliableSeq: 1},
+		wireBytes:   128,
+		firstSentAt: now.Add(-4500 * time.Millisecond),
+		sentAt:      now.Add(-4500 * time.Millisecond),
+	}
+	slowSess.reliability.unackedBytes = 128
+	slowSess.reliability.lastAckProgress = now.Add(-500 * time.Millisecond)
+	slowSess.reliability.mu.Unlock()
+	m.pwp5Mu.Lock()
+	m.pwp5Sess = slowSess
+	m.pwp5Label = "Phantom-TLS:ptls-at-heise"
+	m.pwp5OriginHost = "45.88.183.168"
+	m.pwp5Mu.Unlock()
+
+	m.checkPWP5SessionWatchdog(slowSess, "ai", false, now)
+	time.Sleep(40 * time.Millisecond)
+	if slowSess.Closed() || m.isPhantomHostDegraded("45.88.183.168") {
+		t.Fatalf("continuous ACK progress on slow uplink must NOT trigger proactive stall or degrade AT")
+	}
+
+	// 2. Closed stream (activeStreams == 0, queuedFrames == 0) with unackedAge=4.5s and NO ACK progress MUST migrate and degrade host.
+	stalledStub := &stubPWP5Carrier{name: "phantom-tls", recvCh: make(chan struct{})}
+	stalledSess := NewPWP5Session(context.Background(), stalledStub, PWP5SessionConfig{
+		SessionID:      802,
+		MaxReplayBytes: PWP5DefaultClientReplayBytes,
+	})
+	defer func() { _ = stalledSess.Close() }()
+	stalledSess.reliability.mu.Lock()
+	stalledSess.reliability.unacked[1] = &pwp5InflightEntry{
+		frame:       PWP5Frame{Type: PWP5FrameFin, StreamID: 3, ReliableSeq: 1},
+		wireBytes:   64,
+		firstSentAt: now.Add(-4500 * time.Millisecond),
+		sentAt:      now.Add(-4500 * time.Millisecond),
+	}
+	stalledSess.reliability.unackedBytes = 64
+	stalledSess.reliability.mu.Unlock()
+	m.pwp5Mu.Lock()
+	m.pwp5Sess = stalledSess
+	m.pwp5Label = "Phantom-TLS:ptls-nl-heise"
+	m.pwp5OriginHost = "46.8.112.107"
+	m.pwp5Mu.Unlock()
+
+	m.checkPWP5SessionWatchdog(stalledSess, "ai", false, now)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !m.isPhantomHostDegraded("46.8.112.107") {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !m.isPhantomHostDegraded("46.8.112.107") {
+		t.Fatalf("expected closed-stream 4.5s unacked stall to trigger migration and degrade 46.8.112.107")
+	}
+
+	// 3. Bulk session hard unacked stall (6s > bulk 5s thresh) MUST degrade origin and close bulk without touching AI session.
+	aiAliveStub := &stubPWP5Carrier{name: "phantom-tls", recvCh: make(chan struct{})}
+	aiAliveSess := NewPWP5Session(context.Background(), aiAliveStub, PWP5SessionConfig{
+		SessionID:      803,
+		MaxReplayBytes: PWP5DefaultClientReplayBytes,
+	})
+	defer func() { _ = aiAliveSess.Close() }()
+	bulkStub := &stubPWP5Carrier{name: "phantom-tls", recvCh: make(chan struct{})}
+	bulkSess := NewPWP5Session(context.Background(), bulkStub, PWP5SessionConfig{
+		SessionID:      804,
+		MaxReplayBytes: PWP5DefaultClientReplayBytes,
+	})
+	defer func() { _ = bulkSess.Close() }()
+	bulkSess.reliability.mu.Lock()
+	bulkSess.reliability.unacked[1] = &pwp5InflightEntry{
+		frame:       PWP5Frame{Type: PWP5FrameSyn, StreamID: 5, ReliableSeq: 1},
+		wireBytes:   96,
+		firstSentAt: now.Add(-6 * time.Second),
+		sentAt:      now.Add(-6 * time.Second),
+	}
+	bulkSess.reliability.unackedBytes = 96
+	bulkSess.reliability.mu.Unlock()
+
+	m.pwp5Mu.Lock()
+	m.pwp5Sess = aiAliveSess
+	m.pwp5Label = "Phantom-TLS:ptls-at-heise"
+	m.pwp5OriginHost = "45.88.183.168"
+	m.pwp5BulkSess = bulkSess
+	m.pwp5BulkLabel = "Phantom-TLS:ptls-nl-svt"
+	m.pwp5BulkOriginHost = "198.51.100.77"
+	m.pwp5Mu.Unlock()
+
+	m.checkPWP5SessionWatchdog(bulkSess, "media", true, now)
+	deadline2 := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline2) && !m.isPhantomHostDegraded("198.51.100.77") {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !m.isPhantomHostDegraded("198.51.100.77") {
+		t.Fatalf("expected stalled bulk session to degrade 198.51.100.77")
+	}
+	if aiAliveSess.Closed() {
+		t.Fatalf("bulk watchdog migration must not disturb healthy AI session")
+	}
+}
+
+func TestClearNegativeCachesPreservesDegradedHostsAndWakeClears(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "net_profile_v1.json")
+	store := NewNetProfileStore(path)
+	defer store.Close()
+
+	cfg := DefaultEngineConfig()
+	m := NewMuxManager(cfg, nil)
+	m.netProfiles = store
+	defer m.Close()
+
+	netFP := "test-fp-auto"
+	m.netFP.Store(netFP)
+	m.recordPhantomNegCache(netFP, "ptls-nl-svt")
+	m.markPhantomHostDegraded("46.8.112.107", 5*time.Minute)
+
+	m.ClearNegativeCachesForNetFP()
+	if m.isPhantomNegCached(netFP, "ptls-nl-svt") {
+		t.Fatalf("expected ClearNegativeCachesForNetFP to clear phantomNegCache")
+	}
+	if !m.isPhantomHostDegraded("46.8.112.107") {
+		t.Fatalf("expected ClearNegativeCachesForNetFP to preserve in-memory degraded host")
+	}
+	if ent, ok := store.Get(netFP); !ok || ent.DegradedHosts["46.8.112.107"] == 0 {
+		t.Fatalf("expected ClearNegativeCachesForNetFP to preserve persisted DegradedHosts, got %+v", ent.DegradedHosts)
+	}
+
+	// Simulate TriggerInstantWake("network_change") after instantWakeWatchLoop already updated m.netFP.
+	m.mu.Lock()
+	m.cfg = nil // offline-safe TriggerInstantWake (WarmConnect skips dial cleanly)
+	m.mu.Unlock()
+	_, _ = m.TriggerInstantWake("network_change")
+
+	curFP := m.currentNetFingerprint()
+	if m.isPhantomHostDegraded("46.8.112.107") {
+		t.Fatalf("expected TriggerInstantWake(network_change) to clear in-memory degraded host")
+	}
+	if ent, ok := store.Get(curFP); ok && len(ent.DegradedHosts) != 0 {
+		t.Fatalf("expected TriggerInstantWake(network_change) to clear persisted DegradedHosts, got %+v", ent.DegradedHosts)
+	}
+}
+
+func TestDegradedHostGraduatedTTLAndHydration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "net_profile_v1.json")
+	store := NewNetProfileStore(path)
+	defer store.Close()
+
+	cfg := DefaultEngineConfig()
+	m := NewMuxManager(cfg, nil)
+	m.netProfiles = store
+	defer m.Close()
+
+	netFP := "test-fp-grad"
+	m.netFP.Store(netFP)
+
+	// 1st stall -> 5m; concurrent stall while still active must NOT double-escalate to 15m.
+	m.markPhantomHostDegraded("46.8.112.107", phantomHostDegradedTTL)
+	m.markPhantomHostDegraded("46.8.112.107", phantomHostDegradedTTL)
+	m.phantomNegMu.Lock()
+	firstUntil := m.phantomDegradedHosts["46.8.112.107"]
+	m.phantomNegMu.Unlock()
+	if rem := time.Until(firstUntil); rem < 4*time.Minute || rem > 6*time.Minute {
+		t.Fatalf("expected 5m TTL without concurrent double-escalation, got %v", rem)
+	}
+
+	// Simulate expiry of 1st ban within 30m window -> 2nd stall escalates to 15m and persists.
+	m.phantomNegMu.Lock()
+	m.phantomDegradedHosts["46.8.112.107"] = time.Now().Add(-time.Second)
+	m.phantomNegMu.Unlock()
+	m.markPhantomHostDegraded("46.8.112.107", phantomHostDegradedTTL)
+	m.phantomNegMu.Lock()
+	secondUntil := m.phantomDegradedHosts["46.8.112.107"]
+	m.phantomNegMu.Unlock()
+	if rem := time.Until(secondUntil); rem < 14*time.Minute || rem > 16*time.Minute {
+		t.Fatalf("expected 2nd stall within 30m window to escalate to 15m, got %v", rem)
+	}
+
+	// Fresh MuxManager sharing netProfiles hydrates persisted DegradedHosts.
+	m2 := NewMuxManager(cfg, nil)
+	m2.netProfiles = store
+	defer m2.Close()
+	m2.hydrateNetProfileHints(netFP)
+	if !m2.isPhantomHostDegraded("46.8.112.107") {
+		t.Fatalf("expected fresh MuxManager to hydrate persisted degraded host from NetProfileStore")
+	}
+}
+
+func TestProbePWP5Session36KBCancelUnblocksImmediately(t *testing.T) {
+	stub := &stubPWP5Carrier{name: "phantom-tls", recvCh: make(chan struct{})}
+	sess := NewPWP5Session(context.Background(), stub, PWP5SessionConfig{
+		SessionID:      805,
+		MaxReplayBytes: PWP5DefaultClientReplayBytes,
+	})
+	defer func() { _ = sess.Close() }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Feed 1KB once the probe stream opens, then cancel ctx mid-36KB probe.
+	go func() {
+		deadline := time.Now().Add(500 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			var sid uint32
+			sess.streamsMu.RLock()
+			for id := range sess.streams {
+				sid = id
+				break
+			}
+			sess.streamsMu.RUnlock()
+			if sid != 0 {
+				sess.dispatchFrame(PWP5Frame{Type: PWP5FrameData, StreamID: sid, Payload: make([]byte, 1024)})
+				time.Sleep(20 * time.Millisecond)
+				cancel()
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+
+	start := time.Now()
+	err := probePWP5Session36KB(ctx, sess, 3*time.Second)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatalf("expected canceled 36KB probe to return error")
+	}
+	if elapsed > 400*time.Millisecond {
+		t.Fatalf("expected canceled 36KB probe to unblock immediately, took %v", elapsed)
+	}
+	if errors.Is(err, ErrTSPUFreeze16KB) {
+		t.Fatalf("canceled 36KB probe must NOT be classified as ErrTSPUFreeze16KB, got %v", err)
+	}
+}
+
+func TestSoftDegradationCadenceUploadGuardAndLastSessionPreservation(t *testing.T) {
+	cfg := DefaultEngineConfig()
+	cfg.TransportProfile = "auto"
+	cfg.PreferredRegion = "auto"
+	cfg.V5Transports = []V5TransportEntry{
+		{ID: "ptls-at-heise", Region: "AT", Carrier: "phantom-tls", Endpoint: "45.88.183.168:443", SNI: "www.heise.de"},
+	}
+	m := NewMuxManager(cfg, nil)
+	defer m.Close()
+
+	stub := &stubPWP5Carrier{name: "phantom-tls", recvCh: make(chan struct{})}
+	sess := NewPWP5Session(context.Background(), stub, PWP5SessionConfig{
+		SessionID:      901,
+		MaxReplayBytes: PWP5DefaultClientReplayBytes,
+	})
+	defer func() { _ = sess.Close() }()
+	if _, err := sess.OpenStream(context.Background(), "example.com:443", nil); err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	sess.lastRxNano.Store(time.Now().UnixNano())
+
+	m.pwp5Mu.Lock()
+	m.pwp5Sess = sess
+	m.pwp5Label = "Phantom-TLS:ptls-at-heise"
+	m.pwp5OriginHost = "45.88.183.168"
+	m.pwp5Mu.Unlock()
+
+	now := time.Now()
+	sess.lastPongNanos.Store(now.UnixNano())
+	sess.lastPongRawRTTNanos.Store(int64(1500 * time.Millisecond))
+
+	// 1. Fast 2.5s tick (allowSlowDegrade=false) must NOT increment phantomDegradeTicks.
+	m.checkPWP5SessionWatchdogWithTick(sess, "ai", false, now, false)
+	m.checkPWP5SessionWatchdogWithTick(sess, "ai", false, now, false)
+	if got := sess.phantomDegradeTicks.Load(); got != 0 {
+		t.Fatalf("allowSlowDegrade=false must not increment phantomDegradeTicks, got %d", got)
+	}
+
+	// 2. Unacked=2.5s with flowing ACKs (lastAckProgress=now-150ms) during upload must NOT increment ticks.
+	sess.lastPongRawRTTNanos.Store(int64(200 * time.Millisecond))
+	sess.reliability.mu.Lock()
+	sess.reliability.unacked[1] = &pwp5InflightEntry{
+		frame:       PWP5Frame{Type: PWP5FrameData, StreamID: 3, ReliableSeq: 1},
+		wireBytes:   128,
+		firstSentAt: now.Add(-2500 * time.Millisecond),
+		sentAt:      now.Add(-2500 * time.Millisecond),
+	}
+	sess.reliability.unackedBytes = 128
+	sess.reliability.lastAckProgress = now.Add(-150 * time.Millisecond)
+	sess.reliability.mu.Unlock()
+	m.checkPWP5SessionWatchdogWithTick(sess, "ai", false, now, true)
+	if got := sess.phantomDegradeTicks.Load(); got != 0 {
+		t.Fatalf("flowing ACKs on upload must not trip soft degradation, got %d", got)
+	}
+
+	// 3. Stale Pong (pongAge=10s > 8s) with high rawRTT must NOT increment ticks.
+	sess.reliability.mu.Lock()
+	sess.reliability.unacked = make(map[uint64]*pwp5InflightEntry)
+	sess.reliability.unackedBytes = 0
+	sess.reliability.lastAckProgress = time.Time{}
+	sess.reliability.mu.Unlock()
+	sess.lastPongNanos.Store(now.Add(-10 * time.Second).UnixNano())
+	sess.lastPongRawRTTNanos.Store(int64(1500 * time.Millisecond))
+	m.checkPWP5SessionWatchdogWithTick(sess, "ai", false, now, true)
+	if got := sess.phantomDegradeTicks.Load(); got != 0 {
+		t.Fatalf("10s-old Pong must not increment phantomDegradeTicks (8s window), got %d", got)
+	}
+
+	// 4. 3 slow ticks with fresh rawRTT=1500ms when NO alternative origin is reachable degrades AT
+	//    while preserving the active live session and all its streams!
+	for tick := 0; tick < 3; tick++ {
+		curNow := time.Now()
+		sess.lastPongNanos.Store(curNow.UnixNano())
+		sess.lastPongRawRTTNanos.Store(int64(1500 * time.Millisecond))
+		m.checkPWP5SessionWatchdogWithTick(sess, "ai", false, curNow, true)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !m.isPhantomHostDegraded("45.88.183.168") {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !m.isPhantomHostDegraded("45.88.183.168") {
+		t.Fatalf("expected 45.88.183.168 marked degraded after 3 soft-degradation ticks")
+	}
+	time.Sleep(100 * time.Millisecond)
+	if sess.Closed() || sess.IsDraining() {
+		t.Fatalf("soft degradation without reachable alternative must keep live session open")
+	}
+	m.pwp5Mu.Lock()
+	curSess := m.pwp5Sess
+	m.pwp5Mu.Unlock()
+	if curSess != sess {
+		t.Fatalf("expected active pwp5Sess to remain preserved")
+	}
+}
+
+func TestDirectMuxSkipsDNSAliasResolvingToExcludedOrDegradedIP(t *testing.T) {
+	cfg := DefaultEngineConfig()
+	m := NewMuxManager(cfg, nil)
+	defer m.Close()
+
+	m.markPhantomHostDegraded("46.8.112.107", 5*time.Minute)
+	resolved := []string{"45.88.183.168", "46.8.112.107", "78.17.144.143"}
+	got := m.filterDialIPs(resolved, "45.88.183.168", true)
+	if len(got) != 1 || got[0] != "78.17.144.143" {
+		t.Fatalf("expected excluded 45.88.183.168 and degraded 46.8.112.107 dropped, got %v", got)
+	}
+	gotAny := m.filterHydraAnycastAddrs([]string{"45.88.183.168:443", "46.8.112.107:443", "78.17.144.143:443"}, "45.88.183.168", true)
+	if len(gotAny) != 1 || gotAny[0] != "78.17.144.143:443" {
+		t.Fatalf("expected clean 78.17.144.143:443 only, got %v", gotAny)
+	}
+}
+
+func TestReevaluateManifestUpdateOriginDiffAndRTTDecision(t *testing.T) {
+	prev := &ManifestDocument{
+		Ver: 179606019,
+		Nodes: []NodeConfig{
+			{Name: "AT-Primary", Host: "45.88.183.168", Region: "AT"},
+			{Name: "NL-Edge-443", Host: "46.8.112.107", Region: "NL"},
+		},
+		V5Transports: []V5TransportEntry{
+			{ID: "ptls-at-heise", Region: "AT", Carrier: "phantom-tls", Endpoint: "45.88.183.168:443"},
+			{ID: "ptls-nl-heise", Region: "NL", Carrier: "phantom-tls", Endpoint: "46.8.112.107:443"},
+		},
+	}
+	added := &ManifestDocument{
+		Ver: 179606020,
+		Nodes: []NodeConfig{
+			{Name: "AT-Primary", Host: "45.88.183.168", Region: "AT"},
+			{Name: "FI-Edge-443", Host: "78.17.144.143", Region: "fi"},
+		},
+		V5Transports: []V5TransportEntry{
+			{ID: "ptls-at-heise", Region: "AT", Carrier: "phantom-tls", Endpoint: "45.88.183.168:443"},
+			{ID: "fi-phantom-443", Region: "FI", Carrier: "phantom-tls", Endpoint: "78.17.144.143:443"},
+		},
+	}
+
+	newV5, newHosts, activeRemoved := diffManifestOrigins(prev, added)
+	if len(newV5) != 1 || newV5[0].ID != "fi-phantom-443" || !newHosts["78.17.144.143"] {
+		t.Fatalf("expected newly added FI origin, got newV5=%+v newHosts=%v", newV5, newHosts)
+	}
+	if activeRemoved("45.88.183.168") {
+		t.Fatalf("45.88.183.168 is still present, must not be marked removed")
+	}
+	if !activeRemoved("46.8.112.107") {
+		t.Fatalf("46.8.112.107 was removed in new manifest, expected activeRemoved=true")
+	}
+
+	// FI 30ms vs healthy AT 125ms -> adopt.
+	if !shouldAdoptNewOriginByRTT(false, v5PhantomRTTEntry{ok: true, rtt: 125 * time.Millisecond}, v5PhantomRTTEntry{ok: true, rtt: 30 * time.Millisecond}) {
+		t.Fatalf("expected 30ms FI to be adopted over 125ms AT")
+	}
+	// Degraded current host with clean new origin -> adopt even with similar RTT.
+	if !shouldAdoptNewOriginByRTT(true, v5PhantomRTTEntry{ok: true, rtt: 40 * time.Millisecond}, v5PhantomRTTEntry{ok: true, rtt: 55 * time.Millisecond}) {
+		t.Fatalf("expected clean new origin adopted when current origin is degraded")
+	}
+	// Already fast clean current host (40ms vs 55ms, or 30ms vs 25ms) -> do NOT flap.
+	if shouldAdoptNewOriginByRTT(false, v5PhantomRTTEntry{ok: true, rtt: 40 * time.Millisecond}, v5PhantomRTTEntry{ok: true, rtt: 55 * time.Millisecond}) {
+		t.Fatalf("must not flap when new origin is slower")
+	}
+	if shouldAdoptNewOriginByRTT(false, v5PhantomRTTEntry{ok: true, rtt: 30 * time.Millisecond}, v5PhantomRTTEntry{ok: true, rtt: 25 * time.Millisecond}) {
+		t.Fatalf("must not flap for negligible 5ms difference")
+	}
+	// Lossy new origin -> never adopt.
+	if shouldAdoptNewOriginByRTT(true, v5PhantomRTTEntry{ok: true, rtt: 150 * time.Millisecond}, v5PhantomRTTEntry{ok: true, lossy: true, rtt: 20 * time.Millisecond}) {
+		t.Fatalf("lossy new origin must never be adopted")
+	}
+}
+
+type deadlineRecordingConn struct {
+	net.Conn
+	mu        sync.Mutex
+	deadlines []time.Time
+}
+
+func (d *deadlineRecordingConn) SetReadDeadline(t time.Time) error {
+	d.mu.Lock()
+	d.deadlines = append(d.deadlines, t)
+	d.mu.Unlock()
+	return d.Conn.SetReadDeadline(t)
+}
+
+func TestIdleDeadlineConnReaderRefreshesOnRead(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	rec := &deadlineRecordingConn{Conn: c1}
+	reader := &idleDeadlineConnReader{conn: rec, r: rec, idle: 90 * time.Second}
+
+	go func() {
+		_, _ = c2.Write([]byte("chunk1"))
+		_, _ = c2.Write([]byte("chunk2"))
+	}()
+
+	buf := make([]byte, 16)
+	if _, err := reader.Read(buf); err != nil {
+		t.Fatalf("first Read: %v", err)
+	}
+	time.Sleep(35 * time.Millisecond)
+	if _, err := reader.Read(buf); err != nil {
+		t.Fatalf("second Read: %v", err)
+	}
+
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if len(rec.deadlines) < 2 {
+		t.Fatalf("expected SetReadDeadline called on every Read, got %d", len(rec.deadlines))
+	}
+	if !rec.deadlines[1].After(rec.deadlines[0]) {
+		t.Fatalf("expected second deadline (%v) strictly after first (%v)", rec.deadlines[1], rec.deadlines[0])
+	}
+}

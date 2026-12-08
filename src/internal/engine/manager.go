@@ -191,11 +191,11 @@ type Manager struct {
 	updateProgressPct      int
 	updateError            string
 
-	incidents     *IncidentDetector
-	pulseMu       sync.Mutex
-	regionHealth  map[string]regionHealthEntry
-	lastPulseAt   time.Time
-	pulseInFlight bool
+	incidents         *IncidentDetector
+	pulseMu           sync.Mutex
+	regionHealth      map[string]regionHealthEntry
+	lastPulseByRegion map[string]time.Time
+	pulseInFlight     bool
 
 	resolver *core.DohResolver
 	mux      *core.MuxManager
@@ -259,6 +259,7 @@ func NewManager(store *config.Store) *Manager {
 		manifestSrc:         initSrc,
 		incidents:           NewIncidentDetector(),
 		regionHealth:        make(map[string]regionHealthEntry),
+		lastPulseByRegion:   make(map[string]time.Time),
 	}
 	if !sandbox {
 		go func() {
@@ -328,11 +329,13 @@ func (m *Manager) RefreshManifest(ctx context.Context, includeRemote bool) bool 
 		return false
 	}
 
+	var prevDoc *core.ManifestDocument
 	m.mu.Lock()
 	if !core.ManifestDocBetter(bestDoc, m.manifestDoc) {
 		m.mu.Unlock()
 		return false
 	}
+	prevDoc = m.manifestDoc
 	m.manifestDoc = bestDoc
 	m.manifestVer = bestDoc.Ver
 	m.manifestSrc = bestSrc
@@ -340,11 +343,14 @@ func (m *Manager) RefreshManifest(ctx context.Context, includeRemote bool) bool 
 	mux := m.mux
 	m.mu.Unlock()
 
+	if mOpts.VersionFilePath != "" && bestDoc.Ver > core.ReadPersistedManifestVersion(mOpts.VersionFilePath) {
+		_ = core.WritePersistedManifestVersion(mOpts.VersionFilePath, bestDoc.Ver)
+	}
 	if proxySrv != nil {
 		proxySrv.UpdateManifestDoc(bestDoc, bestSrc)
 	}
 	if mux != nil {
-		go mux.TryUpgradeFromHydra16ToPhantomTLS()
+		go mux.ReevaluateManifestUpdate(prevDoc, bestDoc)
 	}
 	if m.logs != nil {
 		m.logs.Add("INFO", "Список серверов обновлён", fmt.Sprintf("v%d (%s)", bestDoc.Ver, bestSrc))
@@ -670,18 +676,23 @@ func (m *Manager) backgroundConnectAndWatch(
 			return
 		}
 		if merr == nil && doc != nil {
+			var prevDoc *core.ManifestDocument
 			m.mu.Lock()
 			newer := core.ManifestDocBetter(doc, m.manifestDoc)
 			if newer {
+				prevDoc = m.manifestDoc
 				m.manifestDoc = doc
 				m.manifestVer = doc.Ver
 				m.manifestSrc = src
 			}
 			m.mu.Unlock()
 			if newer {
+				if mOpts.VersionFilePath != "" && doc.Ver > core.ReadPersistedManifestVersion(mOpts.VersionFilePath) {
+					_ = core.WritePersistedManifestVersion(mOpts.VersionFilePath, doc.Ver)
+				}
 				proxySrv.UpdateManifestDoc(doc, src)
 				m.logs.Add("INFO", "Список серверов обновлён", fmt.Sprintf("v%d (%s)", doc.Ver, src))
-				go muxMgr.TryUpgradeFromHydra16ToPhantomTLS()
+				go muxMgr.ReevaluateManifestUpdate(prevDoc, doc)
 				m.checkManifestForAppUpdate(doc)
 			}
 		} else if merr != nil {
@@ -1008,6 +1019,7 @@ func (m *Manager) ForceReconnectProfile(ctx context.Context, profile string) err
 	if !running || sandbox || mux == nil {
 		return nil
 	}
+	m.clearRegionHealthCache("")
 	m.logs.Add("INFO", "Принудительный реконнект PWP-5 (свежая сессия)", profile)
 	return mux.ForceReconnectProfile(ctx, profile, core.DPIProfile(dpiProfileFor(profile)))
 }
@@ -1026,6 +1038,7 @@ func (m *Manager) SwitchRegion(ctx context.Context, region string, hardCut bool)
 	if !running || sandbox || mux == nil {
 		return nil
 	}
+	m.clearRegionHealthCache(region)
 	m.logs.Add("INFO", "Переключение региона выхода", fmt.Sprintf("%s (failClosed=%v)", region, cfg.FailClosedRegion))
 	return mux.SwitchRegion(ctx, region, cfg.FailClosedRegion, hardCut)
 }
@@ -1881,6 +1894,7 @@ func (m *Manager) ClearNegativeCachesForNetFP() {
 	if mux != nil {
 		mux.ClearNegativeCachesForNetFP()
 	}
+	m.clearRegionHealthCache("")
 }
 
 // Clamped16KB reports whether the live PWP-5 multiplexer observed TSPU 16KB clamping.
@@ -1928,6 +1942,77 @@ func (m *Manager) detectExternalDesyncCached() string {
 	return m.cachedExtDesync
 }
 
+func (m *Manager) clearRegionHealthCache(regionCode string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	srv := m.proxySrv
+	m.mu.Unlock()
+	if srv != nil && srv.XRay() != nil {
+		srv.XRay().InvalidateAIPulseCache()
+	}
+	reg := strings.ToUpper(strings.TrimSpace(regionCode))
+	m.pulseMu.Lock()
+	if reg == "" || reg == "AUTO" {
+		m.regionHealth = make(map[string]regionHealthEntry)
+		m.lastPulseByRegion = make(map[string]time.Time)
+	} else {
+		delete(m.regionHealth, reg)
+		delete(m.lastPulseByRegion, reg)
+	}
+	m.pulseMu.Unlock()
+}
+
+func (m *Manager) currentActiveRegionCode() string {
+	if m == nil {
+		return ""
+	}
+	m.mu.Lock()
+	running := m.running
+	mux := m.mux
+	manifestDoc := m.manifestDoc
+	m.mu.Unlock()
+	if !running || mux == nil {
+		return ""
+	}
+	snap := mux.Snapshot()
+	if !snap.Connected {
+		return ""
+	}
+	activeRegion := ""
+	if connReg := inferConnectedRegionLabel(snap.ActiveNode, manifestDoc); connReg != "" {
+		activeRegion = connReg
+	}
+	return inferRegionCodeFromText(activeRegion, snap.ActiveNode)
+}
+
+func classifyRegionPulseHealth(resp *core.AIPulseResponse) (state string, valid bool) {
+	if resp == nil || len(resp.Providers) == 0 {
+		return "", false
+	}
+	var okCount, geo403Count, downCount, degradedCount int
+	for _, p := range resp.Providers {
+		switch {
+		case p.HTTPCode == 403 || p.HTTPCode == 451:
+			geo403Count++
+		case strings.EqualFold(p.Status, "down"):
+			downCount++
+		case strings.EqualFold(p.Status, "degraded"):
+			degradedCount++
+		case strings.EqualFold(p.Status, "ok"):
+			okCount++
+		}
+	}
+	if (okCount == 0 && (geo403Count > 0 || downCount > 0)) || geo403Count >= 2 {
+		return "fail", true
+	}
+	if geo403Count == 1 || downCount > 0 || degradedCount > 0 || !resp.OK {
+		return "warn", true
+	}
+	return "ok", true
+}
+
 func (m *Manager) maybeRefreshAIPulse(parentCtx context.Context, regionCode string) {
 	if parentCtx == nil || parentCtx.Err() != nil {
 		return
@@ -1938,12 +2023,23 @@ func (m *Manager) maybeRefreshAIPulse(parentCtx context.Context, regionCode stri
 	}
 	now := m.now()
 	m.pulseMu.Lock()
-	if m.pulseInFlight || (!m.lastPulseAt.IsZero() && now.Sub(m.lastPulseAt) < 5*time.Minute) {
+	if m.pulseInFlight {
+		m.pulseMu.Unlock()
+		return
+	}
+	cooldown := 90 * time.Second
+	if cur, ok := m.regionHealth[reg]; ok && now.Before(cur.expiresAt) && cur.state == "ok" {
+		cooldown = 5 * time.Minute
+	}
+	if lastAt, ok := m.lastPulseByRegion[reg]; ok && now.Sub(lastAt) < cooldown {
 		m.pulseMu.Unlock()
 		return
 	}
 	m.pulseInFlight = true
-	m.lastPulseAt = now
+	if m.lastPulseByRegion == nil {
+		m.lastPulseByRegion = make(map[string]time.Time)
+	}
+	m.lastPulseByRegion[reg] = now
 	m.pulseMu.Unlock()
 
 	go func(lifeCtx context.Context, targetReg string) {
@@ -1952,24 +2048,28 @@ func (m *Manager) maybeRefreshAIPulse(parentCtx context.Context, regionCode stri
 			m.pulseInFlight = false
 			m.pulseMu.Unlock()
 		}()
-		ctx, cancel := context.WithTimeout(lifeCtx, 4*time.Second)
+		ctx, cancel := context.WithTimeout(lifeCtx, 6*time.Second)
 		resp := m.QueryAIPulse(ctx)
+		timedOutOrCanceled := lifeCtx.Err() != nil || ctx.Err() != nil
 		cancel()
-		if resp == nil || lifeCtx.Err() != nil {
+		if timedOutOrCanceled || resp == nil {
 			return
 		}
-		state := "ok"
-		for _, p := range resp.Providers {
-			if p.HTTPCode == 403 || p.HTTPCode == 451 || strings.EqualFold(p.Status, "down") {
-				state = "fail"
-				break
-			}
-			if strings.EqualFold(p.Status, "degraded") {
-				state = "warn"
+		if rNode := strings.TrimSpace(resp.Node); rNode != "" {
+			if rCode := inferRegionCodeFromText(rNode); rCode != "" && rCode != targetReg {
+				return
 			}
 		}
-		if !resp.OK && state == "ok" {
-			state = "warn"
+		if curReg := m.currentActiveRegionCode(); curReg != targetReg {
+			return
+		}
+		state, valid := classifyRegionPulseHealth(resp)
+		if !valid {
+			return
+		}
+		ttl := 3 * time.Minute
+		if state == "ok" {
+			ttl = 10 * time.Minute
 		}
 		m.pulseMu.Lock()
 		if m.regionHealth == nil {
@@ -1977,14 +2077,14 @@ func (m *Manager) maybeRefreshAIPulse(parentCtx context.Context, regionCode stri
 		}
 		m.regionHealth[targetReg] = regionHealthEntry{
 			state:     state,
-			expiresAt: m.now().Add(10 * time.Minute),
+			expiresAt: m.now().Add(ttl),
 		}
 		m.pulseMu.Unlock()
 	}(parentCtx, reg)
 }
 
 func (m *Manager) snapshotRegionHealth() map[string]string {
-	now := time.Now()
+	now := m.now()
 	m.pulseMu.Lock()
 	defer m.pulseMu.Unlock()
 	if len(m.regionHealth) == 0 {

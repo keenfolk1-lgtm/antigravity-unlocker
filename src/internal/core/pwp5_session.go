@@ -545,6 +545,7 @@ type pwp5Reliability struct {
 	fastQueue         []uint64
 	rxDirtyAck        bool
 	rxDirtySince      time.Time
+	lastAckProgress   time.Time
 	notFullCh         chan struct{}
 	wakeCh            chan struct{}
 }
@@ -899,6 +900,13 @@ func (re *pwp5Reliability) ProcessPeerAckAt(peerAckBase, peerSackMask uint64, no
 		}
 	}
 
+	if ackedBytes > 0 {
+		ackNow := now
+		if ackNow.IsZero() {
+			ackNow = time.Now()
+		}
+		re.lastAckProgress = ackNow
+	}
 	if minBatchRTT > 0 {
 		re.updateRTTLocked(minBatchRTT)
 		rttSample = minBatchRTT
@@ -1139,6 +1147,27 @@ func (re *pwp5Reliability) OldestUnackedAge(now time.Time) time.Duration {
 	re.mu.Lock()
 	defer re.mu.Unlock()
 	return re.oldestUnackedAgeLocked(now)
+}
+
+func (re *pwp5Reliability) AckStallAge(now time.Time) time.Duration {
+	re.mu.Lock()
+	defer re.mu.Unlock()
+	if len(re.unacked) == 0 {
+		return 0
+	}
+	oldest := re.oldestUnackedAgeLocked(now)
+	if !re.lastAckProgress.IsZero() && now.After(re.lastAckProgress) {
+		if sinceAck := now.Sub(re.lastAckProgress); sinceAck < oldest {
+			return sinceAck
+		}
+	}
+	return oldest
+}
+
+func (re *pwp5Reliability) ResetAckProgress() {
+	re.mu.Lock()
+	re.lastAckProgress = time.Time{}
+	re.mu.Unlock()
 }
 
 func (re *pwp5Reliability) Metrics() PWP5ReliabilityMetrics {
@@ -1654,9 +1683,11 @@ type PWP5Session struct {
 	rttNanos              atomic.Int64
 	pingRTTNanos          atomic.Int64
 	lastPongNanos         atomic.Int64
+	lastPongRawRTTNanos   atomic.Int64
 	lastWatchdogPingNanos atomic.Int64
 	pingWatchdogActive    atomic.Bool
 	hydraCongestTicks     atomic.Int32
+	phantomDegradeTicks   atomic.Int32
 }
 
 func NewPWP5Session(parentCtx context.Context, initialCarrier PWP5Carrier, cfg PWP5SessionConfig) *PWP5Session {
@@ -1771,6 +1802,27 @@ func (s *PWP5Session) LastPongAge() time.Duration {
 	return d
 }
 
+// LastPongRawRTT returns the unsmoothed latest valid PWP5FramePong RTT and its age.
+// If no Pong has been received yet, age is -1.
+func (s *PWP5Session) LastPongRawRTT() (rtt time.Duration, age time.Duration) {
+	if s == nil {
+		return 0, -1
+	}
+	ts := s.lastPongNanos.Load()
+	if ts <= 0 {
+		return 0, -1
+	}
+	d := time.Since(time.Unix(0, ts))
+	if d < 0 {
+		d = 0
+	}
+	raw := s.lastPongRawRTTNanos.Load()
+	if raw <= 0 {
+		return 0, d
+	}
+	return time.Duration(raw), d
+}
+
 func (s *PWP5Session) Stats() (tx uint64, rx uint64, lastRx time.Time, rtt time.Duration) {
 	rttNs := s.rttNanos.Load()
 	if pingNs := s.pingRTTNanos.Load(); pingNs > 0 {
@@ -1805,6 +1857,13 @@ func (s *PWP5Session) ReliabilityMetrics() PWP5ReliabilityMetrics {
 
 func (s *PWP5Session) OldestUnackedAge(now time.Time) time.Duration {
 	return s.reliability.OldestUnackedAge(now)
+}
+
+func (s *PWP5Session) AckStallAge(now time.Time) time.Duration {
+	if s == nil {
+		return 0
+	}
+	return s.reliability.AckStallAge(now)
 }
 
 func (s *PWP5Session) OutOfOrderGapAge(now time.Time) time.Duration {
@@ -1889,6 +1948,11 @@ func (s *PWP5Session) SwitchCarrierWithPeerAck(newCarrier PWP5Carrier, peerAckBa
 	s.carrier = newCarrier
 	s.carrierAttachedNano.Store(time.Now().UnixNano())
 	s.hydraCongestTicks.Store(0)
+	s.phantomDegradeTicks.Store(0)
+	s.pingRTTNanos.Store(0)
+	s.lastPongNanos.Store(0)
+	s.lastPongRawRTTNanos.Store(0)
+	s.rttNanos.Store(0)
 	s.wg.Add(1)
 	s.carrierMu.Unlock()
 
@@ -1899,6 +1963,7 @@ func (s *PWP5Session) SwitchCarrierWithPeerAck(newCarrier PWP5Carrier, peerAckBa
 		s.shaper.SetPassthrough(newCarrier.Name() == "hydra-16")
 	}
 	s.reliability.SetUnreliableCarrier(!newCarrier.IsReliableStream())
+	s.reliability.ResetAckProgress()
 	s.reliability.signalWake()
 	go s.runCarrierReader(newCarrier, gen)
 
@@ -2007,7 +2072,6 @@ func (s *PWP5Session) runCarrierReader(c PWP5Carrier, gen uint64) {
 
 		nowNs := time.Now().UnixNano()
 		s.lastRxNano.Store(nowNs)
-		s.carrierAttachedNano.Store(nowNs)
 		s.rxBytes.Add(uint64(len(raw)))
 
 		f, err := UnmarshalPWP5Frame(raw)
@@ -2206,6 +2270,7 @@ func (s *PWP5Session) dispatchFrame(f PWP5Frame) {
 					}
 				}
 				s.lastPongNanos.Store(nowNs)
+				s.lastPongRawRTTNanos.Store(rtt)
 				s.rttNanos.Store(next)
 			}
 		}

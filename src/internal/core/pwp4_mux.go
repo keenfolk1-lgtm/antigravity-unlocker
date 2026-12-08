@@ -585,6 +585,20 @@ type MuxManager struct {
 	lastRegionErr          atomic.Value
 	phantomNegMu           sync.Mutex
 	phantomNegCache        map[string]time.Time
+	phantomDegradedHosts   map[string]time.Time
+	phantomDegradeHistory  map[string]phantomFailTrack
+	phantomTransientFails  map[string]phantomFailTrack
+}
+
+var (
+	errPWP5ProactiveStall  = errors.New("proactive stall watchdog")
+	errPWP5PingWatchdog    = errors.New("carrier ping watchdog")
+	errPWP5SoftDegradation = errors.New("sustained carrier degradation")
+)
+
+type phantomFailTrack struct {
+	count  int
+	lastAt time.Time
 }
 
 // ErrRegionUnavailable indicates no healthy transport exists in the user's strict FailClosedRegion.
@@ -745,7 +759,8 @@ func (m *MuxManager) ClearNegativeCachesForNetFP() {
 		return
 	}
 	netFP := m.currentNetFingerprint()
-	m.clearPhantomNegCache()
+	m.clearPhantomNegCache(false)
+	clearV5PhantomRTTCache()
 	clearHydra16AnycastPenalties()
 	m.mu.Lock()
 	if m.cf16KBClamped != nil {
@@ -1389,8 +1404,17 @@ func (m *MuxManager) TriggerInstantWake(reason string) (failoverMs int64, err er
 		m.resolver.CloseIdleConnections()
 	}
 	ResetUTLSSessionCache("")
-	if reason == "key_activated" || netChanged {
-		m.clearPhantomNegCache()
+	isRouteReset := reason == "key_activated" || reason == "network_change" || netChanged || reason == "power_resume" || reason == "clock_jump"
+	if isRouteReset {
+		m.clearPhantomNegCache(true)
+		clearV5PhantomRTTCache()
+		if m.netProfiles != nil {
+			curFP := m.currentNetFingerprint()
+			m.netProfiles.ClearDegradedHosts(curFP)
+			if reason == "key_activated" || reason == "network_change" || netChanged {
+				m.netProfiles.ClearNegativeHints(curFP)
+			}
+		}
 	}
 	m.closePWP5Session()
 	m.PublishXRayEvent(XRayEvent{
@@ -3248,29 +3272,63 @@ func maybeSendPWP5WatchdogPing(sess *PWP5Session, now time.Time) bool {
 }
 
 func (m *MuxManager) checkPWP5SessionWatchdog(sess *PWP5Session, role string, isBulk bool, now time.Time) {
+	m.checkPWP5SessionWatchdogWithTick(sess, role, isBulk, now, true)
+}
+
+func (m *MuxManager) checkPWP5SessionWatchdogWithTick(sess *PWP5Session, role string, isBulk bool, now time.Time, allowSlowDegrade bool) {
 	if m == nil || sess == nil || sess.Closed() || sess.IsDraining() {
 		return
 	}
 	_, _, lastRx, srtt := sess.Stats()
 	activeStreams := sess.ActiveStreamCount()
 	queuedFrames, _, _ := sess.QueueStats()
-	if activeStreams == 0 && queuedFrames == 0 {
+	unackedAge := sess.OldestUnackedAge(now)
+	gapAge := sess.OutOfOrderGapAge(now)
+	if activeStreams == 0 && queuedFrames == 0 && unackedAge == 0 && gapAge == 0 {
 		sess.hydraCongestTicks.Store(0)
+		sess.phantomDegradeTicks.Store(0)
+		canKeepalivePing := func() bool {
+			lastPingNs := sess.lastWatchdogPingNanos.Load()
+			return lastPingNs == 0 || now.Sub(time.Unix(0, lastPingNs)) >= pwp5WatchdogPingInterval
+		}
 		// Keep active primary sessions' Ping/Pong EWMA fresh every ~20s even when idle,
 		// and keep idle reliable stream carriers alive across ISP/NAT 30-45m timeouts.
 		if !isBulk {
-			if !maybeSendPWP5WatchdogPing(sess, now) && sess.IsReliableStream() && !lastRx.IsZero() && now.Sub(lastRx) >= 40*time.Second {
+			if !maybeSendPWP5WatchdogPing(sess, now) && sess.IsReliableStream() && !lastRx.IsZero() && now.Sub(lastRx) >= 40*time.Second && canKeepalivePing() {
 				sess.lastWatchdogPingNanos.Store(now.UnixNano())
 				_ = sess.SendPing()
 			}
-		} else if sess.IsReliableStream() && !lastRx.IsZero() && now.Sub(lastRx) >= 40*time.Second {
+		} else if sess.IsReliableStream() && !lastRx.IsZero() && now.Sub(lastRx) >= 40*time.Second && canKeepalivePing() {
 			sess.lastWatchdogPingNanos.Store(now.UnixNano())
 			_ = sess.SendPing()
 		}
 		return
 	}
+	reliable := sess.IsReliableStream()
 	stallThresh := 6 * time.Second
-	if srtt > 0 {
+	if reliable {
+		if isBulk {
+			stallThresh = 5 * time.Second
+			if srtt > 0 {
+				if cand := 4*srtt + 2*time.Second; cand > stallThresh {
+					stallThresh = cand
+				}
+				if stallThresh > 7*time.Second {
+					stallThresh = 7 * time.Second
+				}
+			}
+		} else {
+			stallThresh = 4 * time.Second
+			if srtt > 0 {
+				if cand := 4*srtt + 2*time.Second; cand > stallThresh {
+					stallThresh = cand
+				}
+				if stallThresh > 5*time.Second {
+					stallThresh = 5 * time.Second
+				}
+			}
+		}
+	} else if srtt > 0 {
 		if cand := 4*srtt + 3*time.Second; cand > stallThresh {
 			stallThresh = cand
 		}
@@ -3278,46 +3336,84 @@ func (m *MuxManager) checkPWP5SessionWatchdog(sess *PWP5Session, role string, is
 			stallThresh = 12 * time.Second
 		}
 	}
-	unackedAge := sess.OldestUnackedAge(now)
-	gapAge := sess.OutOfOrderGapAge(now)
-	if unackedAge > stallThresh || gapAge > stallThresh {
+	unackedStalled := unackedAge > stallThresh
+	if reliable && unackedStalled {
+		ackStallAge := sess.AckStallAge(now)
+		// Guard slow uplinks where the 256KB TCP send buffer drains continuously (peer ACKs flowing).
+		if ackStallAge < 3*time.Second && unackedAge < 10*time.Second {
+			unackedStalled = false
+		}
+	}
+	if unackedStalled || gapAge > stallThresh {
 		sess.hydraCongestTicks.Store(0)
-		go m.migratePWP5SessionForSlot(sess, nil, role, isBulk, fmt.Errorf("proactive stall watchdog: unacked=%v gap=%v thresh=%v", unackedAge.Round(time.Second), gapAge.Round(time.Second), stallThresh.Round(time.Second)))
+		sess.phantomDegradeTicks.Store(0)
+		go m.migratePWP5SessionForSlot(sess, nil, role, isBulk, fmt.Errorf("%w: unacked=%v gap=%v thresh=%v", errPWP5ProactiveStall, unackedAge.Round(time.Second), gapAge.Round(time.Second), stallThresh.Round(time.Second)))
 		return
 	}
-	// Detect sustained Hydra-16 congestion collapse (e.g. activeStreams > 0 with unackedAge >= 2s
-	// across 3 consecutive 10s ticks = 30s) even when background frames keep lastRx fresh.
-	if sess.ActiveCarrierName() == "hydra-16" && activeStreams > 0 && unackedAge >= 2*time.Second {
-		if sess.hydraCongestTicks.Add(1) >= 3 {
-			sess.hydraCongestTicks.Store(0)
-			if !isBulk && m.shouldTryAutoPhantomUpgrade() {
-				go func(s *PWP5Session) {
-					m.TryUpgradeFromHydra16ToPhantomTLS()
-					if !s.Closed() && !s.IsDraining() && s.ActiveCarrierName() == "hydra-16" {
-						m.migratePWP5SessionForSlot(s, nil, role, isBulk, fmt.Errorf("sustained hydra-16 congestion: streams=%d unacked=%v", activeStreams, unackedAge.Round(time.Millisecond)))
-					}
-				}(sess)
-			} else {
-				go m.migratePWP5SessionForSlot(sess, nil, role, isBulk, fmt.Errorf("sustained hydra-16 congestion: streams=%d unacked=%v", activeStreams, unackedAge.Round(time.Millisecond)))
+	// Detect sustained Hydra-16 congestion collapse and soft Phantom/Mux degradation on 10s cadence
+	// so brief 2.5s jitter spikes never trip migration in 5 seconds.
+	if allowSlowDegrade {
+		if sess.ActiveCarrierName() == "hydra-16" && activeStreams > 0 && unackedAge >= 2*time.Second {
+			if sess.hydraCongestTicks.Add(1) >= 3 {
+				sess.hydraCongestTicks.Store(0)
+				if !isBulk && m.shouldTryAutoPhantomUpgrade() {
+					go func(s *PWP5Session) {
+						m.TryUpgradeFromHydra16ToPhantomTLS()
+						if !s.Closed() && !s.IsDraining() && s.ActiveCarrierName() == "hydra-16" {
+							m.migratePWP5SessionForSlot(s, nil, role, isBulk, fmt.Errorf("sustained hydra-16 congestion: streams=%d unacked=%v", activeStreams, unackedAge.Round(time.Millisecond)))
+						}
+					}(sess)
+				} else {
+					go m.migratePWP5SessionForSlot(sess, nil, role, isBulk, fmt.Errorf("sustained hydra-16 congestion: streams=%d unacked=%v", activeStreams, unackedAge.Round(time.Millisecond)))
+				}
+				return
 			}
-			return
+		} else {
+			sess.hydraCongestTicks.Store(0)
 		}
-	} else {
-		sess.hydraCongestTicks.Store(0)
+
+		cName := sess.ActiveCarrierName()
+		if !isBulk && (cName == "phantom-tls" || cName == "pwp5-mux") && (activeStreams > 0 || unackedAge >= 1800*time.Millisecond) {
+			rawRTT, pongAge := sess.LastPongRawRTT()
+			ackStallAge := sess.AckStallAge(now)
+			unackedBad := unackedAge >= 1800*time.Millisecond && ackStallAge >= 1500*time.Millisecond
+			rttBad := activeStreams > 0 && pongAge >= 0 && pongAge <= 8*time.Second && rawRTT >= 1100*time.Millisecond
+			if unackedBad || rttBad {
+				if sess.phantomDegradeTicks.Add(1) >= 3 {
+					sess.phantomDegradeTicks.Store(0)
+					go m.migratePWP5SessionForSlot(sess, nil, role, isBulk, fmt.Errorf("%w (%s): streams=%d unacked=%v rtt=%v", errPWP5SoftDegradation, cName, activeStreams, unackedAge.Round(time.Millisecond), rawRTT.Round(time.Millisecond)))
+					return
+				}
+				// Force a fresh Pong before the next tick so one stale spike cannot trip 3 ticks.
+				sess.lastWatchdogPingNanos.Store(now.UnixNano())
+				_ = sess.SendPing()
+			} else {
+				sess.phantomDegradeTicks.Store(0)
+			}
+		} else {
+			sess.phantomDegradeTicks.Store(0)
+		}
 	}
 	// Run active Ping + lastRx liveness verification for ALL carriers (both Phantom-TLS AND Hydra-16),
 	// catching silent blackholes, one-way channels, and txLoop/scheduler backpressure stalls.
 	pingIdleThresh := 15 * time.Second
+	if reliable {
+		pingIdleThresh = 8 * time.Second
+	}
 	if queuedFrames > 0 && stallThresh < pingIdleThresh {
 		pingIdleThresh = stallThresh
 	}
-	if !lastRx.IsZero() && now.Sub(lastRx) > pingIdleThresh {
+	if (activeStreams > 0 || queuedFrames > 0) && !lastRx.IsZero() && now.Sub(lastRx) > pingIdleThresh {
 		if sess.TryBeginPingWatchdog() {
 			sess.lastWatchdogPingNanos.Store(now.UnixNano())
 			_ = sess.SendPing()
 			grace := m.pwp5StreamPingGrace
 			if grace <= 0 {
-				grace = 3 * time.Second
+				if reliable {
+					grace = 2500 * time.Millisecond
+				} else {
+					grace = 3 * time.Second
+				}
 			}
 			go func(s *PWP5Session, baselineRx time.Time, wait time.Duration) {
 				defer s.EndPingWatchdog()
@@ -3340,7 +3436,7 @@ func (m *MuxManager) checkPWP5SessionWatchdog(sess *PWP5Session, role string, is
 						return
 					}
 					qFrames, _, _ := s.QueueStats()
-					if s.ActiveStreamCount() == 0 && qFrames == 0 {
+					if s.ActiveStreamCount() == 0 && qFrames == 0 && s.OldestUnackedAge(time.Now()) == 0 {
 						return
 					}
 					_, _, curRx, _ := s.Stats()
@@ -3348,31 +3444,38 @@ func (m *MuxManager) checkPWP5SessionWatchdog(sess *PWP5Session, role string, is
 						return
 					}
 				}
-				m.migratePWP5SessionForSlot(s, nil, role, isBulk, fmt.Errorf("carrier ping watchdog (%s): 2 missed ping probes", s.ActiveCarrierName()))
+				m.migratePWP5SessionForSlot(s, nil, role, isBulk, fmt.Errorf("%w (%s): 2 missed ping probes", errPWP5PingWatchdog, s.ActiveCarrierName()))
 			}(sess, lastRx, grace)
 		}
 		return
 	}
-	maybeSendPWP5WatchdogPing(sess, now)
+	if !isBulk {
+		maybeSendPWP5WatchdogPing(sess, now)
+	}
 }
 
 func (m *MuxManager) standbyMaintenanceLoop() {
-	// Keep standby session warm and probe health periodically via FramePing
-	ticker := time.NewTicker(10 * time.Second)
+	// Poll reliable PWP-5 carriers every 2.5s while keeping Hydra-16 congestion & legacy maintenance at 10s cadence.
+	ticker := time.NewTicker(2500 * time.Millisecond)
 	defer ticker.Stop()
+	var tick uint64
 	for {
 		select {
 		case <-m.stopCh:
 			return
 		case <-ticker.C:
+			tick++
+			is10sTick := tick%4 == 0
 			aiSess, _ := m.ActivePWP5Session()
 			bulkSess, _ := m.ActivePWP5BulkSession()
 			if aiSess != nil || bulkSess != nil {
 				now := time.Now()
-				m.checkPWP5SessionWatchdog(aiSess, "ai", false, now)
+				if aiSess != nil && (aiSess.IsReliableStream() || is10sTick) {
+					m.checkPWP5SessionWatchdogWithTick(aiSess, "ai", false, now, is10sTick)
+				}
 				// Periodically attempt to self-heal active Hydra-16 sessions back to Phantom-TLS in "auto" profile
 				// (throttled to once every 2 minutes) so users recover once phantomNegCacheTTL expires.
-				if aiSess != nil && !aiSess.Closed() && !aiSess.IsDraining() && aiSess.ActiveCarrierName() == "hydra-16" && m.shouldTryAutoPhantomUpgrade() {
+				if is10sTick && aiSess != nil && !aiSess.Closed() && !aiSess.IsDraining() && aiSess.ActiveCarrierName() == "hydra-16" && m.shouldTryAutoPhantomUpgrade() {
 					nowNs := now.UnixNano()
 					lastTry := m.pwp5LastUpgradeTryNano.Load()
 					if (lastTry == 0 || nowNs-lastTry >= int64(2*time.Minute)) && m.pwp5LastUpgradeTryNano.CompareAndSwap(lastTry, nowNs) {
@@ -3380,13 +3483,22 @@ func (m *MuxManager) standbyMaintenanceLoop() {
 					}
 				}
 				if bulkSess != nil {
-					if bulkSess.ActiveStreamCount() > 0 {
+					bulkActive := bulkSess.ActiveStreamCount() > 0
+					if bulkActive {
 						m.pwp5BulkLastUsedNano.Store(now.UnixNano())
-						m.checkPWP5SessionWatchdog(bulkSess, "media", true, now)
+					}
+					bulkBusy := bulkActive || bulkSess.OldestUnackedAge(now) > 0 || bulkSess.OutOfOrderGapAge(now) > 0
+					if bulkBusy {
+						if bulkSess.IsReliableStream() || is10sTick {
+							m.checkPWP5SessionWatchdogWithTick(bulkSess, "media", true, now, is10sTick)
+						}
 					} else if lastUsed := m.pwp5BulkLastUsedNano.Load(); lastUsed > 0 && now.Sub(time.Unix(0, lastUsed)) > 3*time.Minute {
 						m.closePWP5BulkSession()
 					}
 				}
+				continue
+			}
+			if !is10sTick {
 				continue
 			}
 			m.mu.Lock()

@@ -2063,18 +2063,62 @@ func (c *Controller) renderHomePanel(
 			{Code: "AT", Label: "Австрия"},
 		}
 	}
-	if len(regions) > 3 {
-		regions = regions[:3]
-	}
 	activeReg := strings.ToLower(strings.TrimSpace(cfg.StickyRegion))
 	if activeReg == "" {
 		activeReg = "auto"
 	}
+	if len(regions) > 8 {
+		kept := append([]engine.RegionOptionDTO(nil), regions[:8]...)
+		hasActive := false
+		for _, r := range kept {
+			if strings.ToLower(strings.TrimSpace(r.Code)) == activeReg {
+				hasActive = true
+				break
+			}
+		}
+		if !hasActive {
+			for _, r := range regions[8:] {
+				if strings.ToLower(strings.TrimSpace(r.Code)) == activeReg {
+					kept = append(append([]engine.RegionOptionDTO(nil), regions[:7]...), r)
+					break
+				}
+			}
+		}
+		regions = kept
+	}
+
 	const chipGap = 8.0
-	chipW := (rightW - chipGap*float64(len(regions)-1)) / float64(len(regions))
+	cols := len(regions)
+	chipH := 50.0
+	rowGap := 0.0
+	extraY := 0.0
+	if len(regions) >= 4 {
+		switch {
+		case len(regions) == 4:
+			cols = 2
+		case len(regions) <= 6:
+			cols = 3
+		default:
+			cols = 4
+		}
+		chipH = 44.0
+		rowGap = 6.0
+		extraY = 44.0
+	}
+	if cols < 1 {
+		cols = 1
+	}
+	chipW := (rightW - chipGap*float64(cols-1)) / float64(cols)
+	padX := 10.0
+	if cols >= 4 {
+		padX = 8.0
+	}
 	for i, reg := range regions {
-		cx := rightX + float64(i)*(chipW+chipGap)
-		cr := rectF{cx, 198, chipW, 50}
+		col := i % cols
+		row := i / cols
+		cx := rightX + float64(col)*(chipW+chipGap)
+		cy := 198.0 + float64(row)*(chipH+rowGap)
+		cr := rectF{cx, cy, chipW, chipH}
 		isSel := strings.ToLower(reg.Code) == activeReg
 		cFill, cBrd, cInk := th.Surface, th.Border, th.Muted
 		if isSel {
@@ -2088,11 +2132,26 @@ func (c *Controller) renderHomePanel(
 		if codeLbl == "" || codeLbl == "AUTO" {
 			codeLbl = "AUTO"
 			codeW = 56.0
+			if cols >= 4 {
+				codeW = 42.0
+			}
 		}
-		addText(codeLbl, rectF{cr.X + 10, cr.Y + 7, codeW, 18}, cInk, fontBodyBold, alignLeft, true)
+		codeY := cr.Y + 7
+		rttY := cr.Y + 8
+		subY := cr.Y + 26
+		if len(regions) >= 4 {
+			codeY = cr.Y + 5
+			rttY = cr.Y + 6
+			subY = cr.Y + 23
+		}
+		addText(codeLbl, rectF{cr.X + padX, codeY, codeW, 18}, cInk, fontBodyBold, alignLeft, true)
 		hasRTT := isSel && isConnected && st.RTTMs > 0
 		if hasRTT {
-			addText(fmt.Sprintf("%d мс", st.RTTMs), rectF{cr.X + cr.W - 54, cr.Y + 8, 44, 16}, th.Ok, fontSmall, alignRight, true)
+			rttW := 44.0
+			if cols >= 4 {
+				rttW = 40.0
+			}
+			addText(fmt.Sprintf("%d мс", st.RTTMs), rectF{cr.X + cr.W - padX - rttW, rttY, rttW, 16}, th.Ok, fontSmall, alignRight, true)
 		}
 		if codeLbl != "AUTO" && len(st.RegionHealth) > 0 {
 			if rh, ok := st.RegionHealth[codeLbl]; ok && rh != "" && rh != "ok" {
@@ -2106,9 +2165,21 @@ func (c *Controller) renderHomePanel(
 				if pCol.A > 0 {
 					dotX := cr.X + cr.W - 11
 					dotY := cr.Y + 14
+					if cols >= 4 {
+						dotX = cr.X + cr.W - 9
+					}
+					if len(regions) >= 4 {
+						dotY = cr.Y + 12
+					}
 					if hasRTT {
 						dotX = cr.X + 42
 						dotY = cr.Y + 15
+						if cols >= 4 {
+							dotX = cr.X + padX + 26
+						}
+						if len(regions) >= 4 {
+							dotY = cr.Y + 13
+						}
 					}
 					canvas.FillCircle(px(dotX), px(dotY), px(2.5), pCol)
 				}
@@ -2118,14 +2189,14 @@ func (c *Controller) renderHomePanel(
 		if codeLbl == "AUTO" {
 			subName = "Оптимальный"
 		}
-		addText(subName, rectF{cr.X + 10, cr.Y + 26, cr.W - 20, 16}, th.Muted, fontSmall, alignLeft, true)
+		addText(subName, rectF{cr.X + padX, subY, cr.W - padX*2, 16}, th.Muted, fontSmall, alignLeft, true)
 		codeCopy := reg.Code
 		addHit("reg-"+codeCopy, cr, func() { c.SelectRegion(codeCopy) })
 	}
 
-	// 3. Telegram Desktop Card (y=258..336)
-	addText("Telegram Desktop", rectF{rightX + 2, 258, 200, 16}, th.Faint, fontBadge, alignLeft, true)
-	tgCard := rectF{rightX, 278, rightW, 58}
+	// 3. Telegram Desktop Card (y=258..336 + extraY)
+	addText("Telegram Desktop", rectF{rightX + 2, 258 + extraY, 200, 16}, th.Faint, fontBadge, alignLeft, true)
+	tgCard := rectF{rightX, 278 + extraY, rightW, 58}
 	canvas.DrawCard(px(tgCard.X), px(tgCard.Y), px(tgCard.W), px(tgCard.H), px(10), px(1), th.Surface, th.Border)
 	DrawIcon(canvas, "telegram", px(tgCard.X+14), px(tgCard.Y+21), px(16), th.Muted)
 	addText("SOCKS5-прокси", rectF{tgCard.X + 38, tgCard.Y + 10, 180, 18}, th.Ink, fontBodyBold, alignLeft, true)
@@ -2163,9 +2234,9 @@ func (c *Controller) renderHomePanel(
 	addText("Настроить в TG ↗", tgBtn, tgBtnInk, fontBadge, alignCenter, true)
 	addHit("tg-open", tgBtn, func() { c.TriggerTelegram() })
 
-	// 4. Contextual Alert / Ghost-Bar below Telegram (y=348..392)
+	// 4. Contextual Alert / Ghost-Bar below Telegram (y=348..392 + extraY)
 	if updState := strings.TrimSpace(st.UpdateState); updState != "" || strings.TrimSpace(st.UpdateAvailableVersion) != "" {
-		updR := rectF{rightX, 348, rightW, 44}
+		updR := rectF{rightX, 348 + extraY, rightW, 44}
 		updVer := strings.TrimSpace(st.UpdateAvailableVersion)
 		switch updState {
 		case "downloading":
@@ -2222,7 +2293,7 @@ func (c *Controller) renderHomePanel(
 		}
 	} else if st.ActiveIncident != nil {
 		inc := st.ActiveIncident
-		incR := rectF{rightX, 348, rightW, 44}
+		incR := rectF{rightX, 348 + extraY, rightW, 44}
 		gFill, gBrd, gInk := th.WarnSoft, th.WarnBorder, th.Warn
 		if inc.Severity == "critical" {
 			gFill, gBrd, gInk = th.ErrSoft, th.ErrBorder, th.Err
@@ -2256,7 +2327,7 @@ func (c *Controller) renderHomePanel(
 		}
 		addText(inc.Title, rectF{incR.X + 24, incR.Y + 12, titleMaxW, 20}, gInk, fontSmall, alignLeft, true)
 	} else if envWarn := formatEnvWarning(st); envWarn != "" {
-		warnR := rectF{rightX, 348, rightW, 44}
+		warnR := rectF{rightX, 348 + extraY, rightW, 44}
 		wFill := th.WarnSoft
 		if hoverID == "home-env-warn" {
 			wFill = Mix(th.WarnSoft, th.Warn, 0.12)

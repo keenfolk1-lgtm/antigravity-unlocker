@@ -1948,3 +1948,154 @@ func TestGhostBarUpdateStatesAndSettingsVersion(t *testing.T) {
 		}
 	})
 }
+
+func TestHomeMultiRowRegionsFourAndFiveFitAboveFooter(t *testing.T) {
+	cases := []struct {
+		name    string
+		regions []engine.RegionOptionDTO
+	}{
+		{
+			name: "4 regions 2x2 grid",
+			regions: []engine.RegionOptionDTO{
+				{Code: "auto", Label: "Авто"},
+				{Code: "NL", Label: "Нидерланды"},
+				{Code: "AT", Label: "Австрия"},
+				{Code: "FI", Label: "Финляндия"},
+			},
+		},
+		{
+			name: "5 regions 3+2 grid",
+			regions: []engine.RegionOptionDTO{
+				{Code: "auto", Label: "Авто"},
+				{Code: "NL", Label: "Нидерланды"},
+				{Code: "AT", Label: "Австрия"},
+				{Code: "SE", Label: "Швеция"},
+				{Code: "FI", Label: "Финляндия"},
+			},
+		},
+	}
+
+	canvas := NewCanvas(BaseWindowWidth, BaseWindowHeight)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b := &stubBackend{
+				status: engine.StatusDTO{
+					State:            "connected",
+					RTTMs:            48,
+					SOCKS5Addr:       "127.0.0.1:17898",
+					AvailableRegions: tc.regions,
+					ActiveIncident: &engine.IncidentDTO{
+						ID:          "radar_blocked:example.org",
+						Kind:        "radar_blocked",
+						Severity:    "warn",
+						Title:       "Заблокирован сайт example.org",
+						ActionLabel: "+ В обход",
+						ActionID:    "add_domain:example.org",
+					},
+				},
+				cfg: config.PublicConfigDTO{
+					Mode:         "pac",
+					Profile:      "auto",
+					StickyRegion: "auto",
+					Theme:        "dark",
+				},
+			}
+			ctrl := NewController(b, &stubHooks{})
+			ctrl.SetPanel("home")
+			texts := ctrl.RenderLogicalFrame(canvas, 1.0)
+			if !hasTextContaining(texts, "Финляндия") {
+				t.Fatalf("expected 4th+ region label Финляндия to render, got %v", texts)
+			}
+
+			hitMap := make(map[string]rectF)
+			ctrl.mu.Lock()
+			for _, h := range ctrl.hits {
+				hitMap[h.ID] = h.Rect
+			}
+			ctrl.mu.Unlock()
+
+			chipRects := make([]rectF, 0, len(tc.regions))
+			maxChipBottom := 0.0
+			for _, r := range tc.regions {
+				id := "reg-" + r.Code
+				rc, ok := hitMap[id]
+				if !ok {
+					t.Fatalf("missing region hitbox %q", id)
+				}
+				chipRects = append(chipRects, rc)
+				if rc.Y+rc.H > maxChipBottom {
+					maxChipBottom = rc.Y + rc.H
+				}
+			}
+			for i := 0; i < len(chipRects); i++ {
+				for j := i + 1; j < len(chipRects); j++ {
+					if rectsOverlap(chipRects[i], chipRects[j]) {
+						t.Fatalf("region chips %d (%+v) and %d (%+v) overlap", i, chipRects[i], j, chipRects[j])
+					}
+				}
+			}
+
+			tgRect, ok := hitMap["tg-open"]
+			if !ok {
+				t.Fatal("missing tg-open hitbox")
+			}
+			if tgRect.Y <= maxChipBottom {
+				t.Fatalf("expected tg-open (Y=%.1f) below lowest region chip (bottom=%.1f)", tgRect.Y, maxChipBottom)
+			}
+
+			ghostRect, ok := hitMap["ghost-dismiss"]
+			if !ok {
+				t.Fatal("missing ghost-dismiss hitbox")
+			}
+			if ghostRect.Y <= tgRect.Y+tgRect.H {
+				t.Fatalf("expected ghost-dismiss (Y=%.1f) below tg-open (bottom=%.1f)", ghostRect.Y, tgRect.Y+tgRect.H)
+			}
+			if ghostRect.Y+ghostRect.H >= 454 {
+				t.Fatalf("expected ghost-dismiss (bottom=%.1f) strictly above footer (454)", ghostRect.Y+ghostRect.H)
+			}
+
+			fiRect := hitMap["reg-FI"]
+			ctrl.HandleClick(fiRect.X+fiRect.W/2, fiRect.Y+fiRect.H/2)
+			ctrl.WaitBackground()
+			b.mu.Lock()
+			sticky := b.cfg.StickyRegion
+			b.mu.Unlock()
+			if sticky != "FI" {
+				t.Fatalf("expected clicking reg-FI to set StickyRegion=FI, got %q", sticky)
+			}
+		})
+	}
+
+	t.Run("over 8 regions preserves active region", func(t *testing.T) {
+		regions := []engine.RegionOptionDTO{
+			{Code: "auto", Label: "Авто"},
+			{Code: "NL", Label: "Нидерланды"},
+			{Code: "AT", Label: "Австрия"},
+			{Code: "SE", Label: "Швеция"},
+			{Code: "FI", Label: "Финляндия"},
+			{Code: "PL", Label: "Польша"},
+			{Code: "LV", Label: "Латвия"},
+			{Code: "LT", Label: "Литва"},
+			{Code: "DE", Label: "Германия"},
+		}
+		b := &stubBackend{
+			status: engine.StatusDTO{State: "disconnected", AvailableRegions: regions},
+			cfg:    config.PublicConfigDTO{Mode: "pac", Profile: "auto", StickyRegion: "DE", Theme: "dark"},
+		}
+		ctrl := NewController(b, &stubHooks{})
+		ctrl.SetPanel("home")
+		ctrl.RenderLogicalFrame(canvas, 1.0)
+		foundDE := false
+		ctrl.mu.Lock()
+		for _, h := range ctrl.hits {
+			if h.ID == "reg-DE" {
+				foundDE = true
+				break
+			}
+		}
+		ctrl.mu.Unlock()
+		if !foundDE {
+			t.Fatal("expected active region reg-DE beyond 8th slot to remain visible")
+		}
+	})
+}

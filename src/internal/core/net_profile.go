@@ -27,6 +27,7 @@ type NetProfileEntry struct {
 	PreferredCarrier   string           `json:"preferred_carrier,omitempty"` // "phantom-tls" | "hydra-16" | "cf-hydra"
 	PQSupported        *bool            `json:"pq_supported,omitempty"`
 	PhantomNegUntil    map[string]int64 `json:"phantom_neg_until,omitempty"`
+	DegradedHosts      map[string]int64 `json:"degraded_hosts,omitempty"`
 	CF16KBClampedUntil int64            `json:"cf_16kb_clamped_until,omitempty"`
 	FastAnycastIPs     []string         `json:"fast_anycast_ips,omitempty"`
 	BestDoHUpstream    string           `json:"best_doh_upstream,omitempty"`
@@ -173,7 +174,24 @@ func (s *NetProfileStore) RecordPhantomNeg(netFP, endpointKey string, ttl time.D
 	})
 }
 
-// ClearNegativeHints clears all negative carrier/CF clamp hints for netFP.
+// RecordDegradedHost caches a soft-demotion TTL for a degraded direct host (without short-circuiting a longer active ban).
+func (s *NetProfileStore) RecordDegradedHost(netFP, host string, ttl time.Duration) {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if s == nil || h == "" || strings.HasPrefix(h, "ws.") || ttl <= 0 {
+		return
+	}
+	until := s.now().Add(ttl).Unix()
+	s.Update(netFP, func(ent *NetProfileEntry) {
+		if ent.DegradedHosts == nil {
+			ent.DegradedHosts = make(map[string]int64)
+		}
+		if cur, ok := ent.DegradedHosts[h]; !ok || until > cur {
+			ent.DegradedHosts[h] = until
+		}
+	})
+}
+
+// ClearNegativeHints clears all negative carrier/CF clamp hints for netFP while preserving DegradedHosts on the same network.
 func (s *NetProfileStore) ClearNegativeHints(netFP string) {
 	if s == nil {
 		return
@@ -185,6 +203,23 @@ func (s *NetProfileStore) ClearNegativeHints(netFP string) {
 		ent.PhantomNegUntil = nil
 		ent.CF16KBClampedUntil = 0
 		ent.PQSupported = nil
+		ent.UpdatedUnix = now.Unix()
+		s.entries[key] = ent
+		s.scheduleFlushLocked()
+	}
+	s.mu.Unlock()
+}
+
+// ClearDegradedHosts clears persisted degraded-host demotions for netFP (used on network/route/account resets).
+func (s *NetProfileStore) ClearDegradedHosts(netFP string) {
+	if s == nil {
+		return
+	}
+	key := normalizeNetProfileKey(netFP)
+	now := s.now()
+	s.mu.Lock()
+	if ent, ok := s.entries[key]; ok && len(ent.DegradedHosts) > 0 {
+		ent.DegradedHosts = nil
 		ent.UpdatedUnix = now.Unix()
 		s.entries[key] = ent
 		s.scheduleFlushLocked()
@@ -207,6 +242,20 @@ func cloneNetProfileEntry(in NetProfileEntry, nowUnix int64) NetProfileEntry {
 		}
 		if len(out.PhantomNegUntil) == 0 {
 			out.PhantomNegUntil = nil
+		}
+	}
+	if len(in.DegradedHosts) > 0 {
+		out.DegradedHosts = make(map[string]int64, len(in.DegradedHosts))
+		for k, ts := range in.DegradedHosts {
+			norm := strings.ToLower(strings.TrimSpace(k))
+			if norm != "" && ts > nowUnix {
+				if cur, exists := out.DegradedHosts[norm]; !exists || ts > cur {
+					out.DegradedHosts[norm] = ts
+				}
+			}
+		}
+		if len(out.DegradedHosts) == 0 {
+			out.DegradedHosts = nil
 		}
 	}
 	if in.CF16KBClampedUntil > 0 && in.CF16KBClampedUntil <= nowUnix {

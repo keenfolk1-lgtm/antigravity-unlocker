@@ -2609,7 +2609,7 @@ func (s *LocalProxyServer) handleHTTPForwardWithOrigin(w http.ResponseWriter, r 
 	}
 	_ = upstream.SetWriteDeadline(time.Time{})
 
-	_ = upstream.SetReadDeadline(time.Now().Add(30 * time.Second))
+	_ = upstream.SetReadDeadline(time.Now().Add(60 * time.Second))
 	resp, err := http.ReadResponse(bufio.NewReader(upstream), outReq)
 	if err != nil {
 		if isSuspectedBlockError(decision.Action, host, err.Error()) {
@@ -2619,6 +2619,7 @@ func (s *LocalProxyServer) handleHTTPForwardWithOrigin(w http.ResponseWriter, r 
 		return
 	}
 	defer resp.Body.Close()
+	defer func() { _ = upstream.SetReadDeadline(time.Time{}) }()
 
 	stripHopByHopHeaders(resp.Header)
 	for k, vals := range resp.Header {
@@ -2627,8 +2628,20 @@ func (s *LocalProxyServer) handleHTTPForwardWithOrigin(w http.ResponseWriter, r 
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
-	_ = upstream.SetReadDeadline(time.Now().Add(60 * time.Second))
-	_, _ = io.Copy(w, resp.Body)
+	_, _ = io.Copy(w, &idleDeadlineConnReader{conn: upstream, r: resp.Body, idle: 90 * time.Second})
+}
+
+type idleDeadlineConnReader struct {
+	conn net.Conn
+	r    io.Reader
+	idle time.Duration
+}
+
+func (ir *idleDeadlineConnReader) Read(p []byte) (int, error) {
+	if ir.conn != nil && ir.idle > 0 {
+		_ = ir.conn.SetReadDeadline(time.Now().Add(ir.idle))
+	}
+	return ir.r.Read(p)
 }
 
 func (s *LocalProxyServer) acceptSOCKSLoopWithOrigin(ln net.Listener, origin listenerOrigin) {
