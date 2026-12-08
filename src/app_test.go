@@ -533,12 +533,12 @@ func TestAppRunDiagnosticsForSymptomPropagatesProfileAndDiagMatrixAndVersion(t *
 
 	cfgPath := filepath.Join(t.TempDir(), "config.json")
 	rawCfg, _ := json.Marshal(map[string]any{
-		"mode":                     "pac",
-		"pac_port":                 0,
-		"http_proxy_port":          0,
-		"socks_port":               0,
-		"apply_system_proxy":       false,
-		"profile":                  "ip-bypass",
+		"mode":                       "pac",
+		"pac_port":                   0,
+		"http_proxy_port":            0,
+		"socks_port":                 0,
+		"apply_system_proxy":         false,
+		"profile":                    "ip-bypass",
 		"profile_auto_migrated_v422": true,
 	})
 	if err := os.WriteFile(cfgPath, rawCfg, 0o600); err != nil {
@@ -593,10 +593,13 @@ func TestAppRunDiagnosticsForSymptomPropagatesProfileAndDiagMatrixAndVersion(t *
 		}
 	}
 
-	// 3. Support passport reports bumped AppVersion v4.2.4.
+	// 3. Support passport reports bumped AppVersion (core.AppVersion).
 	passport := app.BuildSupportPassport(repCF, nil)
-	if !strings.Contains(passport, "v4.2.4") {
-		t.Fatalf("expected Support Passport to contain v4.2.4, got:\n%s", passport)
+	if !strings.Contains(passport, core.AppVersion) {
+		t.Fatalf("expected Support Passport to contain %s, got:\n%s", core.AppVersion, passport)
+	}
+	if st := app.GetStatus(); st.AppVersion != core.AppVersion {
+		t.Fatalf("expected Status().AppVersion=%q, got %q", core.AppVersion, st.AppVersion)
 	}
 }
 

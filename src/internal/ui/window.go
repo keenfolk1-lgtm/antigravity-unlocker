@@ -142,6 +142,7 @@ type Backend interface {
 	AddCustomDomainsBatch(domains []string) (config.DomainsDTO, error)
 	RemoveCustomDomain(domain string) (config.DomainsDTO, error)
 	DiscoverSiteDeps(target string) (diag.SiteDepsResult, error)
+	TriggerUpdate() error
 	Shutdown()
 }
 
@@ -214,50 +215,51 @@ type Controller struct {
 	backend Backend
 	hooks   HostHooks
 
-	mu                sync.Mutex
-	bgWG              sync.WaitGroup
-	activePanel       string // "home" | "diag" | "domains" | "settings"
-	dark              bool
-	status            engine.StatusDTO
-	cfg               config.PublicConfigDTO
-	domains           config.DomainsDTO
-	domainPage        int
-	diagSymptom       string
-	diagReport        *diag.CausalReport
-	diagStatusMsg     string
-	autoFixSteps      []diag.FixStepResult
-	lastAutoFix       *diag.AutoFixOutcome
-	busyAutoFix       bool
-	lastAutoFixFailed bool
-	siteDeps          *diag.SiteDepsResult
-	hoverID           string
-	busyLifecycle     bool
-	busyConnect       bool
-	busyMode          bool
-	busyRefresh       bool
-	busyDiag          bool
-	busySite          bool
+	mu                   sync.Mutex
+	bgWG                 sync.WaitGroup
+	activePanel          string // "home" | "diag" | "domains" | "settings"
+	dark                 bool
+	status               engine.StatusDTO
+	cfg                  config.PublicConfigDTO
+	domains              config.DomainsDTO
+	domainPage           int
+	diagSymptom          string
+	diagReport           *diag.CausalReport
+	diagStatusMsg        string
+	autoFixSteps         []diag.FixStepResult
+	lastAutoFix          *diag.AutoFixOutcome
+	busyAutoFix          bool
+	lastAutoFixFailed    bool
+	siteDeps             *diag.SiteDepsResult
+	hoverID              string
+	busyLifecycle        bool
+	busyConnect          bool
+	busyMode             bool
+	busyRefresh          bool
+	busyDiag             bool
+	busySite             bool
 	busySave             bool
 	busyDomains          bool
+	busyUpdate           bool
 	lastProfileSwitchErr bool
-	prevRX            int64
-	prevTX            int64
-	prevSampleAt      time.Time
-	rxBps             float64
-	txBps             float64
-	sparkSamples      []float64
-	prismRect         rectF
-	prismTime         float64
-	prismPtrActive    bool
-	prismPtrX         float64
-	prismPtrY         float64
-	toast             string
-	toastTone         string // "info" | "ok" | "err"
-	toastUntil        time.Time
-	hits              []hitAction
-	editVis           bool
-	editRect          rectF
-	editDark          bool
+	prevRX               int64
+	prevTX               int64
+	prevSampleAt         time.Time
+	rxBps                float64
+	txBps                float64
+	sparkSamples         []float64
+	prismRect            rectF
+	prismTime            float64
+	prismPtrActive       bool
+	prismPtrX            float64
+	prismPtrY            float64
+	toast                string
+	toastTone            string // "info" | "ok" | "err"
+	toastUntil           time.Time
+	hits                 []hitAction
+	editVis              bool
+	editRect             rectF
+	editDark             bool
 }
 
 // NewController creates a Controller initialized from backend snapshots.
@@ -427,14 +429,16 @@ func (c *Controller) HandleEnter() {
 func (c *Controller) ShouldRunTimer() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.status.State == "connected" || c.status.State == "connecting" || c.status.OAuthActive || (c.toast != "" && time.Now().Before(c.toastUntil))
+	updating := c.status.UpdateState == "downloading" || c.status.UpdateState == "verifying" || c.status.UpdateState == "installing"
+	return c.status.State == "connected" || c.status.State == "connecting" || c.status.OAuthActive || updating || (c.toast != "" && time.Now().Before(c.toastUntil))
 }
 
 // ShouldPollInBackground returns true when hidden in tray during a transient state or active OAuth countdown.
 func (c *Controller) ShouldPollInBackground() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.status.State == "connecting" || c.status.OAuthActive || c.busyConnect
+	updating := c.status.UpdateState == "downloading" || c.status.UpdateState == "verifying" || c.status.UpdateState == "installing"
+	return c.status.State == "connecting" || c.status.OAuthActive || c.busyConnect || updating
 }
 
 // TrayTooltip returns a short Windows tray tooltip describing current tunnel status.
@@ -1151,6 +1155,40 @@ func (c *Controller) DismissActiveIncident(id string) {
 		c.status = st
 		c.mu.Unlock()
 		if c.hooks != nil {
+			c.hooks.RequestRender()
+		}
+	})
+}
+
+// TriggerUpdate starts or retries an application self-update asynchronously.
+func (c *Controller) TriggerUpdate() {
+	c.mu.Lock()
+	if c.busyUpdate {
+		c.mu.Unlock()
+		return
+	}
+	c.busyUpdate = true
+	c.mu.Unlock()
+
+	c.goRun("TriggerUpdate", func() {
+		defer func() {
+			c.mu.Lock()
+			c.busyUpdate = false
+			c.mu.Unlock()
+		}()
+		err := c.backend.TriggerUpdate()
+		st := c.backend.GetStatus()
+		c.mu.Lock()
+		c.status = st
+		c.mu.Unlock()
+		if err != nil {
+			c.setToast("Ошибка обновления: "+err.Error(), "err")
+		} else {
+			c.setToast("Загружаю обновление…", "info")
+		}
+		if c.hooks != nil {
+			c.hooks.UpdateTrayTooltip(c.TrayTooltip())
+			c.hooks.SyncTimer(c.ShouldRunTimer())
 			c.hooks.RequestRender()
 		}
 	})
@@ -2126,7 +2164,63 @@ func (c *Controller) renderHomePanel(
 	addHit("tg-open", tgBtn, func() { c.TriggerTelegram() })
 
 	// 4. Contextual Alert / Ghost-Bar below Telegram (y=348..392)
-	if st.ActiveIncident != nil {
+	if updState := strings.TrimSpace(st.UpdateState); updState != "" || strings.TrimSpace(st.UpdateAvailableVersion) != "" {
+		updR := rectF{rightX, 348, rightW, 44}
+		updVer := strings.TrimSpace(st.UpdateAvailableVersion)
+		switch updState {
+		case "downloading":
+			canvas.DrawCard(px(updR.X), px(updR.Y), px(updR.W), px(updR.H), px(8), px(1), th.Surface, th.BorderStrong)
+			canvas.FillCircle(px(updR.X+13), px(updR.Y+20), px(3.2), th.Accent)
+			lbl := fmt.Sprintf("Обновление • %d%%", st.UpdateProgressPct)
+			if updVer != "" {
+				lbl = fmt.Sprintf("Обновление %s • %d%%", updVer, st.UpdateProgressPct)
+			}
+			addText(lbl, rectF{updR.X + 24, updR.Y + 10, updR.W - 36, 20}, th.Ink, fontSmall, alignLeft, true)
+			barBg := rectF{updR.X + 12, updR.Y + updR.H - 6, updR.W - 24, 2.5}
+			canvas.FillRect(px(barBg.X), px(barBg.Y), px(barBg.W), px(barBg.H), th.Well)
+			pct := mathClamp(float64(st.UpdateProgressPct)/100.0, 0, 1)
+			if pct > 0 {
+				canvas.FillRect(px(barBg.X), px(barBg.Y), px(barBg.W*pct), px(barBg.H), th.Accent)
+			}
+		case "verifying":
+			canvas.DrawCard(px(updR.X), px(updR.Y), px(updR.W), px(updR.H), px(8), px(1), th.Surface, th.BorderStrong)
+			canvas.FillCircle(px(updR.X+13), px(updR.Y+22), px(3.2), th.Accent)
+			addText("Проверка...", rectF{updR.X + 24, updR.Y + 12, updR.W - 36, 20}, th.Ink, fontSmall, alignLeft, true)
+		case "installing":
+			canvas.DrawCard(px(updR.X), px(updR.Y), px(updR.W), px(updR.H), px(8), px(1), th.Surface, th.OkBorder)
+			canvas.FillCircle(px(updR.X+13), px(updR.Y+22), px(3.2), th.Ok)
+			addText("Перезапуск...", rectF{updR.X + 24, updR.Y + 12, updR.W - 36, 20}, th.Ok, fontSmall, alignLeft, true)
+		case "error":
+			canvas.DrawCard(px(updR.X), px(updR.Y), px(updR.W), px(updR.H), px(8), px(1), th.ErrSoft, th.ErrBorder)
+			canvas.FillCircle(px(updR.X+13), px(updR.Y+22), px(3.2), th.Err)
+			btnR := rectF{updR.X + updR.W - 102, updR.Y + 9, 92, 26}
+			bFill := th.Surface
+			if hoverID == "ghost-update" {
+				bFill = th.SurfaceHover
+			}
+			canvas.DrawCard(px(btnR.X), px(btnR.Y), px(btnR.W), px(btnR.H), px(6), px(1), bFill, th.ErrBorder)
+			addText("Повторить", btnR, th.Err, fontBadge, alignCenter, true)
+			addHit("ghost-update", btnR, func() { c.TriggerUpdate() })
+			errMsg := "Ошибка обновления"
+			if e := strings.TrimSpace(st.UpdateError); e != "" {
+				errMsg = "Ошибка: " + e
+			}
+			addText(errMsg, rectF{updR.X + 24, updR.Y + 12, updR.W - 134, 20}, th.Err, fontSmall, alignLeft, true)
+		default:
+			canvas.DrawCard(px(updR.X), px(updR.Y), px(updR.W), px(updR.H), px(8), px(1), th.Surface, th.BorderStrong)
+			canvas.FillCircle(px(updR.X+13), px(updR.Y+22), px(3.2), th.Accent)
+			btnR := rectF{updR.X + updR.W - 102, updR.Y + 9, 92, 26}
+			bFill := th.Well
+			if hoverID == "ghost-update" {
+				bFill = th.SurfaceHover
+			}
+			canvas.DrawCard(px(btnR.X), px(btnR.Y), px(btnR.W), px(btnR.H), px(6), px(1), bFill, th.BorderStrong)
+			addText("Обновить", btnR, th.Ink, fontBadge, alignCenter, true)
+			addHit("ghost-update", btnR, func() { c.TriggerUpdate() })
+			msg := fmt.Sprintf("Доступно обновление %s", updVer)
+			addText(msg, rectF{updR.X + 24, updR.Y + 12, updR.W - 134, 20}, th.Ink, fontSmall, alignLeft, true)
+		}
+	} else if st.ActiveIncident != nil {
 		inc := st.ActiveIncident
 		incR := rectF{rightX, 348, rightW, 44}
 		gFill, gBrd, gInk := th.WarnSoft, th.WarnBorder, th.Warn

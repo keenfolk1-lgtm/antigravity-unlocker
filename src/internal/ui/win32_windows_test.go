@@ -38,3 +38,98 @@ func TestCopyUTF16SurrogateTruncation(t *testing.T) {
 	}
 	copyUTF16(nil, "ab🚀")
 }
+
+func TestShouldReplaceExistingInstance(t *testing.T) {
+	cases := []struct {
+		name        string
+		current     string
+		existing    string
+		replaceMode bool
+		want        bool
+	}{
+		{
+			name:        "same path without replace wakes existing",
+			current:     `C:\Program Files\PixelTunnel\PixelTunnel_v4.exe`,
+			existing:    `C:\Program Files\PixelTunnel\PixelTunnel_v4.exe`,
+			replaceMode: false,
+			want:        false,
+		},
+		{
+			name:        "normalized casing and slashes match without replace",
+			current:     `C:\Program Files\PixelTunnel\PixelTunnel_v4.exe`,
+			existing:    `c:/program files/pixeltunnel/./PixelTunnel_v4.exe`,
+			replaceMode: false,
+			want:        false,
+		},
+		{
+			name:        "same path with replace forces replacement",
+			current:     `C:\Program Files\PixelTunnel\PixelTunnel_v4.exe`,
+			existing:    `C:\Program Files\PixelTunnel\PixelTunnel_v4.exe`,
+			replaceMode: true,
+			want:        true,
+		},
+		{
+			name:        "different path without replace triggers replacement",
+			current:     `C:\Users\user\Downloads\PixelTunnel_v4-4.2.5.exe`,
+			existing:    `C:\Program Files\PixelTunnel\PixelTunnel_v4.exe`,
+			replaceMode: false,
+			want:        true,
+		},
+		{
+			name:        "empty existing path without replace preserves wake",
+			current:     `C:\Program Files\PixelTunnel\PixelTunnel_v4.exe`,
+			existing:    "",
+			replaceMode: false,
+			want:        false,
+		},
+		{
+			name:        "empty existing path with replace forces replacement",
+			current:     `C:\Program Files\PixelTunnel\PixelTunnel_v4.exe`,
+			existing:    "",
+			replaceMode: true,
+			want:        true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := shouldReplaceExistingInstance(tc.current, tc.existing, tc.replaceMode); got != tc.want {
+				t.Fatalf("shouldReplaceExistingInstance(%q, %q, %v) = %v, want %v",
+					tc.current, tc.existing, tc.replaceMode, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsPixelTunnelExePath(t *testing.T) {
+	cases := []struct {
+		path string
+		want bool
+	}{
+		{path: `C:\Program Files\PixelTunnel\PixelTunnel_v4.exe`, want: true},
+		{path: `C:\Users\user\Downloads\PixelTunnel_v4 (2).exe`, want: true},
+		{path: `D:\Releases\PixelTunnel_v4-4.2.5.exe`, want: true},
+		{path: `C:\Tools\PixelTunnel.exe`, want: true},
+		{path: `C:\Program Files\PixelTunnel\PixelTunnel_v4.exe.old`, want: true},
+		{path: `C:\Windows\System32\notepad.exe`, want: false},
+		{path: `C:\Windows\explorer.exe`, want: false},
+		{path: `C:\Users\user\AppData\Local\Programs\Antigravity\Antigravity.exe`, want: false},
+		{path: `C:\Program Files\PixelTunnel\PixelTunnel_v4.txt`, want: false},
+		{path: "", want: false},
+		{path: "   ", want: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.path, func(t *testing.T) {
+			if got := isPixelTunnelExePath(tc.path); got != tc.want {
+				t.Fatalf("isPixelTunnelExePath(%q) = %v, want %v", tc.path, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestWindowMessageConstants(t *testing.T) {
+	if wmAppReplace != 0x8006 {
+		t.Fatalf("expected wmAppReplace = 0x8006, got 0x%X", wmAppReplace)
+	}
+}

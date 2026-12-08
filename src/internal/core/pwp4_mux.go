@@ -539,8 +539,8 @@ type MuxManager struct {
 	wsAntiFreezeProbeOverride  func(*ClientMuxSession) error
 	directMux36KBProbeOverride func(ctx context.Context, address, sni, utlsProfile, edgeSecret, uuid, hwid string, dpiProfile DPIProfile, enableSplit bool, pins []string, requirePin bool, rootCAs *x509.CertPool, insecure bool, dialControl func(network, address string, c syscall.RawConn) error) error
 	wsFallbackIPsOverride      []string
-	wsVerifiedIPs             map[string]wsCleanEndpoint
-	cf16KBClamped             map[string]time.Time
+	wsVerifiedIPs              map[string]wsCleanEndpoint
+	cf16KBClamped              map[string]time.Time
 
 	wakeMu           sync.Mutex
 	wakeInFlight     atomic.Bool
@@ -558,33 +558,33 @@ type MuxManager struct {
 	allNodesFailedCh chan struct{}
 
 	// PWP-5 carrier-independent session lifecycle & Live X-Ray event stream (v3.0).
-	eventBus             *XRayEventBus
-	netProfiles          *NetProfileStore
-	roleDialMu           sync.Mutex
-	roleDialInflight     map[string]*roleDialCall
-	pwp5DialMu           sync.Mutex
-	pwp5Mu               sync.Mutex
-	pwp5Sess             *PWP5Session
-	pwp5Hydra            *Hydra16ClientCarrier
-	pwp5Label            string
-	pwp5OriginHost       string
-	pwp5Migrating        atomic.Bool
-	pwp5BulkDialMu       sync.Mutex
-	pwp5BulkSess         *PWP5Session
-	pwp5BulkHydra        *Hydra16ClientCarrier
-	pwp5BulkLabel        string
-	pwp5BulkOriginHost   string
-	pwp5BulkMigrating    atomic.Bool
-	pwp5BulkLastUsedNano atomic.Int64
+	eventBus               *XRayEventBus
+	netProfiles            *NetProfileStore
+	roleDialMu             sync.Mutex
+	roleDialInflight       map[string]*roleDialCall
+	pwp5DialMu             sync.Mutex
+	pwp5Mu                 sync.Mutex
+	pwp5Sess               *PWP5Session
+	pwp5Hydra              *Hydra16ClientCarrier
+	pwp5Label              string
+	pwp5OriginHost         string
+	pwp5Migrating          atomic.Bool
+	pwp5BulkDialMu         sync.Mutex
+	pwp5BulkSess           *PWP5Session
+	pwp5BulkHydra          *Hydra16ClientCarrier
+	pwp5BulkLabel          string
+	pwp5BulkOriginHost     string
+	pwp5BulkMigrating      atomic.Bool
+	pwp5BulkLastUsedNano   atomic.Int64
 	pwp5StreamPingGrace    time.Duration
 	pwp5UpgradeRunning     atomic.Bool
 	pwp5LastUpgradeTryNano atomic.Int64
-	drainingPWP5         []*PWP5Session
-	retiredBytesUp       atomic.Uint64
-	retiredBytesDown     atomic.Uint64
-	lastRegionErr        atomic.Value
-	phantomNegMu         sync.Mutex
-	phantomNegCache      map[string]time.Time
+	drainingPWP5           []*PWP5Session
+	retiredBytesUp         atomic.Uint64
+	retiredBytesDown       atomic.Uint64
+	lastRegionErr          atomic.Value
+	phantomNegMu           sync.Mutex
+	phantomNegCache        map[string]time.Time
 }
 
 // ErrRegionUnavailable indicates no healthy transport exists in the user's strict FailClosedRegion.
@@ -3225,6 +3225,28 @@ func (m *MuxManager) shouldTryAutoPhantomUpgrade() bool {
 	return profile == "" || profile == "auto"
 }
 
+const pwp5WatchdogPingInterval = 18 * time.Second
+
+func maybeSendPWP5WatchdogPing(sess *PWP5Session, now time.Time) bool {
+	if sess == nil {
+		return false
+	}
+	if age := sess.LastPongAge(); age >= 0 && age < pwp5WatchdogPingInterval {
+		return false
+	}
+	nowNs := now.UnixNano()
+	for {
+		lastPingNs := sess.lastWatchdogPingNanos.Load()
+		if lastPingNs > 0 && now.Sub(time.Unix(0, lastPingNs)) < pwp5WatchdogPingInterval {
+			return false
+		}
+		if sess.lastWatchdogPingNanos.CompareAndSwap(lastPingNs, nowNs) {
+			_ = sess.SendPing()
+			return true
+		}
+	}
+}
+
 func (m *MuxManager) checkPWP5SessionWatchdog(sess *PWP5Session, role string, isBulk bool, now time.Time) {
 	if m == nil || sess == nil || sess.Closed() || sess.IsDraining() {
 		return
@@ -3234,8 +3256,15 @@ func (m *MuxManager) checkPWP5SessionWatchdog(sess *PWP5Session, role string, is
 	queuedFrames, _, _ := sess.QueueStats()
 	if activeStreams == 0 && queuedFrames == 0 {
 		sess.hydraCongestTicks.Store(0)
-		// Keep idle stream carriers (Phantom-TLS / DirectMux) alive across ISP/NAT 30-45m idle timeouts.
-		if sess.IsReliableStream() && !lastRx.IsZero() && now.Sub(lastRx) >= 40*time.Second {
+		// Keep active primary sessions' Ping/Pong EWMA fresh every ~20s even when idle,
+		// and keep idle reliable stream carriers alive across ISP/NAT 30-45m timeouts.
+		if !isBulk {
+			if !maybeSendPWP5WatchdogPing(sess, now) && sess.IsReliableStream() && !lastRx.IsZero() && now.Sub(lastRx) >= 40*time.Second {
+				sess.lastWatchdogPingNanos.Store(now.UnixNano())
+				_ = sess.SendPing()
+			}
+		} else if sess.IsReliableStream() && !lastRx.IsZero() && now.Sub(lastRx) >= 40*time.Second {
+			sess.lastWatchdogPingNanos.Store(now.UnixNano())
 			_ = sess.SendPing()
 		}
 		return
@@ -3284,6 +3313,7 @@ func (m *MuxManager) checkPWP5SessionWatchdog(sess *PWP5Session, role string, is
 	}
 	if !lastRx.IsZero() && now.Sub(lastRx) > pingIdleThresh {
 		if sess.TryBeginPingWatchdog() {
+			sess.lastWatchdogPingNanos.Store(now.UnixNano())
 			_ = sess.SendPing()
 			grace := m.pwp5StreamPingGrace
 			if grace <= 0 {
@@ -3323,7 +3353,7 @@ func (m *MuxManager) checkPWP5SessionWatchdog(sess *PWP5Session, role string, is
 		}
 		return
 	}
-	_ = sess.SendPing()
+	maybeSendPWP5WatchdogPing(sess, now)
 }
 
 func (m *MuxManager) standbyMaintenanceLoop() {

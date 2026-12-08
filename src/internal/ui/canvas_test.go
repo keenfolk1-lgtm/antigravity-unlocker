@@ -12,32 +12,35 @@ import (
 	"testing"
 
 	"pixeltunnel-v4/internal/config"
+	"pixeltunnel-v4/internal/core"
 	"pixeltunnel-v4/internal/diag"
 	"pixeltunnel-v4/internal/engine"
 )
 
 type stubBackend struct {
-	mu                 sync.Mutex
-	status             engine.StatusDTO
-	cfg                config.PublicConfigDTO
-	doms               config.DomainsDTO
-	report             diag.CausalReport
-	tgOpened           bool
-	setModeCalls       int
-	lastSetMode        string
-	lastSetFull        bool
-	setModeBlock       chan struct{}
-	refreshCalls       int
-	refreshBlock       chan struct{}
+	mu                  sync.Mutex
+	status              engine.StatusDTO
+	cfg                 config.PublicConfigDTO
+	doms                config.DomainsDTO
+	report              diag.CausalReport
+	tgOpened            bool
+	setModeCalls        int
+	lastSetMode         string
+	lastSetFull         bool
+	setModeBlock        chan struct{}
+	refreshCalls        int
+	refreshBlock        chan struct{}
 	updateSettingsCalls int
-	updateSettingsErr  error
-	diagCalls          int
-	autoFixBlock       chan struct{}
-	adviceCalls        int
-	adviceBlock        chan struct{}
-	advicePanic        bool
-	adviceErr          error
-	dismissedID        string
+	updateSettingsErr   error
+	diagCalls           int
+	autoFixBlock        chan struct{}
+	adviceCalls         int
+	adviceBlock         chan struct{}
+	advicePanic         bool
+	adviceErr           error
+	dismissedID         string
+	triggerUpdateCalls  int
+	triggerUpdateErr    error
 }
 
 func (s *stubBackend) GetStatus() engine.StatusDTO {
@@ -218,6 +221,12 @@ func (s *stubBackend) DiscoverSiteDeps(target string) (diag.SiteDepsResult, erro
 		AllToAdd:         []string{target, "api." + target},
 	}, nil
 }
+func (s *stubBackend) TriggerUpdate() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.triggerUpdateCalls++
+	return s.triggerUpdateErr
+}
 func (s *stubBackend) Shutdown() {}
 
 type stubHooks struct {
@@ -244,8 +253,8 @@ func (h *stubHooks) UpdateTrayTooltip(_ string) {
 	h.trayTooltipCalls++
 	h.mu.Unlock()
 }
-func (h *stubHooks) SyncTimer(_ bool)           {}
-func (h *stubHooks) OpenExternalURL(_ string)   {}
+func (h *stubHooks) SyncTimer(_ bool)         {}
+func (h *stubHooks) OpenExternalURL(_ string) {}
 func (h *stubHooks) CopyToClipboard(text string) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -1631,8 +1640,8 @@ func TestSetProfileErrorNeverZeroesConfigAndBusyAutoFixBlocks(t *testing.T) {
 
 	t.Run("SetProfile allows retry after failed reconnect even when config saved auto", func(t *testing.T) {
 		b := &stubBackend{
-			status: engine.StatusDTO{State: "connected", Mode: "pac", ActiveTransport: "PWP-5/phantom-tls"},
-			cfg:    config.PublicConfigDTO{Mode: "pac", Profile: "auto", Theme: "dark"},
+			status:            engine.StatusDTO{State: "connected", Mode: "pac", ActiveTransport: "PWP-5/phantom-tls"},
+			cfg:               config.PublicConfigDTO{Mode: "pac", Profile: "auto", Theme: "dark"},
 			updateSettingsErr: errors.New("transient dial timeout"),
 		}
 		ctrl := NewController(b, &stubHooks{})
@@ -1793,4 +1802,149 @@ func TestProfileLabelAndShortTransportLabelConsistency(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGhostBarUpdateStatesAndSettingsVersion(t *testing.T) {
+	canvas := NewCanvas(BaseWindowWidth, BaseWindowHeight)
+
+	t.Run("normal Ghost-Bar untouched when no update fields set", func(t *testing.T) {
+		b := &stubBackend{
+			status: engine.StatusDTO{
+				State:              "connected",
+				ExternalDesyncTool: "zapret",
+				AppVersion:         core.AppVersion,
+			},
+			cfg: config.PublicConfigDTO{Mode: "pac", Profile: "auto", Theme: "dark"},
+		}
+		ctrl := NewController(b, &stubHooks{})
+		texts := ctrl.RenderLogicalFrame(canvas, 1.0)
+		if !hasTextContaining(texts, "Обнаружен zapret") || !hasTextContaining(texts, "Диагностика →") {
+			t.Fatal("expected normal env warning Ghost-Bar when no update state is active")
+		}
+	})
+
+	t.Run("downloading verifying installing states and ShouldRunTimer", func(t *testing.T) {
+		b := &stubBackend{
+			status: engine.StatusDTO{
+				State:                  "disconnected",
+				AppVersion:             core.AppVersion,
+				UpdateAvailableVersion: "v4.2.6",
+				UpdateState:            "downloading",
+				UpdateProgressPct:      42,
+			},
+			cfg: config.PublicConfigDTO{Mode: "pac", Profile: "auto", Theme: "dark"},
+		}
+		ctrl := NewController(b, &stubHooks{})
+		if !ctrl.ShouldRunTimer() || !ctrl.ShouldPollInBackground() {
+			t.Fatal("expected ShouldRunTimer and ShouldPollInBackground true during downloading")
+		}
+		texts := ctrl.RenderLogicalFrame(canvas, 1.0)
+		if !hasTextContaining(texts, "Обновление v4.2.6 • 42%") {
+			t.Fatalf("expected downloading progress label, got %v", texts)
+		}
+
+		b.mu.Lock()
+		b.status.UpdateState = "verifying"
+		b.mu.Unlock()
+		ctrl.Refresh()
+		if !ctrl.ShouldRunTimer() {
+			t.Fatal("expected ShouldRunTimer true during verifying")
+		}
+		if texts := ctrl.RenderLogicalFrame(canvas, 1.0); !hasTextContaining(texts, "Проверка...") {
+			t.Fatalf("expected verifying label, got %v", texts)
+		}
+
+		b.mu.Lock()
+		b.status.UpdateState = "installing"
+		b.mu.Unlock()
+		ctrl.Refresh()
+		if !ctrl.ShouldRunTimer() {
+			t.Fatal("expected ShouldRunTimer true during installing")
+		}
+		if texts := ctrl.RenderLogicalFrame(canvas, 1.0); !hasTextContaining(texts, "Перезапуск...") {
+			t.Fatalf("expected installing label, got %v", texts)
+		}
+	})
+
+	t.Run("available manual and error states trigger update on click", func(t *testing.T) {
+		b := &stubBackend{
+			status: engine.StatusDTO{
+				State:                  "disconnected",
+				AppVersion:             core.AppVersion,
+				UpdateAvailableVersion: "v4.2.6",
+			},
+			cfg: config.PublicConfigDTO{Mode: "pac", Profile: "auto", Theme: "dark"},
+		}
+		ctrl := NewController(b, &stubHooks{})
+		texts := ctrl.RenderLogicalFrame(canvas, 1.0)
+		if !hasTextContaining(texts, "Доступно обновление v4.2.6") || !hasTextContaining(texts, "Обновить") {
+			t.Fatalf("expected manual update banner with Обновить button, got %v", texts)
+		}
+
+		var updRect rectF
+		found := false
+		ctrl.mu.Lock()
+		for _, h := range ctrl.hits {
+			if h.ID == "ghost-update" {
+				updRect = h.Rect
+				found = true
+				break
+			}
+		}
+		ctrl.mu.Unlock()
+		if !found {
+			t.Fatal("expected ghost-update hit target for manual update")
+		}
+		ctrl.HandleClick(updRect.X+updRect.W/2, updRect.Y+updRect.H/2)
+		ctrl.WaitBackground()
+
+		b.mu.Lock()
+		calls1 := b.triggerUpdateCalls
+		b.status.UpdateState = "error"
+		b.status.UpdateError = "проверка сборки не пройдена"
+		b.mu.Unlock()
+		if calls1 != 1 {
+			t.Fatalf("expected TriggerUpdate called once on Обновить click, got %d", calls1)
+		}
+
+		ctrl.Refresh()
+		errTexts := ctrl.RenderLogicalFrame(canvas, 1.0)
+		if !hasTextContaining(errTexts, "Повторить") || !hasTextContaining(errTexts, "проверка сборки не пройдена") {
+			t.Fatalf("expected error Ghost-Bar with Повторить button, got %v", errTexts)
+		}
+		ctrl.mu.Lock()
+		found = false
+		for _, h := range ctrl.hits {
+			if h.ID == "ghost-update" {
+				updRect = h.Rect
+				found = true
+				break
+			}
+		}
+		ctrl.mu.Unlock()
+		if !found {
+			t.Fatal("expected ghost-update hit target for retry")
+		}
+		ctrl.HandleClick(updRect.X+updRect.W/2, updRect.Y+updRect.H/2)
+		ctrl.WaitBackground()
+		b.mu.Lock()
+		calls2 := b.triggerUpdateCalls
+		b.mu.Unlock()
+		if calls2 != 2 {
+			t.Fatalf("expected TriggerUpdate called again on Повторить click, got %d", calls2)
+		}
+	})
+
+	t.Run("settings Build card displays AppVersion with core.AppVersion fallback", func(t *testing.T) {
+		b := &stubBackend{
+			status: engine.StatusDTO{State: "disconnected", ManifestVersion: 42},
+			cfg:    config.PublicConfigDTO{Mode: "pac", Profile: "auto", Theme: "dark"},
+		}
+		ctrl := NewController(b, &stubHooks{})
+		ctrl.SetPanel("settings")
+		texts := ctrl.RenderLogicalFrame(canvas, 1.0)
+		if !hasTextContaining(texts, "Версия "+core.AppVersion+" · PTM3 v42") {
+			t.Fatalf("expected settings Build card to fall back to %s, got %v", core.AppVersion, texts)
+		}
+	})
 }

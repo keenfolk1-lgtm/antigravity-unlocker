@@ -426,7 +426,7 @@ func hasPhantomTLSConfigured(cfg *EngineConfig) bool {
 	if cfg == nil {
 		return false
 	}
-	for _, vt := range orderV5TransportsByRegion(cfg.V5Transports, cfg.PreferredRegion) {
+	for _, vt := range cfg.V5Transports {
 		if isPhantomTLSCarrier(vt.Carrier) && strings.TrimSpace(vt.Endpoint) != "" {
 			return true
 		}
@@ -822,10 +822,189 @@ func orderV5TransportsByRegion(transports []V5TransportEntry, preferredRegion st
 	return orderV5TransportsByRegionStrict(transports, preferredRegion, false)
 }
 
+const (
+	v5PhantomRTTCacheTTL    = 3 * time.Minute
+	v5PhantomFailCacheTTL   = 30 * time.Second
+	v5PhantomPreRaceTimeout = 450 * time.Millisecond
+)
+
+type v5PhantomRTTEntry struct {
+	rtt       time.Duration
+	ok        bool
+	expiresAt time.Time
+}
+
+var (
+	v5PhantomRTTMu    sync.Mutex
+	v5PhantomRTTCache = make(map[string]v5PhantomRTTEntry)
+)
+
+func probeV5PhantomEndpointsRTT(endpoints []string) map[string]v5PhantomRTTEntry {
+	now := time.Now()
+	out := make(map[string]v5PhantomRTTEntry, len(endpoints))
+	var toProbe []string
+
+	v5PhantomRTTMu.Lock()
+	for _, ep := range endpoints {
+		if _, dup := out[ep]; dup {
+			continue
+		}
+		if ent, ok := v5PhantomRTTCache[ep]; ok && now.Before(ent.expiresAt) {
+			out[ep] = ent
+			continue
+		}
+		out[ep] = v5PhantomRTTEntry{}
+		toProbe = append(toProbe, ep)
+	}
+	v5PhantomRTTMu.Unlock()
+
+	if len(toProbe) == 0 {
+		return out
+	}
+
+	sandbox := os.Getenv("PIXEL_TEST_LOCAL_SANDBOX") == "1"
+	var pending []string
+	for _, ep := range toProbe {
+		if sandbox {
+			host, _ := parseV5EndpointHostPort(ep)
+			if !isLoopbackHost(host) {
+				ent := v5PhantomRTTEntry{ok: false, expiresAt: now.Add(v5PhantomFailCacheTTL)}
+				out[ep] = ent
+				continue
+			}
+		}
+		pending = append(pending, ep)
+	}
+	if len(pending) == 0 {
+		return out
+	}
+
+	probeCtx, cancel := context.WithTimeout(context.Background(), v5PhantomPreRaceTimeout)
+	defer cancel()
+
+	type probeRes struct {
+		ep  string
+		ent v5PhantomRTTEntry
+	}
+	resCh := make(chan probeRes, len(pending))
+	var wg sync.WaitGroup
+	for _, ep := range pending {
+		wg.Add(1)
+		go func(target string) {
+			defer wg.Done()
+			d := &net.Dialer{Timeout: v5PhantomPreRaceTimeout}
+			t0 := time.Now()
+			conn, err := d.DialContext(probeCtx, "tcp", target)
+			if err != nil {
+				resCh <- probeRes{
+					ep: target,
+					ent: v5PhantomRTTEntry{
+						ok:        false,
+						expiresAt: time.Now().Add(v5PhantomFailCacheTTL),
+					},
+				}
+				return
+			}
+			rtt := time.Since(t0)
+			if rtt <= 0 {
+				rtt = time.Nanosecond
+			}
+			_ = conn.Close()
+			resCh <- probeRes{
+				ep: target,
+				ent: v5PhantomRTTEntry{
+					rtt:       rtt,
+					ok:        true,
+					expiresAt: time.Now().Add(v5PhantomRTTCacheTTL),
+				},
+			}
+		}(ep)
+	}
+	doneCh := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(doneCh)
+	}()
+
+	received := 0
+waitLoop:
+	for received < len(pending) {
+		select {
+		case r := <-resCh:
+			received++
+			out[r.ep] = r.ent
+		case <-doneCh:
+			break waitLoop
+		case <-probeCtx.Done():
+			break waitLoop
+		}
+	}
+drainLoop:
+	for {
+		select {
+		case r := <-resCh:
+			out[r.ep] = r.ent
+		default:
+			break drainLoop
+		}
+	}
+
+	v5PhantomRTTMu.Lock()
+	for _, ep := range pending {
+		ent := out[ep]
+		if ent.expiresAt.IsZero() {
+			ent = v5PhantomRTTEntry{ok: false, expiresAt: time.Now().Add(v5PhantomFailCacheTTL)}
+			out[ep] = ent
+		}
+		v5PhantomRTTCache[ep] = ent
+	}
+	v5PhantomRTTMu.Unlock()
+	return out
+}
+
 func orderV5TransportsByRegionStrict(transports []V5TransportEntry, preferredRegion string, failClosed bool) []V5TransportEntry {
 	pref := strings.TrimSpace(preferredRegion)
 	if pref == "" || strings.EqualFold(pref, "auto") {
-		return transports
+		var phantomSlots []int
+		var endpoints []string
+		for i, vt := range transports {
+			ep := strings.TrimSpace(vt.Endpoint)
+			if isPhantomTLSCarrier(vt.Carrier) && ep != "" {
+				phantomSlots = append(phantomSlots, i)
+				endpoints = append(endpoints, ep)
+			}
+		}
+		if len(phantomSlots) < 2 {
+			return transports
+		}
+		rtts := probeV5PhantomEndpointsRTT(endpoints)
+		type rankedPhantom struct {
+			vt  V5TransportEntry
+			res v5PhantomRTTEntry
+		}
+		ranked := make([]rankedPhantom, len(phantomSlots))
+		for k, slot := range phantomSlots {
+			ep := strings.TrimSpace(transports[slot].Endpoint)
+			ranked[k] = rankedPhantom{
+				vt:  transports[slot],
+				res: rtts[ep],
+			}
+		}
+		sort.SliceStable(ranked, func(i, j int) bool {
+			ri, rj := ranked[i].res, ranked[j].res
+			if ri.ok != rj.ok {
+				return ri.ok
+			}
+			if ri.ok && rj.ok && ri.rtt != rj.rtt {
+				return ri.rtt < rj.rtt
+			}
+			return false
+		})
+		out := append([]V5TransportEntry(nil), transports...)
+		for k, slot := range phantomSlots {
+			out[slot] = ranked[k].vt
+		}
+		return out
 	}
 	matched := make([]V5TransportEntry, 0, len(transports))
 	rest := make([]V5TransportEntry, 0, len(transports))

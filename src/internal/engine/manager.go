@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -39,48 +40,53 @@ type RegionOptionDTO struct {
 
 // StatusDTO represents the live Go PWP-5 engine state exposed to the UI.
 type StatusDTO struct {
-	State               string            `json:"state"` // "disconnected" | "connecting" | "connected"
-	Mode                string            `json:"mode"`  // "pac" | "tun"
-	FullTUN             bool              `json:"full_tun"`
-	Profile             string            `json:"profile"`
-	StickyRegion        string            `json:"sticky_region"`
-	ActiveRegion        string            `json:"active_region"`
-	AvailableRegions    []RegionOptionDTO `json:"available_regions"`
-	ActiveNode          string            `json:"active_node"`
-	FailClosedRegion    bool     `json:"fail_closed_region"`
-	DeviceIDMasked      string   `json:"device_id_masked"`
-	ActiveTransport     string   `json:"active_transport"`
-	RTTMs               int64    `json:"rtt_ms"`
-	UptimeSec           int64    `json:"uptime_sec"`
-	BytesTX             int64    `json:"bytes_tx"`
-	BytesRX             int64    `json:"bytes_rx"`
-	PACURL              string   `json:"pac_url"`
-	HTTPAddr            string   `json:"http_addr"`
-	SOCKS5Addr          string   `json:"socks5_addr"`
-	SystemProxyApplied  bool     `json:"system_proxy_applied"`
-	ManifestVersion     int64    `json:"manifest_version"`
-	ExternalDesyncTool  string   `json:"external_desync_tool,omitempty"`
-	LegacyRunningNotice string   `json:"legacy_running_notice,omitempty"`
-	LastError           string   `json:"last_error,omitempty"`
-	WintunStatus        string   `json:"wintun_status"`
-	IsElevated          bool     `json:"is_elevated"`
-	TUNActive           bool     `json:"tun_active"`
-	TUNState            string   `json:"tun_state"` // "active" | "admin_required" | "error" | "stopped"
-	TUNAdapterName      string   `json:"tun_adapter_name"`
-	TUNTCPFlows         int      `json:"tun_tcp_flows"`
-	TUNUDPFlows         int      `json:"tun_udp_flows"`
-	TUNFakeIPs          int      `json:"tun_fakeip_entries"`
-	TUNLastError        string   `json:"tun_last_error,omitempty"`
-	OAuthActive         bool     `json:"oauth_active"`
-	OAuthRemainingSec   int      `json:"oauth_remaining_sec"`
-	OAuthHostsCount     int      `json:"oauth_hosts_count"`
-	CleanBrowserCmd     string            `json:"clean_browser_cmd"`
-	CleanBrowserNote    string            `json:"clean_browser_note,omitempty"`
-	EffectiveProfile    string            `json:"effective_profile,omitempty"`
-	PrismState          string            `json:"prism_state,omitempty"`
-	RegionHealth        map[string]string `json:"region_health,omitempty"`
-	ActiveIncident      *IncidentDTO      `json:"active_incident,omitempty"`
-	RecentLogs          []LogDTO          `json:"recent_logs"`
+	State                  string            `json:"state"` // "disconnected" | "connecting" | "connected"
+	Mode                   string            `json:"mode"`  // "pac" | "tun"
+	FullTUN                bool              `json:"full_tun"`
+	Profile                string            `json:"profile"`
+	StickyRegion           string            `json:"sticky_region"`
+	ActiveRegion           string            `json:"active_region"`
+	AvailableRegions       []RegionOptionDTO `json:"available_regions"`
+	ActiveNode             string            `json:"active_node"`
+	FailClosedRegion       bool              `json:"fail_closed_region"`
+	DeviceIDMasked         string            `json:"device_id_masked"`
+	ActiveTransport        string            `json:"active_transport"`
+	RTTMs                  int64             `json:"rtt_ms"`
+	UptimeSec              int64             `json:"uptime_sec"`
+	BytesTX                int64             `json:"bytes_tx"`
+	BytesRX                int64             `json:"bytes_rx"`
+	PACURL                 string            `json:"pac_url"`
+	HTTPAddr               string            `json:"http_addr"`
+	SOCKS5Addr             string            `json:"socks5_addr"`
+	SystemProxyApplied     bool              `json:"system_proxy_applied"`
+	ManifestVersion        int64             `json:"manifest_version"`
+	ExternalDesyncTool     string            `json:"external_desync_tool,omitempty"`
+	LegacyRunningNotice    string            `json:"legacy_running_notice,omitempty"`
+	LastError              string            `json:"last_error,omitempty"`
+	WintunStatus           string            `json:"wintun_status"`
+	IsElevated             bool              `json:"is_elevated"`
+	TUNActive              bool              `json:"tun_active"`
+	TUNState               string            `json:"tun_state"` // "active" | "admin_required" | "error" | "stopped"
+	TUNAdapterName         string            `json:"tun_adapter_name"`
+	TUNTCPFlows            int               `json:"tun_tcp_flows"`
+	TUNUDPFlows            int               `json:"tun_udp_flows"`
+	TUNFakeIPs             int               `json:"tun_fakeip_entries"`
+	TUNLastError           string            `json:"tun_last_error,omitempty"`
+	OAuthActive            bool              `json:"oauth_active"`
+	OAuthRemainingSec      int               `json:"oauth_remaining_sec"`
+	OAuthHostsCount        int               `json:"oauth_hosts_count"`
+	CleanBrowserCmd        string            `json:"clean_browser_cmd"`
+	CleanBrowserNote       string            `json:"clean_browser_note,omitempty"`
+	EffectiveProfile       string            `json:"effective_profile,omitempty"`
+	PrismState             string            `json:"prism_state,omitempty"`
+	RegionHealth           map[string]string `json:"region_health,omitempty"`
+	ActiveIncident         *IncidentDTO      `json:"active_incident,omitempty"`
+	RecentLogs             []LogDTO          `json:"recent_logs"`
+	AppVersion             string            `json:"app_version"`
+	UpdateAvailableVersion string            `json:"update_available_version"`
+	UpdateState            string            `json:"update_state"`
+	UpdateProgressPct      int               `json:"update_progress_pct"`
+	UpdateError            string            `json:"update_error"`
 }
 
 type logRing struct {
@@ -131,6 +137,7 @@ type Manager struct {
 	store       *config.Store
 	logs        *logRing
 	sandboxMode bool
+	dataDir     string
 
 	lifecycleMu  sync.Mutex
 	lifecycleGen atomic.Uint64
@@ -147,6 +154,14 @@ type Manager struct {
 	setAGProxyEnvFn     func(proxyURL string) error
 	rollbackSysProxyFn  func(clearEnv bool) error
 	nowFn               func() time.Time
+
+	currentVersionFn func() string
+	currentExeFn     func() (string, error)
+	downloadUpdateFn func(ctx context.Context, cand *core.UpdateCandidate, proxyAddr string, destPath string, progress func(downloaded, total int64)) error
+	verifySelftestFn func(ctx context.Context, exePath string) error
+	stageAndSwapFn   func(currentExePath, stagedExePath string) (string, string, bool, error)
+	launchReplaceFn  func(exePath string, extraArgs []string) error
+	updateSleepFn    func(d time.Duration)
 
 	mu                   sync.Mutex
 	running              bool
@@ -166,6 +181,15 @@ type Manager struct {
 	manifestDoc          *core.ManifestDocument
 	manifestSrc          string
 	manifestOptsOverride *core.ManifestVerifierOptions
+
+	onRequestQuitForUpdate func()
+	preserveLaunchArgs     []string
+	updateInFlight         bool
+	attemptedUpdateKey     string
+	updateAvailableVersion string
+	updateState            string
+	updateProgressPct      int
+	updateError            string
 
 	incidents     *IncidentDetector
 	pulseMu       sync.Mutex
@@ -188,8 +212,15 @@ type regionHealthEntry struct {
 // NewManager initializes an isolated Manager bound to store's directory (never touching v3.1.0 paths).
 func NewManager(store *config.Store) *Manager {
 	sandbox := os.Getenv("PIXEL_TEST_LOCAL_SANDBOX") == "1"
-	if dir := filepath.Dir(store.Path()); dir != "" && dir != "." {
-		core.SetStateDir(dir)
+	dataDir := ""
+	if store != nil {
+		if dir := filepath.Dir(store.Path()); dir != "" && dir != "." {
+			core.SetStateDir(dir)
+			dataDir = dir
+		}
+	}
+	if dataDir == "" {
+		dataDir = core.DefaultStateDir()
 	}
 	if !sandbox {
 		core.CleanupOrphanedSystemProxy()
@@ -210,11 +241,19 @@ func NewManager(store *config.Store) *Manager {
 		store:               store,
 		logs:                newLogRing(200),
 		sandboxMode:         sandbox,
+		dataDir:             dataDir,
 		detectDesyncFn:      core.DetectExternalPacketDesyncTool,
 		configureSysProxyFn: core.ConfigureSystemProxy,
 		setAGProxyEnvFn:     core.SetAntigravityProxyEnv,
 		rollbackSysProxyFn:  core.RollbackSystemProxy,
 		nowFn:               time.Now,
+		currentVersionFn:    func() string { return core.AppVersion },
+		currentExeFn:        os.Executable,
+		downloadUpdateFn:    core.DownloadVerifiedUpdate,
+		verifySelftestFn:    core.VerifyStagedBinarySelftest,
+		stageAndSwapFn:      core.StageAndSwapExecutable,
+		launchReplaceFn:     core.LaunchReplacementExecutable,
+		updateSleepFn:       time.Sleep,
 		manifestDoc:         initDoc,
 		manifestVer:         initVer,
 		manifestSrc:         initSrc,
@@ -310,6 +349,7 @@ func (m *Manager) RefreshManifest(ctx context.Context, includeRemote bool) bool 
 	if m.logs != nil {
 		m.logs.Add("INFO", "Список серверов обновлён", fmt.Sprintf("v%d (%s)", bestDoc.Ver, bestSrc))
 	}
+	m.checkManifestForAppUpdate(bestDoc)
 	return true
 }
 
@@ -482,10 +522,10 @@ func (m *Manager) startLocked(ctx context.Context) (StatusDTO, error) {
 	muxMgr := core.NewMuxManager(engCfg, resolver)
 
 	proxySrv := core.NewLocalProxyServer(core.LocalProxyOptions{
-		Config:      engCfg,
-		Mux:         muxMgr,
-		Resolver:    resolver,
-		Headless:    true,
+		Config:          engCfg,
+		Mux:             muxMgr,
+		Resolver:        resolver,
+		Headless:        true,
 		ManifestVer:     manifestVer,
 		ManifestSrc:     manifestSrc,
 		OnOAuthHostSeen: m.AutoArmOAuthWindow,
@@ -642,6 +682,7 @@ func (m *Manager) backgroundConnectAndWatch(
 				proxySrv.UpdateManifestDoc(doc, src)
 				m.logs.Add("INFO", "Список серверов обновлён", fmt.Sprintf("v%d (%s)", doc.Ver, src))
 				go muxMgr.TryUpgradeFromHydra16ToPhantomTLS()
+				m.checkManifestForAppUpdate(doc)
 			}
 		} else if merr != nil {
 			m.logs.Add("WARN", "Свежий манифест недоступен, используется кэш/встроенный", merr.Error())
@@ -1296,6 +1337,10 @@ func (m *Manager) Status() StatusDTO {
 	mux := m.mux
 	srv := m.proxySrv
 	bgCtx := m.bgCtx
+	updAvail := m.updateAvailableVersion
+	updState := m.updateState
+	updPct := m.updateProgressPct
+	updErr := m.updateError
 	oauthRemaining := 0
 	oauthActive := false
 	if !m.oauthUntil.IsZero() {
@@ -1489,48 +1534,53 @@ func (m *Manager) Status() StatusDTO {
 	prismState := computePrismState(state, cfg.Mode, effectiveProfile, activeTransport, clamped16KB, tunLastErr, lastRegErr, activeInc)
 
 	return StatusDTO{
-		State:               state,
-		Mode:                cfg.Mode,
-		FullTUN:             cfg.Mode == "tun" && cfg.FullTUN,
-		Profile:             effectiveProfile,
-		StickyRegion:        effectiveSticky,
-		ActiveRegion:        activeRegion,
-		AvailableRegions:    availableRegions,
-		ActiveNode:          activeNode,
-		FailClosedRegion:    cfg.FailClosedRegion,
-		DeviceIDMasked:      cfg.DeviceID,
-		ActiveTransport:     activeTransport,
-		RTTMs:               rtt,
-		UptimeSec:           uptime,
-		BytesTX:             tx,
-		BytesRX:             rx,
-		PACURL:              pacURL,
-		HTTPAddr:            fmt.Sprintf("127.0.0.1:%d", httpPort),
-		SOCKS5Addr:          fmt.Sprintf("127.0.0.1:%d", socksPort),
-		SystemProxyApplied:  sysApplied,
-		ManifestVersion:     manifestVer,
-		ExternalDesyncTool:  extDesync,
-		LegacyRunningNotice: legacyNotice,
-		LastError:           lastErr,
-		WintunStatus:        wintunStatus,
-		IsElevated:          isElevated,
-		TUNActive:           tunActive,
-		TUNState:            tunState,
-		TUNAdapterName:      tunAdapterName,
-		TUNTCPFlows:         tunTCPFlows,
-		TUNUDPFlows:         tunUDPFlows,
-		TUNFakeIPs:          tunFakeIPs,
-		TUNLastError:        tunLastErr,
-		OAuthActive:         oauthActive,
-		OAuthRemainingSec:   oauthRemaining,
-		OAuthHostsCount:     len(pac.DefaultOAuthTurnstileHosts),
-		CleanBrowserCmd:     buildCleanBrowserCmd(httpPort),
-		CleanBrowserNote:    cleanNote,
-		EffectiveProfile:    effProf,
-		PrismState:          prismState,
-		RegionHealth:        regHealth,
-		ActiveIncident:      activeInc,
-		RecentLogs:          m.logs.Snapshot(25),
+		State:                  state,
+		Mode:                   cfg.Mode,
+		FullTUN:                cfg.Mode == "tun" && cfg.FullTUN,
+		Profile:                effectiveProfile,
+		StickyRegion:           effectiveSticky,
+		ActiveRegion:           activeRegion,
+		AvailableRegions:       availableRegions,
+		ActiveNode:             activeNode,
+		FailClosedRegion:       cfg.FailClosedRegion,
+		DeviceIDMasked:         cfg.DeviceID,
+		ActiveTransport:        activeTransport,
+		RTTMs:                  rtt,
+		UptimeSec:              uptime,
+		BytesTX:                tx,
+		BytesRX:                rx,
+		PACURL:                 pacURL,
+		HTTPAddr:               fmt.Sprintf("127.0.0.1:%d", httpPort),
+		SOCKS5Addr:             fmt.Sprintf("127.0.0.1:%d", socksPort),
+		SystemProxyApplied:     sysApplied,
+		ManifestVersion:        manifestVer,
+		ExternalDesyncTool:     extDesync,
+		LegacyRunningNotice:    legacyNotice,
+		LastError:              lastErr,
+		WintunStatus:           wintunStatus,
+		IsElevated:             isElevated,
+		TUNActive:              tunActive,
+		TUNState:               tunState,
+		TUNAdapterName:         tunAdapterName,
+		TUNTCPFlows:            tunTCPFlows,
+		TUNUDPFlows:            tunUDPFlows,
+		TUNFakeIPs:             tunFakeIPs,
+		TUNLastError:           tunLastErr,
+		OAuthActive:            oauthActive,
+		OAuthRemainingSec:      oauthRemaining,
+		OAuthHostsCount:        len(pac.DefaultOAuthTurnstileHosts),
+		CleanBrowserCmd:        buildCleanBrowserCmd(httpPort),
+		CleanBrowserNote:       cleanNote,
+		EffectiveProfile:       effProf,
+		PrismState:             prismState,
+		RegionHealth:           regHealth,
+		ActiveIncident:         activeInc,
+		RecentLogs:             m.logs.Snapshot(25),
+		AppVersion:             m.currentVersion(),
+		UpdateAvailableVersion: updAvail,
+		UpdateState:            updState,
+		UpdateProgressPct:      updPct,
+		UpdateError:            updErr,
 	}
 }
 
@@ -1602,17 +1652,17 @@ func ProbeLiveUpstream(ctx context.Context) map[string]any {
 		"active_node":       st.ActiveNode,
 		"active_region":     st.ActiveRegion,
 		"available_regions": st.AvailableRegions,
-		"rtt_ms":           st.RTTMs,
-		"manifest_ver":     st.ManifestVersion,
-		"probe_ms":         probeMs,
-		"http_status":      statusCode,
-		"external_desync":  st.ExternalDesyncTool,
-		"legacy_notice":    st.LegacyRunningNotice,
-		"clamped_16kb":     muxSnap.Clamped16KB,
-		"dpi_strategy":     muxSnap.DPIStrategy,
-		"last_connect_err": muxSnap.LastConnectError,
-		"dpi_trace":        diagSnap.DPITrace,
-		"recent_logs":      st.RecentLogs,
+		"rtt_ms":            st.RTTMs,
+		"manifest_ver":      st.ManifestVersion,
+		"probe_ms":          probeMs,
+		"http_status":       statusCode,
+		"external_desync":   st.ExternalDesyncTool,
+		"legacy_notice":     st.LegacyRunningNotice,
+		"clamped_16kb":      muxSnap.Clamped16KB,
+		"dpi_strategy":      muxSnap.DPIStrategy,
+		"last_connect_err":  muxSnap.LastConnectError,
+		"dpi_trace":         diagSnap.DPITrace,
+		"recent_logs":       st.RecentLogs,
 	}
 	if httpErr != nil {
 		out["error"] = httpErr.Error()
@@ -2204,3 +2254,279 @@ func inferConnectedRegionLabel(activeNode string, doc *core.ManifestDocument) st
 	return ""
 }
 
+// SetQuitForUpdateHook registers the GUI quit callback invoked once a staged replacement executable is launched.
+func (m *Manager) SetQuitForUpdateHook(fn func()) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.onRequestQuitForUpdate = fn
+	doc := m.manifestDoc
+	m.mu.Unlock()
+	if fn != nil && doc != nil {
+		m.checkManifestForAppUpdate(doc)
+	}
+}
+
+// SetPreserveLaunchArgs records CLI launch flags to forward across self-update restarts.
+func (m *Manager) SetPreserveLaunchArgs(args []string) {
+	if m == nil {
+		return
+	}
+	copied := make([]string, 0, len(args))
+	for _, a := range args {
+		if strings.TrimSpace(a) != "" {
+			copied = append(copied, a)
+		}
+	}
+	m.mu.Lock()
+	m.preserveLaunchArgs = copied
+	m.mu.Unlock()
+}
+
+// TriggerSelfUpdate manually starts or retries an application self-update from the latest verified manifest.
+func (m *Manager) TriggerSelfUpdate() error {
+	if m == nil {
+		return errors.New("engine manager is nil")
+	}
+	m.mu.Lock()
+	if m.updateInFlight {
+		m.mu.Unlock()
+		return errors.New("обновление уже выполняется")
+	}
+	doc := m.manifestDoc
+	quitHook := m.onRequestQuitForUpdate
+	m.mu.Unlock()
+
+	if quitHook == nil {
+		return errors.New("автообновление недоступно в этом режиме")
+	}
+	cand, ok := core.ResolveUpdateCandidate(doc, m.currentVersion())
+	if !ok || cand == nil {
+		return errors.New("обновлений не найдено")
+	}
+
+	candKey := cand.Version + ":" + cand.SHA256
+	m.mu.Lock()
+	if m.updateInFlight {
+		m.mu.Unlock()
+		return errors.New("обновление уже выполняется")
+	}
+	m.attemptedUpdateKey = candKey
+	m.updateInFlight = true
+	m.updateAvailableVersion = cand.Version
+	m.updateState = "downloading"
+	m.updateProgressPct = 0
+	m.updateError = ""
+	m.mu.Unlock()
+
+	go m.runSelfUpdate(cand)
+	return nil
+}
+
+func (m *Manager) checkManifestForAppUpdate(doc *core.ManifestDocument) {
+	if m == nil || doc == nil {
+		return
+	}
+	cand, ok := core.ResolveUpdateCandidate(doc, m.currentVersion())
+	if !ok || cand == nil {
+		return
+	}
+	candKey := cand.Version + ":" + cand.SHA256
+
+	m.mu.Lock()
+	if !m.updateInFlight {
+		m.updateAvailableVersion = cand.Version
+	}
+	sandbox := m.sandboxMode || os.Getenv("PIXEL_TEST_LOCAL_SANDBOX") == "1"
+	disabled := os.Getenv("PIXEL_DISABLE_AUTO_UPDATE") == "1"
+	hasHook := m.onRequestQuitForUpdate != nil
+	if sandbox || disabled || !hasHook || m.updateInFlight || m.attemptedUpdateKey == candKey {
+		m.mu.Unlock()
+		return
+	}
+	m.attemptedUpdateKey = candKey
+	m.updateInFlight = true
+	m.updateAvailableVersion = cand.Version
+	m.updateState = "downloading"
+	m.updateProgressPct = 0
+	m.updateError = ""
+	m.mu.Unlock()
+
+	go m.runSelfUpdate(cand)
+}
+
+func (m *Manager) runSelfUpdate(cand *core.UpdateCandidate) {
+	defer func() {
+		m.mu.Lock()
+		m.updateInFlight = false
+		m.mu.Unlock()
+	}()
+
+	setErr := func(err error) {
+		msg := conciseUpdateError(err)
+		m.mu.Lock()
+		m.updateState = "error"
+		m.updateError = msg
+		m.mu.Unlock()
+		if m.logs != nil {
+			m.logs.Add("WARN", "Автообновление не удалось", err.Error())
+		}
+	}
+
+	exeFn := m.currentExeFn
+	if exeFn == nil {
+		exeFn = os.Executable
+	}
+	currentExe, err := exeFn()
+	if err != nil {
+		setErr(err)
+		return
+	}
+
+	verClean := strings.TrimPrefix(core.NormalizeVersionTag(cand.Version), "v")
+	if verClean == "" {
+		verClean = "update"
+	}
+	stagedPath := filepath.Join(m.resolveDataDir(), "updates", fmt.Sprintf("PixelTunnel_v4-%s.exe", verClean))
+
+	if m.logs != nil {
+		m.logs.Add("INFO", "Загрузка обновления", cand.Version)
+	}
+
+	dlFn := m.downloadUpdateFn
+	if dlFn == nil {
+		dlFn = core.DownloadVerifiedUpdate
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	progressCb := func(downloaded, total int64) {
+		pct := 0
+		if total > 0 && downloaded > 0 {
+			pct = int((downloaded * 100) / total)
+			if pct > 100 {
+				pct = 100
+			}
+		}
+		m.mu.Lock()
+		if m.updateState == "downloading" && pct != m.updateProgressPct {
+			m.updateProgressPct = pct
+		}
+		m.mu.Unlock()
+	}
+
+	if err := dlFn(ctx, cand, m.proxyHTTPAddr(), stagedPath, progressCb); err != nil {
+		setErr(err)
+		return
+	}
+
+	m.mu.Lock()
+	m.updateState = "verifying"
+	m.updateProgressPct = 100
+	m.mu.Unlock()
+
+	verifyFn := m.verifySelftestFn
+	if verifyFn == nil {
+		verifyFn = core.VerifyStagedBinarySelftest
+	}
+	if err := verifyFn(ctx, stagedPath); err != nil {
+		_ = os.Remove(stagedPath)
+		setErr(err)
+		return
+	}
+
+	m.mu.Lock()
+	m.updateState = "installing"
+	m.mu.Unlock()
+
+	swapFn := m.stageAndSwapFn
+	if swapFn == nil {
+		swapFn = core.StageAndSwapExecutable
+	}
+	launchPath, _, _, err := swapFn(currentExe, stagedPath)
+	if err != nil {
+		setErr(err)
+		return
+	}
+
+	m.mu.Lock()
+	extraArgs := append([]string(nil), m.preserveLaunchArgs...)
+	quitFn := m.onRequestQuitForUpdate
+	m.mu.Unlock()
+
+	launchFn := m.launchReplaceFn
+	if launchFn == nil {
+		launchFn = core.LaunchReplacementExecutable
+	}
+	if err := launchFn(launchPath, extraArgs); err != nil {
+		setErr(err)
+		return
+	}
+
+	sleepFn := m.updateSleepFn
+	if sleepFn == nil {
+		sleepFn = time.Sleep
+	}
+	sleepFn(150 * time.Millisecond)
+
+	if m.logs != nil {
+		m.logs.Add("INFO", "Перезапуск для завершения обновления", cand.Version)
+	}
+	if quitFn != nil {
+		quitFn()
+	}
+}
+
+func (m *Manager) currentVersion() string {
+	if m != nil && m.currentVersionFn != nil {
+		if v := strings.TrimSpace(m.currentVersionFn()); v != "" {
+			return v
+		}
+	}
+	return core.AppVersion
+}
+
+func (m *Manager) resolveDataDir() string {
+	if m != nil && strings.TrimSpace(m.dataDir) != "" {
+		return m.dataDir
+	}
+	return core.DefaultStateDir()
+}
+
+func (m *Manager) proxyHTTPAddr() string {
+	m.mu.Lock()
+	running := m.running
+	srv := m.proxySrv
+	m.mu.Unlock()
+	if !running || srv == nil {
+		return ""
+	}
+	if port := srv.HTTPPort(); port > 0 {
+		return fmt.Sprintf("127.0.0.1:%d", port)
+	}
+	return ""
+}
+
+func conciseUpdateError(err error) string {
+	if err == nil {
+		return ""
+	}
+	switch {
+	case errors.Is(err, core.ErrUpdateBadDigest):
+		return "несовпадение SHA-256"
+	case errors.Is(err, core.ErrUpdateSelftestFailed):
+		return "проверка сборки не пройдена"
+	case errors.Is(err, core.ErrUpdateInvalidURL):
+		return "недопустимый URL обновления"
+	case errors.Is(err, core.ErrUpdateSizeExceeded):
+		return "превышен размер файла"
+	case errors.Is(err, core.ErrUpdateTruncated):
+		return "загрузка прервана"
+	}
+	msg := strings.TrimSpace(err.Error())
+	if r := []rune(msg); len(r) > 64 {
+		return string(r[:61]) + "..."
+	}
+	return msg
+}

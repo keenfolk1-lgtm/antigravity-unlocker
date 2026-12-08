@@ -23,6 +23,7 @@ func main() {
 	modeFlag := flag.String("mode", "", "Startup routing mode override (pac or tun)")
 	connectFlag := flag.Bool("connect", false, "Automatically connect tunnel on startup")
 	trayFlag := flag.Bool("tray", false, "Start minimized in the Windows system tray")
+	replaceFlag := flag.Bool("replace", false, "Replace any running PixelTunnel instance during startup/self-update")
 	flag.Parse()
 
 	if *probeLive {
@@ -51,16 +52,24 @@ func main() {
 
 	// Enforce single instance BEFORE NewApp("") so a second launch cannot trigger
 	// CleanupOrphanedSystemProxy() and wipe out the running instance's proxy state.
-	startupMode := strings.ToLower(strings.TrimSpace(*modeFlag))
-	handoffWait := time.Duration(0)
-	if startupMode != "" {
-		// During UAC relaunch ("runas"), allow the old non-elevated instance a brief window to finish Shutdown().
-		handoffWait = 6 * time.Second
+	releaseSingleInstance, acquired, instErr := ui.AcquireSingleInstanceForLaunch(*replaceFlag)
+	if instErr != nil {
+		ui.LogFatalError("AcquireSingleInstanceForLaunch", instErr)
+		fmt.Fprintf(os.Stderr, "single-instance error: %v\n", instErr)
+		os.Exit(1)
 	}
-	if !ui.AcquireSingleInstanceWithOptions(handoffWait, !*trayFlag) {
+	if !acquired {
 		return
 	}
-	defer ui.ReleaseSingleInstance()
+	if releaseSingleInstance != nil {
+		defer releaseSingleInstance()
+	}
+
+	if exePath, exeErr := os.Executable(); exeErr == nil {
+		core.CleanupStaleUpdateArtifacts(exePath, core.DefaultStateDir())
+	}
+
+	startupMode := strings.ToLower(strings.TrimSpace(*modeFlag))
 
 	app, err := NewApp("")
 	if err != nil {
@@ -68,6 +77,11 @@ func main() {
 		fmt.Fprintf(os.Stderr, "init error: %v\n", err)
 		os.Exit(1)
 	}
+
+	if extraArgs := extractPreserveLaunchArgs(); len(extraArgs) > 0 {
+		app.manager.SetPreserveLaunchArgs(extraArgs)
+	}
+	app.manager.SetQuitForUpdateHook(ui.QuitApp)
 
 	if app.GetConfig().Autostart {
 		if exePath, exeErr := os.Executable(); exeErr == nil {
@@ -145,4 +159,21 @@ func runSelfTest(app *App) int {
 		return 1
 	}
 	return 0
+}
+
+func extractPreserveLaunchArgs() []string {
+	var args []string
+	flag.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "connect", "tray":
+			if f.Value.String() == "true" {
+				args = append(args, "--"+f.Name)
+			}
+		case "mode":
+			if val := strings.TrimSpace(f.Value.String()); val != "" {
+				args = append(args, "--mode", val)
+			}
+		}
+	})
+	return args
 }

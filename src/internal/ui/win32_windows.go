@@ -3,6 +3,7 @@
 package ui
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -80,6 +81,8 @@ var (
 	procRegisterWindowMessageW      = user32.NewProc("RegisterWindowMessageW")
 	procFindWindowW                 = user32.NewProc("FindWindowW")
 	procChangeWindowMessageFilterEx = user32.NewProc("ChangeWindowMessageFilterEx")
+	procGetWindowThreadProcessId    = user32.NewProc("GetWindowThreadProcessId")
+	procMessageBoxW                 = user32.NewProc("MessageBoxW")
 
 	procCreateCompatibleDC = gdi32.NewProc("CreateCompatibleDC")
 	procDeleteDC           = gdi32.NewProc("DeleteDC")
@@ -165,6 +168,11 @@ const (
 	wmAppOpenURL            = 0x8003
 	wmAppWake               = 0x8004
 	wmAppClearEdit          = 0x8005
+	wmAppReplace            = 0x8006
+
+	mbOK            = 0x00000000
+	mbIconWarning   = 0x00000030
+	mbSetForeground = 0x00010000
 
 	msgfltAllow             = 1
 	coinitApartmentThreaded = 0x2
@@ -251,6 +259,7 @@ var (
 
 	singleInstanceMu     sync.Mutex
 	singleInstanceHandle uintptr
+	activeWindowHwnd     atomic.Uintptr
 )
 
 func init() {
@@ -279,6 +288,287 @@ func safeUTF16Ptr(s string) *uint16 {
 	return p
 }
 
+// SingleInstanceOptions configures single-instance mutex acquisition and old-instance handoff.
+type SingleInstanceOptions struct {
+	Wait            time.Duration
+	WakeExisting    bool
+	ReplaceExisting bool
+	Silent          bool
+}
+
+// AcquireSingleInstanceForLaunch acquires the single-instance mutex for application startup.
+// When replaceMode is true or an existing instance is running from a different executable path,
+// it asks the old instance to exit cleanly (with a verified TerminateProcess fallback) and takes over.
+func AcquireSingleInstanceForLaunch(replaceMode bool) (func(), bool, error) {
+	return AcquireSingleInstanceWithConfig(SingleInstanceOptions{
+		WakeExisting:    true,
+		ReplaceExisting: replaceMode,
+	})
+}
+
+// AcquireSingleInstanceWithConfig tries to acquire the single-instance mutex using opts.
+// Case A (same executable and !ReplaceExisting): wakes the existing window and returns (nil, false, nil).
+// Case B (different executable or ReplaceExisting): asks the old instance to exit, waits up to 6s,
+// falls back to verified TerminateProcess after 3.5s, and surfaces an elevated-instance prompt on access denied.
+func AcquireSingleInstanceWithConfig(opts SingleInstanceOptions) (func(), bool, error) {
+	if hasSingleInstanceHandle() {
+		return ReleaseSingleInstance, true, nil
+	}
+
+	namePtr := safeUTF16Ptr(singleInstanceMutexName)
+	acquired, alreadyRunning, mutexAccessDenied, err := tryCreateSingleInstanceMutex(namePtr)
+	if acquired {
+		return ReleaseSingleInstance, true, nil
+	}
+	if !alreadyRunning {
+		if err != nil && err != windows.ERROR_SUCCESS {
+			LogFatalError("CreateMutexW", err)
+		}
+		return ReleaseSingleInstance, true, nil
+	}
+
+	currentExe, _ := os.Executable()
+	hwnd, pid, existingExe, inspectErr := inspectExistingInstance()
+
+	if !shouldReplaceExistingInstance(currentExe, existingExe, opts.ReplaceExisting) {
+		if opts.Wait > 0 {
+			deadline := time.Now().Add(opts.Wait)
+			for time.Now().Before(deadline) {
+				time.Sleep(100 * time.Millisecond)
+				if acq, stillRunning, _, pollErr := tryCreateSingleInstanceMutex(namePtr); acq {
+					return ReleaseSingleInstance, true, nil
+				} else if !stillRunning {
+					if pollErr != nil && pollErr != windows.ERROR_SUCCESS {
+						LogFatalError("CreateMutexW", pollErr)
+					}
+					return ReleaseSingleInstance, true, nil
+				}
+			}
+		}
+		if opts.WakeExisting {
+			if hwnd != 0 {
+				procPostMessageW.Call(hwnd, wmAppWake, 0, 0)
+			} else {
+				wakeExistingInstance()
+			}
+		}
+		return nil, false, nil
+	}
+
+	// Case B: replace existing instance (different exe path or explicit replaceMode).
+	const (
+		defaultReplaceTimeout = 6 * time.Second
+		terminateAfter        = 3500 * time.Millisecond
+	)
+	totalTimeout := defaultReplaceTimeout
+	if opts.Wait > totalTimeout {
+		totalTimeout = opts.Wait
+	}
+
+	var lastSignaledHwnd uintptr
+	if hwnd != 0 && pid != uint32(os.Getpid()) {
+		postReplaceQuitMessages(hwnd)
+		lastSignaledHwnd = hwnd
+	}
+
+	start := time.Now()
+	deadline := start.Add(totalTimeout)
+	terminateAttempted := false
+
+	for {
+		time.Sleep(100 * time.Millisecond)
+
+		if acq, stillRunning, accessDenied, pollErr := tryCreateSingleInstanceMutex(namePtr); acq {
+			return ReleaseSingleInstance, true, nil
+		} else if !stillRunning {
+			if pollErr != nil && pollErr != windows.ERROR_SUCCESS {
+				LogFatalError("CreateMutexW", pollErr)
+			}
+			return ReleaseSingleInstance, true, nil
+		} else if accessDenied {
+			mutexAccessDenied = true
+		}
+
+		if curHwnd, curPid, curExe, curErr := inspectExistingInstance(); curHwnd != 0 {
+			hwnd, pid, existingExe, inspectErr = curHwnd, curPid, curExe, curErr
+			if curHwnd != lastSignaledHwnd && curPid != uint32(os.Getpid()) {
+				postReplaceQuitMessages(curHwnd)
+				lastSignaledHwnd = curHwnd
+			}
+		}
+
+		if !terminateAttempted && time.Since(start) >= terminateAfter {
+			terminateAttempted = true
+			if pid != 0 && pid != uint32(os.Getpid()) && isPixelTunnelExePath(existingExe) {
+				hProc, openErr := windows.OpenProcess(windows.PROCESS_TERMINATE|windows.SYNCHRONIZE, false, pid)
+				if openErr != nil {
+					if errors.Is(openErr, windows.ERROR_ACCESS_DENIED) {
+						return nil, false, elevatedInstanceError(opts, pid, openErr)
+					}
+				} else {
+					termErr := windows.TerminateProcess(hProc, 0)
+					if termErr == nil {
+						_, _ = windows.WaitForSingleObject(hProc, 2000)
+					}
+					_ = windows.CloseHandle(hProc)
+					if errors.Is(termErr, windows.ERROR_ACCESS_DENIED) {
+						return nil, false, elevatedInstanceError(opts, pid, termErr)
+					}
+					if acq, _, _, _ := tryCreateSingleInstanceMutex(namePtr); acq {
+						return ReleaseSingleInstance, true, nil
+					}
+				}
+			} else if errors.Is(inspectErr, windows.ERROR_ACCESS_DENIED) || mutexAccessDenied {
+				return nil, false, elevatedInstanceError(opts, pid, inspectErr)
+			}
+		}
+
+		if !time.Now().Before(deadline) {
+			break
+		}
+	}
+
+	if errors.Is(inspectErr, windows.ERROR_ACCESS_DENIED) || mutexAccessDenied {
+		return nil, false, elevatedInstanceError(opts, pid, inspectErr)
+	}
+	return nil, false, fmt.Errorf("existing PixelTunnel instance did not exit within %s", totalTimeout)
+}
+
+func elevatedInstanceError(opts SingleInstanceOptions, pid uint32, cause error) error {
+	if !opts.Silent {
+		showElevatedInstancePrompt()
+	}
+	if pid != 0 && cause != nil {
+		return fmt.Errorf("running elevated PixelTunnel instance (pid %d) must be closed before relaunch: %w", pid, cause)
+	}
+	if cause != nil {
+		return fmt.Errorf("running elevated PixelTunnel instance must be closed before relaunch: %w", cause)
+	}
+	return fmt.Errorf("running elevated PixelTunnel instance must be closed before relaunch")
+}
+
+func tryCreateSingleInstanceMutex(namePtr *uint16) (acquired bool, alreadyRunning bool, accessDenied bool, err error) {
+	h, _, callErr := procCreateMutexW.Call(0, 0, uintptr(unsafe.Pointer(namePtr)))
+	runtime.KeepAlive(namePtr)
+
+	if h != 0 && callErr != windows.ERROR_ALREADY_EXISTS {
+		singleInstanceMu.Lock()
+		if singleInstanceHandle == 0 {
+			singleInstanceHandle = h
+			singleInstanceMu.Unlock()
+			return true, false, false, nil
+		}
+		singleInstanceMu.Unlock()
+		_ = windows.CloseHandle(windows.Handle(h))
+		return true, false, false, nil
+	}
+
+	if h != 0 && callErr == windows.ERROR_ALREADY_EXISTS {
+		_ = windows.CloseHandle(windows.Handle(h))
+		return false, true, false, nil
+	}
+	if h == 0 && callErr == windows.ERROR_ACCESS_DENIED {
+		return false, true, true, nil
+	}
+	if h != 0 {
+		_ = windows.CloseHandle(windows.Handle(h))
+	}
+	return false, false, false, callErr
+}
+
+func inspectExistingInstance() (hwnd uintptr, pid uint32, exePath string, err error) {
+	cls := safeUTF16Ptr(windowClassName)
+	hwnd, _, _ = procFindWindowW.Call(uintptr(unsafe.Pointer(cls)), 0)
+	runtime.KeepAlive(cls)
+	if hwnd == 0 {
+		return 0, 0, "", nil
+	}
+	procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+	if pid == 0 {
+		return hwnd, 0, "", nil
+	}
+	exePath, err = queryProcessExePath(pid)
+	return hwnd, pid, exePath, err
+}
+
+func queryProcessExePath(pid uint32) (string, error) {
+	if pid == 0 {
+		return "", nil
+	}
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return "", err
+	}
+	defer windows.CloseHandle(h)
+
+	buf := make([]uint16, 1024)
+	size := uint32(len(buf))
+	if err := windows.QueryFullProcessImageName(h, 0, &buf[0], &size); err != nil {
+		return "", err
+	}
+	return windows.UTF16ToString(buf[:size]), nil
+}
+
+func postReplaceQuitMessages(hwnd uintptr) {
+	if hwnd == 0 {
+		return
+	}
+	procPostMessageW.Call(hwnd, wmAppReplace, 0, 0)
+	// Backward compatibility with v4.2.0-v4.2.4 instances that do not handle wmAppReplace (0x8006).
+	procPostMessageW.Call(hwnd, wmCommand, menuExitID, 0)
+}
+
+func showElevatedInstancePrompt() {
+	titlePtr := safeUTF16Ptr("PixelTunnel")
+	textPtr := safeUTF16Ptr(
+		"Уже запущен экземпляр PixelTunnel с правами Администратора.\n" +
+			"Закройте его через иконку в трее (Выход) и повторите запуск.\n\n" +
+			"An elevated PixelTunnel instance is already running. Please exit it from the system tray and retry.",
+	)
+	procMessageBoxW.Call(0, uintptr(unsafe.Pointer(textPtr)), uintptr(unsafe.Pointer(titlePtr)), mbOK|mbIconWarning|mbSetForeground)
+	runtime.KeepAlive(textPtr)
+	runtime.KeepAlive(titlePtr)
+}
+
+func normalizeExecutablePath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(p); err == nil && resolved != "" {
+		p = resolved
+	}
+	return filepath.Clean(p)
+}
+
+func shouldReplaceExistingInstance(currentPath, existingPath string, replaceMode bool) bool {
+	if replaceMode {
+		return true
+	}
+	cur := normalizeExecutablePath(currentPath)
+	ext := normalizeExecutablePath(existingPath)
+	if cur == "" || ext == "" {
+		return false
+	}
+	return !strings.EqualFold(cur, ext)
+}
+
+func isPixelTunnelExePath(exePath string) bool {
+	p := strings.TrimSpace(exePath)
+	if p == "" {
+		return false
+	}
+	base := strings.ToLower(filepath.Base(p))
+	if strings.HasSuffix(base, ".exe.old") {
+		base = strings.TrimSuffix(base, ".old")
+	}
+	if !strings.HasSuffix(base, ".exe") {
+		return false
+	}
+	stem := strings.TrimSuffix(base, ".exe")
+	return strings.HasPrefix(stem, "pixeltunnel") || strings.HasPrefix(stem, "antigravity-unlocker")
+}
+
 // AcquireSingleInstance creates the per-session single-instance mutex immediately.
 // If another instance is already running, it wakes the existing window and returns false.
 func AcquireSingleInstance() bool {
@@ -294,35 +584,16 @@ func AcquireSingleInstanceWithWait(wait time.Duration) bool {
 // AcquireSingleInstanceWithOptions tries to acquire the single-instance mutex, retrying up to wait.
 // If another instance already owns the mutex, it wakes the existing window only when wakeExisting is true.
 func AcquireSingleInstanceWithOptions(wait time.Duration, wakeExisting bool) bool {
-	singleInstanceMu.Lock()
-	if singleInstanceHandle != 0 {
-		singleInstanceMu.Unlock()
+	if hasSingleInstanceHandle() {
 		return true
 	}
-	singleInstanceMu.Unlock()
 
 	namePtr := safeUTF16Ptr(singleInstanceMutexName)
 	deadline := time.Now().Add(wait)
 	for {
-		h, _, err := procCreateMutexW.Call(0, 0, uintptr(unsafe.Pointer(namePtr)))
-		runtime.KeepAlive(namePtr)
-
-		if h != 0 && err != windows.ERROR_ALREADY_EXISTS {
-			singleInstanceMu.Lock()
-			if singleInstanceHandle == 0 {
-				singleInstanceHandle = h
-				singleInstanceMu.Unlock()
-				return true
-			}
-			singleInstanceMu.Unlock()
-			_ = windows.CloseHandle(windows.Handle(h))
+		acquired, alreadyRunning, _, err := tryCreateSingleInstanceMutex(namePtr)
+		if acquired {
 			return true
-		}
-
-		alreadyRunning := (h != 0 && err == windows.ERROR_ALREADY_EXISTS) ||
-			(h == 0 && err == windows.ERROR_ACCESS_DENIED)
-		if h != 0 {
-			_ = windows.CloseHandle(windows.Handle(h))
 		}
 		if !alreadyRunning {
 			// Unexpected failure (e.g. restricted sandbox); fail open rather than blocking launch.
@@ -815,10 +1086,25 @@ func (w *nativeWindow) HideToTray() {
 	}
 }
 
+// QuitApp requests a clean shutdown of the active native window from any goroutine.
+func QuitApp() {
+	if hwnd := activeWindowHwnd.Load(); hwnd != 0 {
+		procPostMessageW.Call(hwnd, wmAppReplace, 0, 0)
+	}
+}
+
 func (w *nativeWindow) QuitApp() {
 	if hwnd := w.hwnd.Load(); hwnd != 0 {
-		procPostMessageW.Call(hwnd, wmCommand, menuExitID, 0)
+		procPostMessageW.Call(hwnd, wmAppReplace, 0, 0)
 	}
+}
+
+func (w *nativeWindow) beginQuit(hwnd uintptr) {
+	if w.quitting || hwnd == 0 {
+		return
+	}
+	w.quitting = true
+	procDestroyWindow.Call(hwnd)
 }
 
 func (w *nativeWindow) OpenWindowsSettings(uri string) {
@@ -1005,6 +1291,7 @@ func RunNativeWithOptions(b Backend, opts RunOptions) error {
 		return fmt.Errorf("CreateWindowExW: %w", crErr)
 	}
 	w.hwnd.Store(hwnd)
+	activeWindowHwnd.Store(hwnd)
 	defer w.cleanupResources()
 
 	if procGetDpiForWindow.Find() == nil {
@@ -1060,6 +1347,7 @@ func RunNativeWithOptions(b Backend, opts RunOptions) error {
 func (w *nativeWindow) allowWakeMessage(hwnd uintptr) {
 	if procChangeWindowMessageFilterEx.Find() == nil && hwnd != 0 {
 		procChangeWindowMessageFilterEx.Call(hwnd, wmAppWake, msgfltAllow, 0)
+		procChangeWindowMessageFilterEx.Call(hwnd, wmAppReplace, msgfltAllow, 0)
 		if w.wmTaskbarCreated != 0 {
 			procChangeWindowMessageFilterEx.Call(hwnd, uintptr(w.wmTaskbarCreated), msgfltAllow, 0)
 		}
@@ -1092,6 +1380,9 @@ func (w *nativeWindow) cleanupResources() {
 		w.editBrush = 0
 	}
 	w.hwnd.Store(0)
+	if hwnd != 0 {
+		activeWindowHwnd.CompareAndSwap(hwnd, 0)
+	}
 }
 
 func (w *nativeWindow) resizeForDPI(dpi uint32, center bool) {
@@ -1681,9 +1972,11 @@ func (w *nativeWindow) wndProc(hwnd uintptr, msg uint32, wp, lp uintptr) (ret ui
 	switch msg {
 	case wmNcCreate:
 		w.hwnd.Store(hwnd)
+		activeWindowHwnd.Store(hwnd)
 
 	case wmCreate:
 		w.hwnd.Store(hwnd)
+		activeWindowHwnd.Store(hwnd)
 		w.allowWakeMessage(hwnd)
 		if w.iconBig != 0 {
 			procSendMessageW.Call(hwnd, wmSetIcon, iconBig, w.iconBig)
@@ -1863,6 +2156,10 @@ func (w *nativeWindow) wndProc(hwnd uintptr, msg uint32, wp, lp uintptr) (ret ui
 		w.restoreFromTray()
 		return 0
 
+	case wmAppReplace:
+		w.beginQuit(hwnd)
+		return 0
+
 	case wmAppClearEdit:
 		w.clearEditOnUIThread()
 		return 0
@@ -1895,8 +2192,7 @@ func (w *nativeWindow) wndProc(hwnd uintptr, msg uint32, wp, lp uintptr) (ret ui
 		case menuToggleID:
 			w.ctrl.ToggleConnect()
 		case menuExitID:
-			w.quitting = true
-			procDestroyWindow.Call(hwnd)
+			w.beginQuit(hwnd)
 		}
 		return 0
 

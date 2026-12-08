@@ -523,30 +523,30 @@ type PWP5ReliabilityMetrics struct {
 // pwp5Reliability implements 64-bit SACK, out-of-order reassembly, RFC 6298 RTT/RTO,
 // 3-SACK fast retransmission, and strict byte-bounded replay protection against OOM.
 type pwp5Reliability struct {
-	mu               sync.Mutex
-	isServer         bool
-	maxReplayBytes   int
-	nextTxSeq        uint64
-	unacked          map[uint64]*pwp5InflightEntry
-	unackedBytes     int
-	rxContiguous     uint64
-	rxOutOfOrder     map[uint64]PWP5Frame
-	rxOutOfOrderByte int
-	rxGapSince       time.Time
-	rto              time.Duration
-	minRTO           time.Duration
-	maxRTO           time.Duration
+	mu                sync.Mutex
+	isServer          bool
+	maxReplayBytes    int
+	nextTxSeq         uint64
+	unacked           map[uint64]*pwp5InflightEntry
+	unackedBytes      int
+	rxContiguous      uint64
+	rxOutOfOrder      map[uint64]PWP5Frame
+	rxOutOfOrderByte  int
+	rxGapSince        time.Time
+	rto               time.Duration
+	minRTO            time.Duration
+	maxRTO            time.Duration
 	fastRetransMinAge time.Duration
-	srtt             time.Duration
-	rttvar           time.Duration
-	lossEWMA         float64
-	deliveredTotal   uint64
-	retransTotal     uint64
-	fastQueue        []uint64
-	rxDirtyAck       bool
-	rxDirtySince     time.Time
-	notFullCh        chan struct{}
-	wakeCh           chan struct{}
+	srtt              time.Duration
+	rttvar            time.Duration
+	lossEWMA          float64
+	deliveredTotal    uint64
+	retransTotal      uint64
+	fastQueue         []uint64
+	rxDirtyAck        bool
+	rxDirtySince      time.Time
+	notFullCh         chan struct{}
+	wakeCh            chan struct{}
 }
 
 func newPWP5Reliability(isServer bool, maxReplayBytes int) *pwp5Reliability {
@@ -856,6 +856,7 @@ func (re *pwp5Reliability) ProcessPeerAckAt(peerAckBase, peerSackMask uint64, no
 		}
 	}
 
+	var minBatchRTT time.Duration
 	for seq, ent := range re.unacked {
 		isAcked := seq <= peerAckBase
 		if !isAcked && peerSackMask != 0 && seq > peerAckBase {
@@ -878,9 +879,8 @@ func (re *pwp5Reliability) ProcessPeerAckAt(peerAckBase, peerSackMask uint64, no
 			if ent.retransCnt == 0 {
 				re.lossEWMA *= 0.95
 				if !now.IsZero() && !ent.sentAt.IsZero() {
-					if rtt := now.Sub(ent.sentAt); rtt > 0 {
-						re.updateRTTLocked(rtt)
-						rttSample = rtt
+					if rtt := now.Sub(ent.sentAt); rtt > 0 && (minBatchRTT == 0 || rtt < minBatchRTT) {
+						minBatchRTT = rtt
 					}
 				}
 			}
@@ -899,13 +899,22 @@ func (re *pwp5Reliability) ProcessPeerAckAt(peerAckBase, peerSackMask uint64, no
 		}
 	}
 
-	if rttSample == 0 {
+	if minBatchRTT > 0 {
+		re.updateRTTLocked(minBatchRTT)
+		rttSample = minBatchRTT
+	} else {
 		rttSample = re.srtt
 	}
 	if len(re.fastQueue) > 0 {
 		re.signalWake()
 	}
 	return ackedBytes, rttSample, pwp5Clamp01(re.lossEWMA)
+}
+
+func (re *pwp5Reliability) SRTT() time.Duration {
+	re.mu.Lock()
+	defer re.mu.Unlock()
+	return re.srtt
 }
 
 func (re *pwp5Reliability) updateRTTLocked(rtt time.Duration) {
@@ -1643,6 +1652,9 @@ type PWP5Session struct {
 	txBytes               atomic.Uint64
 	rxBytes               atomic.Uint64
 	rttNanos              atomic.Int64
+	pingRTTNanos          atomic.Int64
+	lastPongNanos         atomic.Int64
+	lastWatchdogPingNanos atomic.Int64
 	pingWatchdogActive    atomic.Bool
 	hydraCongestTicks     atomic.Int32
 }
@@ -1742,8 +1754,31 @@ func (s *PWP5Session) ActiveCarrierName() string {
 	return c.Name()
 }
 
+// LastPongAge returns the elapsed time since the most recent valid PWP5FramePong was received,
+// or -1 if no Pong has been received yet.
+func (s *PWP5Session) LastPongAge() time.Duration {
+	if s == nil {
+		return -1
+	}
+	ns := s.lastPongNanos.Load()
+	if ns <= 0 {
+		return -1
+	}
+	d := time.Since(time.Unix(0, ns))
+	if d < 0 {
+		return 0
+	}
+	return d
+}
+
 func (s *PWP5Session) Stats() (tx uint64, rx uint64, lastRx time.Time, rtt time.Duration) {
-	return s.txBytes.Load(), s.rxBytes.Load(), time.Unix(0, s.lastRxNano.Load()), time.Duration(s.rttNanos.Load())
+	rttNs := s.rttNanos.Load()
+	if pingNs := s.pingRTTNanos.Load(); pingNs > 0 {
+		if age := s.LastPongAge(); age >= 0 && age <= 60*time.Second {
+			rttNs = pingNs
+		}
+	}
+	return s.txBytes.Load(), s.rxBytes.Load(), time.Unix(0, s.lastRxNano.Load()), time.Duration(rttNs)
 }
 
 func (s *PWP5Session) CarrierAge(now time.Time) time.Duration {
@@ -1971,8 +2006,8 @@ func (s *PWP5Session) runCarrierReader(c PWP5Carrier, gen uint64) {
 		}
 
 		nowNs := time.Now().UnixNano()
-	s.lastRxNano.Store(nowNs)
-	s.carrierAttachedNano.Store(nowNs)
+		s.lastRxNano.Store(nowNs)
+		s.carrierAttachedNano.Store(nowNs)
 		s.rxBytes.Add(uint64(len(raw)))
 
 		f, err := UnmarshalPWP5Frame(raw)
@@ -1981,7 +2016,15 @@ func (s *PWP5Session) runCarrierReader(c PWP5Carrier, gen uint64) {
 		}
 		ready, _, rttSample, _ := s.reliability.OnReceiveAt(f, time.Now())
 		if rttSample > 0 {
-			s.rttNanos.Store(int64(rttSample))
+			age := s.LastPongAge()
+			hasFreshPong := age >= 0 && age <= 60*time.Second && s.pingRTTNanos.Load() > 0
+			if !hasFreshPong {
+				if srtt := s.reliability.SRTT(); srtt > 0 {
+					s.rttNanos.Store(int64(srtt))
+				} else {
+					s.rttNanos.Store(int64(rttSample))
+				}
+			}
 		}
 		for _, rf := range ready {
 			s.dispatchFrame(rf)
@@ -2147,9 +2190,23 @@ func (s *PWP5Session) dispatchFrame(f PWP5Frame) {
 	case PWP5FramePong:
 		if len(f.Payload) >= 8 {
 			sentNano := int64(binary.BigEndian.Uint64(f.Payload[0:8]))
-			rtt := time.Now().UnixNano() - sentNano
-			if rtt > 0 {
-				s.rttNanos.Store(rtt)
+			nowNs := time.Now().UnixNano()
+			rtt := nowNs - sentNano
+			if rtt > 0 && rtt < int64(15*time.Second) {
+				var next int64
+				for {
+					old := s.pingRTTNanos.Load()
+					if old <= 0 {
+						next = rtt
+					} else {
+						next = (7*old + rtt) / 8
+					}
+					if s.pingRTTNanos.CompareAndSwap(old, next) {
+						break
+					}
+				}
+				s.lastPongNanos.Store(nowNs)
+				s.rttNanos.Store(next)
 			}
 		}
 	case PWP5FramePolicyUpdate:

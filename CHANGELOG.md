@@ -1,5 +1,12 @@
 # История версий PixelTunnel
 
+## v4.2.5
+
+- Автообновление по подписанному манифесту (`internal/core/updater.go`): проверка `latest_version` и `platform_assets["windows_v4_amd64"]` (строгий HTTPS allowlist, потоковый SHA-256 и `--selftest` до замены EXE, атомарный swap с откатом `.old` или фоллбэком в `%LOCALAPPDATA%\PixelTunnel_v4\bin`), очистка артефактов обновления при старте и живой статус/повтор в Ghost-Bar (`Обновить` / `Повторить`).
+- Мгновенный перехват экземпляра `--replace` (`internal/ui/win32_windows.go`): при запуске новой версии по IPC отправляется команда завершения старому процессу с поддержкой повторного запуска и сохранением флагов `--connect`/`--mode`/`--tray`.
+- Оптимизация задержки PWP-5 и `Phantom-TLS` (`pwp5_session.go`, `pwp4_mux.go`, `pwp5_manager.go`, `transport_phantomtls.go`): исправлено завышение батч-RTT в `ProcessPeerAckAt`, добавлены EWMA Ping/Pong трекинг и периодический `SendPing` каждые `20 с` под нагрузкой, быстрая параллельная TCP-гонка `450 мс` для режима `AUTO` с 3-минутным кэшем, `TCP_NODELAY`/`256 КБ` буферы и переиспользование scratch-буфера в `PhantomClientAppDataFramer.Write`.
+- Обновлён встроенный офлайн-манифест `embedded_nodes_v3.enc` до `v179606018` (`latest_version: "4.2.5"`), а опубликованный манифест `manifest/nodes_v3.enc` — до `v179606019` с `platform_assets["windows_v4_amd64"]`.
+
 ## v4.2.4
 
 - Устранена гонка DoH TXT и HTTP-зеркал при обновлении манифеста: `FetchLatestManifest` теперь ждёт быстрый HTTP-снимок по общему бюджету таймаута и окну добора (`400 мс` / `2200 мс`), не обрывая сбор на одном лишь урезанном DNS TXT ответе с более высокой версией.

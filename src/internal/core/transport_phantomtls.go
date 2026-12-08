@@ -14,6 +14,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -223,12 +224,17 @@ func (c *clientPhantomTagConn) Read(p []byte) (int, error) {
 
 // PhantomClientAppDataFramer frames raw PWP-5 wire payloads inside TLS 1.3 0x17 records.
 type PhantomClientAppDataFramer struct {
-	conn  net.Conn
-	rxRem []byte
+	conn    net.Conn
+	rxRem   []byte
+	writeMu sync.Mutex
+	txBuf   []byte
 }
 
 func NewPhantomClientAppDataFramer(conn net.Conn) *PhantomClientAppDataFramer {
-	return &PhantomClientAppDataFramer{conn: conn}
+	return &PhantomClientAppDataFramer{
+		conn:  conn,
+		txBuf: make([]byte, 5+phantomMaxRecordBytes),
+	}
 }
 
 func (f *PhantomClientAppDataFramer) Read(p []byte) (int, error) {
@@ -254,6 +260,9 @@ func (f *PhantomClientAppDataFramer) Read(p []byte) (int, error) {
 }
 
 func (f *PhantomClientAppDataFramer) Write(p []byte) (int, error) {
+	f.writeMu.Lock()
+	defer f.writeMu.Unlock()
+
 	total := 0
 	rem := p
 	for len(rem) > 0 {
@@ -261,7 +270,11 @@ func (f *PhantomClientAppDataFramer) Write(p []byte) (int, error) {
 		if len(chunk) > phantomMaxRecordBytes {
 			chunk = rem[:phantomMaxRecordBytes]
 		}
-		rec := make([]byte, 5+len(chunk))
+		need := 5 + len(chunk)
+		if cap(f.txBuf) < need {
+			f.txBuf = make([]byte, 5+phantomMaxRecordBytes)
+		}
+		rec := f.txBuf[:need]
 		rec[0] = phantomClientRecordApp
 		rec[1] = 0x03
 		rec[2] = 0x03
@@ -409,6 +422,13 @@ func dialPhantomTLSOnce(
 	rawConn, err := d.DialContext(ctx, "tcp", cfg.Address)
 	if err != nil {
 		return nil, &tcpConnectError{err: err}
+	}
+	if tc, ok := rawConn.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetKeepAlivePeriod(15 * time.Second)
+		_ = tc.SetReadBuffer(256 * 1024)
+		_ = tc.SetWriteBuffer(256 * 1024)
 	}
 
 	var succeeded atomic.Bool

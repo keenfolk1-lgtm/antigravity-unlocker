@@ -567,7 +567,7 @@ func (a *App) BuildSupportPassport(rep diag.CausalReport, fix *diag.AutoFixOutco
 		cancel()
 	}
 	return diag.BuildSupportPassport(rep, fix, diag.PassportEnv{
-		AppVersion:        "v4.2.4",
+		AppVersion:        core.AppVersion,
 		StickyRegion:      cfg.StickyRegion,
 		ActiveRegion:      st.ActiveRegion,
 		Profile:           cfg.Profile,
@@ -590,4 +590,9 @@ func (a *App) BuildSupportPassport(rep diag.CausalReport, fix *diag.AutoFixOutco
 // DismissIncident hides the currently active Ghost-Bar incident notification.
 func (a *App) DismissIncident(id string) {
 	a.manager.DismissIncident(id)
+}
+
+// TriggerUpdate starts or retries an application self-update from the latest verified manifest.
+func (a *App) TriggerUpdate() error {
+	return a.manager.TriggerSelfUpdate()
 }

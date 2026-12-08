@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="PixelTunnel v4.2.4 — Open-source split-tunnel proxy and region unlocker">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="PixelTunnel v4.2.5 — Open-source split-tunnel proxy and region unlocker">
   <rect x="0" y="0" width="1200" height="320" fill="#0A0A0A" />
   <rect x="0.5" y="0.5" width="1199" height="319" fill="none" stroke="#262626" />
 
@@ -10,7 +10,7 @@
 
   <text x="48" y="114" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="48" font-weight="700" letter-spacing="-0.8" fill="#FAFAFA">PixelTunnel</text>
   <rect x="318" y="80" width="78" height="32" fill="#1C1C1C" stroke="#3D3D3D" />
-  <text x="357" y="101" text-anchor="middle" font-family="'JetBrains Mono', 'Cascadia Mono', Consolas, monospace" font-size="14" font-weight="600" fill="#FAFAFA">v4.2.4</text>
+  <text x="357" y="101" text-anchor="middle" font-family="'JetBrains Mono', 'Cascadia Mono', Consolas, monospace" font-size="14" font-weight="600" fill="#FAFAFA">v4.2.5</text>
 
   <text x="48" y="152" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="18.5" font-weight="500" fill="#A3A3A3">Точечный прокси и region unlocker для Antigravity IDE,</text>
   <text x="48" y="178" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="18.5" font-weight="500" fill="#A3A3A3">Cursor, Claude Code, Gemini CLI, AI Studio и Telegram</text>
@@ -18,7 +18,7 @@
   <!-- Spec cells row (0px architectural frames) -->
   <g font-family="'JetBrains Mono', 'Cascadia Mono', Consolas, monospace" font-size="12" font-weight="500">
     <rect x="48" y="216" width="148" height="34" fill="#131313" stroke="#262626" />
-    <text x="122" y="237" text-anchor="middle" fill="#FAFAFA">Win32 ~12.3 MB</text>
+    <text x="122" y="237" text-anchor="middle" fill="#FAFAFA">Win32 ~12.4 MB</text>
 
     <rect x="206" y="216" width="172" height="34" fill="#131313" stroke="#262626" />
     <text x="292" y="237" text-anchor="middle" fill="#FAFAFA">Zero-DNS Smart PAC</text>

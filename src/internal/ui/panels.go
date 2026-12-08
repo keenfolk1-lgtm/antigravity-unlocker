@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"pixeltunnel-v4/internal/config"
+	"pixeltunnel-v4/internal/core"
 	"pixeltunnel-v4/internal/diag"
 	"pixeltunnel-v4/internal/engine"
 )
@@ -612,7 +613,11 @@ func (c *Controller) renderSettingsPanel(
 	addText("Локальные адреса и сборка", rectF{rightX + 14, 166, rightW - 28, 18}, th.Ink, fontBodyBold, alignLeft, true)
 	addText("HTTP / PAC: "+httpAddr, rectF{rightX + 14, 188, rightW - 28, 16}, th.Muted, fontSmall, alignLeft, true)
 	addText("SOCKS5 (TG): "+socksAddr, rectF{rightX + 14, 206, rightW - 28, 16}, th.Muted, fontSmall, alignLeft, true)
-	addText(fmt.Sprintf("Манифест PTM3: v%d · Win32 Go", st.ManifestVersion), rectF{rightX + 14, 226, rightW - 28, 16}, th.Faint, fontSmall, alignLeft, true)
+	appVer := strings.TrimSpace(st.AppVersion)
+	if appVer == "" {
+		appVer = core.AppVersion
+	}
+	addText(fmt.Sprintf("Версия %s · PTM3 v%d · Win32 Go", appVer, st.ManifestVersion), rectF{rightX + 14, 226, rightW - 28, 16}, th.Faint, fontSmall, alignLeft, true)
 	tunLine, tunLineCol := "Права: пользователь (UAC для TUN)", th.Faint
 	if st.TUNActive {
 		tunLine, tunLineCol = fmt.Sprintf("TUN UP · TCP:%d · IP:%d", st.TUNTCPFlows, st.TUNFakeIPs), th.Ok

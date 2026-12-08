@@ -804,3 +804,273 @@ func TestManagerRefreshManifestHealsStrippedSameVersionAndBlocksDowngrade(t *tes
 		t.Fatalf("expected 2 V5Transports to stay intact after blocked downgrade, got %d", gotV5Len)
 	}
 }
+
+func newTestUpdateStore(t *testing.T) *config.Store {
+	t.Helper()
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	rawCfg, _ := json.Marshal(map[string]any{
+		"pac_port":           0,
+		"http_proxy_port":    0,
+		"socks_port":         0,
+		"apply_system_proxy": false,
+	})
+	if err := os.WriteFile(cfgPath, rawCfg, 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	store, err := config.NewStore(cfgPath)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	return store
+}
+
+func testUpdateManifestDoc(ver, sha string) *core.ManifestDocument {
+	return &core.ManifestDocument{
+		Ver:           99,
+		LatestVersion: ver,
+		PlatformAssets: map[string]core.PlatformAsset{
+			core.PlatformAssetKeyWindowsV4AMD64: {
+				URL:    "https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/download/v4.2.6/PixelTunnel_v4.exe",
+				SHA256: sha,
+			},
+		},
+	}
+}
+
+func TestManagerAutoUpdateGuardsAndDeduplication(t *testing.T) {
+	sha := strings.Repeat("a", 64)
+	doc := testUpdateManifestDoc("4.2.6", sha)
+
+	t.Run("nil quit hook skips automatic update", func(t *testing.T) {
+		t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "")
+		mgr := NewManager(newTestUpdateStore(t))
+		mgr.SetSandboxMode(false)
+		var dlCalls atomic.Int32
+		mgr.downloadUpdateFn = func(context.Context, *core.UpdateCandidate, string, string, func(int64, int64)) error {
+			dlCalls.Add(1)
+			return nil
+		}
+		mgr.checkManifestForAppUpdate(doc)
+		time.Sleep(30 * time.Millisecond)
+		if dlCalls.Load() != 0 {
+			t.Fatalf("expected nil quit hook to skip automatic update, got %d calls", dlCalls.Load())
+		}
+		if st := mgr.Status(); st.UpdateAvailableVersion != "v4.2.6" || st.UpdateState != "" {
+			t.Fatalf("unexpected status with nil quit hook: %+v", st)
+		}
+	})
+
+	t.Run("PIXEL_TEST_LOCAL_SANDBOX=1 skips automatic update", func(t *testing.T) {
+		t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "1")
+		mgr := NewManager(newTestUpdateStore(t))
+		var dlCalls atomic.Int32
+		mgr.downloadUpdateFn = func(context.Context, *core.UpdateCandidate, string, string, func(int64, int64)) error {
+			dlCalls.Add(1)
+			return nil
+		}
+		mgr.SetQuitForUpdateHook(func() {})
+		mgr.checkManifestForAppUpdate(doc)
+		time.Sleep(30 * time.Millisecond)
+		if dlCalls.Load() != 0 {
+			t.Fatalf("expected sandbox=1 to skip automatic update, got %d calls", dlCalls.Load())
+		}
+	})
+
+	t.Run("PIXEL_DISABLE_AUTO_UPDATE=1 skips automatic update", func(t *testing.T) {
+		t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "")
+		t.Setenv("PIXEL_DISABLE_AUTO_UPDATE", "1")
+		mgr := NewManager(newTestUpdateStore(t))
+		mgr.SetSandboxMode(false)
+		var dlCalls atomic.Int32
+		mgr.downloadUpdateFn = func(context.Context, *core.UpdateCandidate, string, string, func(int64, int64)) error {
+			dlCalls.Add(1)
+			return nil
+		}
+		mgr.SetQuitForUpdateHook(func() {})
+		mgr.checkManifestForAppUpdate(doc)
+		time.Sleep(30 * time.Millisecond)
+		if dlCalls.Load() != 0 {
+			t.Fatalf("expected PIXEL_DISABLE_AUTO_UPDATE=1 to skip automatic update, got %d calls", dlCalls.Load())
+		}
+	})
+}
+
+func TestManagerSelfUpdateLifecycleTransitionsAndLaunch(t *testing.T) {
+	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "1")
+	store := newTestUpdateStore(t)
+	mgr := NewManager(store)
+	mgr.SetSandboxMode(false)
+	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "")
+
+	sha := strings.Repeat("b", 64)
+	doc := testUpdateManifestDoc("4.2.6", sha)
+
+	var (
+		mu           sync.Mutex
+		seenStates   []string
+		seenPct      int
+		launchedPath string
+		launchedArgs []string
+		quitCalled   atomic.Bool
+		doneCh       = make(chan struct{})
+	)
+
+	mgr.SetPreserveLaunchArgs([]string{"--mode", "tun", "--connect"})
+	mgr.currentExeFn = func() (string, error) {
+		return filepath.Join(filepath.Dir(store.Path()), "PixelTunnel_v4.exe"), nil
+	}
+	mgr.updateSleepFn = func(time.Duration) {}
+	mgr.downloadUpdateFn = func(_ context.Context, cand *core.UpdateCandidate, _ string, destPath string, progress func(int64, int64)) error {
+		mu.Lock()
+		seenStates = append(seenStates, mgr.Status().UpdateState)
+		mu.Unlock()
+		progress(42, 100)
+		mu.Lock()
+		seenPct = mgr.Status().UpdateProgressPct
+		mu.Unlock()
+		if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
+			return err
+		}
+		return os.WriteFile(destPath, []byte("staged"), 0o755)
+	}
+	mgr.verifySelftestFn = func(_ context.Context, _ string) error {
+		mu.Lock()
+		seenStates = append(seenStates, mgr.Status().UpdateState)
+		mu.Unlock()
+		return nil
+	}
+	mgr.stageAndSwapFn = func(curExe, stagedExe string) (string, string, bool, error) {
+		mu.Lock()
+		seenStates = append(seenStates, mgr.Status().UpdateState)
+		mu.Unlock()
+		return curExe, curExe + ".old", true, nil
+	}
+	mgr.launchReplaceFn = func(exePath string, extraArgs []string) error {
+		mu.Lock()
+		launchedPath = exePath
+		launchedArgs = append([]string(nil), extraArgs...)
+		mu.Unlock()
+		return nil
+	}
+	mgr.SetQuitForUpdateHook(func() {
+		quitCalled.Store(true)
+		close(doneCh)
+	})
+
+	mgr.checkManifestForAppUpdate(doc)
+
+	select {
+	case <-doneCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for self-update quit hook")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if strings.Join(seenStates, ",") != "downloading,verifying,installing" {
+		t.Fatalf("unexpected state transitions: %v", seenStates)
+	}
+	if seenPct != 42 {
+		t.Fatalf("expected progress pct 42 during download, got %d", seenPct)
+	}
+	if !strings.HasSuffix(launchedPath, "PixelTunnel_v4.exe") {
+		t.Fatalf("unexpected launchPath %q", launchedPath)
+	}
+	if strings.Join(launchedArgs, " ") != "--mode tun --connect" {
+		t.Fatalf("unexpected preserved launch args: %v", launchedArgs)
+	}
+	if !quitCalled.Load() {
+		t.Fatal("expected quit hook to be invoked")
+	}
+}
+
+func TestManagerSelfUpdateFailureAndManualRetry(t *testing.T) {
+	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "1")
+	store := newTestUpdateStore(t)
+	mgr := NewManager(store)
+	mgr.SetSandboxMode(false)
+	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "")
+
+	sha := strings.Repeat("c", 64)
+	doc := testUpdateManifestDoc("4.2.6", sha)
+
+	var (
+		dlAttempts atomic.Int32
+		quitCalled atomic.Bool
+		failVerify atomic.Bool
+		doneCh     = make(chan struct{})
+	)
+	failVerify.Store(true)
+
+	mgr.currentExeFn = func() (string, error) {
+		return filepath.Join(filepath.Dir(store.Path()), "PixelTunnel_v4.exe"), nil
+	}
+	mgr.updateSleepFn = func(time.Duration) {}
+	mgr.downloadUpdateFn = func(_ context.Context, _ *core.UpdateCandidate, _ string, destPath string, _ func(int64, int64)) error {
+		dlAttempts.Add(1)
+		if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
+			return err
+		}
+		return os.WriteFile(destPath, []byte("bad"), 0o755)
+	}
+	mgr.verifySelftestFn = func(_ context.Context, _ string) error {
+		if failVerify.Load() {
+			return core.ErrUpdateSelftestFailed
+		}
+		return nil
+	}
+	mgr.stageAndSwapFn = func(curExe, _ string) (string, string, bool, error) {
+		return curExe, curExe + ".old", true, nil
+	}
+	mgr.launchReplaceFn = func(_ string, _ []string) error {
+		return nil
+	}
+	mgr.SetQuitForUpdateHook(func() {
+		quitCalled.Store(true)
+		close(doneCh)
+	})
+
+	mgr.mu.Lock()
+	mgr.manifestDoc = doc
+	mgr.mu.Unlock()
+
+	mgr.checkManifestForAppUpdate(doc)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		st := mgr.Status()
+		if st.UpdateState == "error" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	st := mgr.Status()
+	if st.UpdateState != "error" || st.UpdateError == "" {
+		t.Fatalf("expected UpdateState=error with message, got %+v", st)
+	}
+	if quitCalled.Load() {
+		t.Fatal("quit hook must NOT be called when selftest fails")
+	}
+
+	// Automatic re-check with identical candidate must deduplicate (no infinite loop).
+	mgr.checkManifestForAppUpdate(doc)
+	time.Sleep(30 * time.Millisecond)
+	if dlAttempts.Load() != 1 {
+		t.Fatalf("expected automatic check to deduplicate failed candidate, got %d download attempts", dlAttempts.Load())
+	}
+
+	// Manual TriggerSelfUpdate() resets the guard and retries cleanly.
+	failVerify.Store(false)
+	if err := mgr.TriggerSelfUpdate(); err != nil {
+		t.Fatalf("TriggerSelfUpdate: %v", err)
+	}
+	select {
+	case <-doneCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for TriggerSelfUpdate retry completion")
+	}
+	if dlAttempts.Load() != 2 || !quitCalled.Load() {
+		t.Fatalf("expected retry attempt=2 and quitCalled=true, got attempts=%d quit=%v", dlAttempts.Load(), quitCalled.Load())
+	}
+}
