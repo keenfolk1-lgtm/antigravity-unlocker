@@ -114,7 +114,7 @@ const (
 	BaseWindowWidth  = 720
 	BaseWindowHeight = 492
 	DonateURL        = "https://ai.pixelstore.space/donate"
-	ChannelURL       = "https://t.me/pixel_antigravity_fix"
+	ChannelURL       = "https://t.me/+DLRXwh4-IphlOTFi"
 )
 
 // Backend defines the runtime engine and configuration contract used by the native UI.
@@ -2182,7 +2182,7 @@ func (c *Controller) renderHomePanel(
 		canvas.DrawCard(px(chBtn.X), px(chBtn.Y), px(chBtn.W), px(chBtn.H), px(6), px(1), th.SurfaceHover, th.Border)
 	}
 	DrawIcon(canvas, "telegram", px(chBtn.X+6), px(chBtn.Y+5), px(14), th.Muted)
-	addText("@pixel_antigravity_fix ↗", rectF{chBtn.X + 24, chBtn.Y + 3, chBtn.W - 28, 18}, th.Ink, fontSmall, alignLeft, true)
+	addText("Telegram · PixelTunnel ↗", rectF{chBtn.X + 24, chBtn.Y + 3, chBtn.W - 28, 18}, th.Ink, fontSmall, alignLeft, true)
 	addHit("channel", chBtn, func() {
 		if c.hooks != nil {
 			c.hooks.OpenExternalURL(ChannelURL)

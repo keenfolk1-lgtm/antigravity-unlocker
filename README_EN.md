@@ -15,7 +15,7 @@
   <a href="src/go.mod"><img src="https://img.shields.io/badge/Go-1.26+-00ADD8?style=flat-square" alt="Go 1.26+" /></a>
   <a href="https://keenfolk1-lgtm.github.io/antigravity-unlocker/"><img src="https://img.shields.io/badge/pages-antigravity--unlocker-141413?style=flat-square" alt="GitHub Pages" /></a>
   <a href="https://pixelstore.space/"><img src="https://img.shields.io/badge/site-pixelstore.space-111827?style=flat-square" alt="Website" /></a>
-  <a href="https://t.me/pixel_antigravity_fix"><img src="https://img.shields.io/badge/Telegram-@pixel__antigravity__fix-26A5E4?style=flat-square" alt="Telegram Channel" /></a>
+  <a href="https://t.me/+DLRXwh4-IphlOTFi"><img src="https://img.shields.io/badge/Telegram-PixelTunnel-26A5E4?style=flat-square" alt="Telegram Community" /></a>
 </p>
 
 <p align="center">
@@ -37,7 +37,7 @@
 On Windows, the entire app compiles into a single ~12 MB pure-Go Win32 GDI executable (`PixelTunnel_v4.exe`) with zero runtime dependencies (no .NET Framework, no Node.js, and no WebView2). On macOS and Linux, it runs as a CLI daemon with a local web UI.
 
 > **Interactive Project Website (Smart PAC Inspector & Live Prism):** [keenfolk1-lgtm.github.io/antigravity-unlocker](https://keenfolk1-lgtm.github.io/antigravity-unlocker/)
-> **Updates & Support:** [Telegram @pixel_antigravity_fix](https://t.me/pixel_antigravity_fix) · [pixelstore.space](https://pixelstore.space/) · [Donate to keep free servers running](https://ai.pixelstore.space/donate)
+> **Updates & Support:** [Telegram · PixelTunnel](https://t.me/+DLRXwh4-IphlOTFi) · [pixelstore.space](https://pixelstore.space/) · [Donate to keep free servers running](https://ai.pixelstore.space/donate)
 
 ## Interface
 

@@ -15,7 +15,7 @@
   <a href="src/go.mod"><img src="https://img.shields.io/badge/Go-1.26+-00ADD8?style=flat-square" alt="Go 1.26+" /></a>
   <a href="https://keenfolk1-lgtm.github.io/antigravity-unlocker/"><img src="https://img.shields.io/badge/pages-antigravity--unlocker-141413?style=flat-square" alt="GitHub Pages" /></a>
   <a href="https://pixelstore.space/"><img src="https://img.shields.io/badge/site-pixelstore.space-111827?style=flat-square" alt="Website" /></a>
-  <a href="https://t.me/pixel_antigravity_fix"><img src="https://img.shields.io/badge/Telegram-@pixel__antigravity__fix-26A5E4?style=flat-square" alt="Telegram Channel" /></a>
+  <a href="https://t.me/+DLRXwh4-IphlOTFi"><img src="https://img.shields.io/badge/Telegram-PixelTunnel-26A5E4?style=flat-square" alt="Telegram Community" /></a>
 </p>
 
 <p align="center">
@@ -37,7 +37,7 @@
 На Windows это один файл `PixelTunnel_v4.exe` (~12 МБ) на чистом Go с нативным интерфейсом Win32 GDI + ClearType: без .NET, без Node.js и без WebView2. На macOS и Linux клиент работает как CLI-сервис с локальной веб-панелью.
 
 > **Страница проекта с интерактивным инспектором маршрутов Smart PAC:** [keenfolk1-lgtm.github.io/antigravity-unlocker](https://keenfolk1-lgtm.github.io/antigravity-unlocker/)
-> **Поддержка и обновления:** [Telegram @pixel_antigravity_fix](https://t.me/pixel_antigravity_fix) · [Статус на pixelstore.space](https://pixelstore.space/) · [Поддержать бесплатные серверы](https://ai.pixelstore.space/donate)
+> **Поддержка и обновления:** [Telegram · PixelTunnel](https://t.me/+DLRXwh4-IphlOTFi) · [Статус на pixelstore.space](https://pixelstore.space/) · [Поддержать бесплатные серверы](https://ai.pixelstore.space/donate)
 
 ## Интерфейс
 
