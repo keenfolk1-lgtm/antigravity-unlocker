@@ -102,10 +102,10 @@
       wsl_desc: 'Задайте переменные окружения в&nbsp;PowerShell для&nbsp;Claude Code, Codex CLI или Gemini CLI, либо используйте <code>eval "$(pixeltunnel env)"</code> на&nbsp;Linux/macOS и&nbsp;WSL2:',
       wsl_note: 'В&nbsp;WSL2 локальный мост автоматически слушает подсеть виртуального адаптера <code>vEthernet&nbsp;(WSL)</code> (<code>172.16.0.0/12</code>) и&nbsp;никогда не&nbsp;публикует порты на&nbsp;<code>0.0.0.0</code>.',
       src_desc: 'Требуется только <strong>Go&nbsp;1.26+</strong> (<code>CGO_ENABLED=0</code>). Компилятор&nbsp;C и&nbsp;Node.js больше не&nbsp;нужны:',
-      release_title: 'Что нового в&nbsp;релизе v4.2.3',
-      rel_li1: 'Горячее обновление списка серверов (<code>RefreshManifest</code> + <code>watchManifestLoop</code>) каждые <span class="tabular">5&nbsp;минут</span> без&nbsp;перезапуска клиента и&nbsp;разрыва сессии.',
-      rel_li2: 'Автоматический сброс удалённого региона обратно на&nbsp;<code>auto</code> и&nbsp;поддержка новых регионов <code>GB</code>, <code>CH</code>, <code>PL</code>.',
-      rel_li3: 'Встроенный офлайн&#8209;манифест <code>embedded_nodes_v3.enc</code> обновлён до&nbsp;подписанной версии с&nbsp;<code>AT</code>, <code>NL</code> и&nbsp;<code>v5_transports</code>.',
+      release_title: 'Что нового в&nbsp;релизе v4.2.4',
+      rel_li1: 'Исправлена гонка <code>DoH TXT</code> и&nbsp;полных HTTP&#8209;зеркал в&nbsp;<code>FetchLatestManifest</code>: клиент больше не&nbsp;перетирает <code>v5_transports</code> урезанным DNS&#8209;ответом.',
+      rel_li2: 'Добавлены <code>ManifestDocBetter</code> и&nbsp;атомарная запись кэша (<code>os.CreateTemp</code>), защищающие локальный кэш и&nbsp;регионы от&nbsp;отката.',
+      rel_li3: 'Обновлены иконка приложения и&nbsp;встроенный манифест <code>embedded_nodes_v3.enc</code> до&nbsp;версии <code>v179606017</code> с&nbsp;<code>NL</code>/<code>AT</code> в&nbsp;<code>v5_transports</code>.',
       rel_cta: 'Открыть полный Changelog',
       faq_kicker: '05 · ВОПРОСЫ',
       faq_title: 'Частые вопросы',
@@ -262,10 +262,10 @@
       wsl_desc: 'Export proxy environment variables in PowerShell for Claude Code, Codex CLI, or Gemini CLI, or run <code>eval "$(pixeltunnel env)"</code> on Linux/macOS and WSL2:',
       wsl_note: 'On WSL2, the bridge listens only on the <code>vEthernet (WSL)</code> subnet (<code>172.16.0.0/12</code>) and never binds publicly to <code>0.0.0.0</code>.',
       src_desc: 'Requires only <strong>Go 1.26+</strong> (<code>CGO_ENABLED=0</code>). No C compiler or Node.js needed:',
-      release_title: 'What changed in v4.2.3',
-      rel_li1: 'Live server manifest hot-reload (<code>RefreshManifest</code> + <code>watchManifestLoop</code>) every <span class="tabular">5 minutes</span> without restarting or dropping tunnels.',
-      rel_li2: 'Automatic fallback to <code>auto</code> when a sticky region is retired, plus new region labels for <code>GB</code>, <code>CH</code>, and <code>PL</code>.',
-      rel_li3: 'Updated embedded offline manifest <code>embedded_nodes_v3.enc</code> with signed <code>AT</code>, <code>NL</code>, and <code>v5_transports</code>.',
+      release_title: 'What changed in v4.2.4',
+      rel_li1: 'Fixed the <code>DoH TXT</code> vs full HTTP mirror race in <code>FetchLatestManifest</code> so compact DNS snapshots never strip active <code>v5_transports</code>.',
+      rel_li2: 'Added richness-aware <code>ManifestDocBetter</code> selection and atomic cache writes (<code>os.CreateTemp</code>) to prevent same-version cache poisoning.',
+      rel_li3: 'Updated the Windows app icon and embedded offline manifest <code>embedded_nodes_v3.enc</code> to <code>v179606017</code> with explicit <code>NL</code>/<code>AT</code> regions.',
       rel_cta: 'Read full Changelog',
       faq_kicker: '05 · FAQ',
       faq_title: 'Frequently asked questions',
@@ -1794,7 +1794,7 @@
         }
       }
     } catch (_) {
-      // Offline / rate-limited fallback silently keeps static v4.2.3 values
+      // Offline / rate-limited fallback silently keeps static v4.2.4 values
     } finally {
       window.clearTimeout(timer);
     }

@@ -635,3 +635,172 @@ func TestManagerRefreshManifestHotAppliesAddedAndRemovedRegions(t *testing.T) {
 		t.Fatalf("expected sticky FI to auto-fall back to 'auto' when FI removed, got %q", st3.StickyRegion)
 	}
 }
+
+func TestManagerRefreshManifestHealsStrippedSameVersionAndBlocksDowngrade(t *testing.T) {
+	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "1")
+
+	tmpDir := t.TempDir()
+	cfgPath := filepath.Join(tmpDir, "config.json")
+	cachePath := filepath.Join(tmpDir, "nodes_v3.cache.enc")
+	verPath := filepath.Join(tmpDir, "manifest_ver.dat")
+
+	rawCfg, _ := json.Marshal(map[string]any{
+		"pac_port":           0,
+		"http_proxy_port":    0,
+		"socks_port":         0,
+		"apply_system_proxy": false,
+	})
+	if err := os.WriteFile(cfgPath, rawCfg, 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	aesKey := make([]byte, 32)
+	if _, err := rand.Read(aesKey); err != nil {
+		t.Fatalf("rand aesKey: %v", err)
+	}
+	mOpts := core.ManifestVerifierOptions{
+		PubKeyB64:       encodeTestCNGECS1PubKey(t, &priv.PublicKey),
+		AesKeyHex:       hex.EncodeToString(aesKey),
+		VersionFilePath: verPath,
+		CacheFilePath:   cachePath,
+		AllowSameVer:    true,
+	}
+
+	nowUTC := time.Now().UTC().Format(time.RFC3339)
+	const testSecret = "test-manifest-secret-0123456789"
+	atNode := core.NodeConfig{
+		Name:    "Primary-Edge-443",
+		Region:  "at",
+		Host:    "198.51.100.1",
+		Port:    443,
+		TLS:     true,
+		Mux:     true,
+		PWP5:    true,
+		Hydra16: "/api/v5/c/sync",
+		Secret:  testSecret,
+	}
+	euNode := core.NodeConfig{
+		Name:    "Standby-443",
+		Region:  "eu",
+		Host:    "198.51.100.2",
+		Port:    443,
+		TLS:     true,
+		Mux:     true,
+		PWP5:    true,
+		Hydra16: "/api/v5/c/sync",
+		Secret:  testSecret,
+	}
+	nlNode := core.NodeConfig{
+		Name:    "NL-Edge-443",
+		Region:  "nl",
+		Host:    "198.51.100.3",
+		Port:    443,
+		TLS:     true,
+		Mux:     true,
+		PWP5:    true,
+		Hydra16: "/api/v5/c/sync",
+		Secret:  testSecret,
+	}
+	nlV5 := core.V5TransportEntry{
+		ID:       "ptls-nl-heise",
+		Carrier:  "phantom-tls",
+		Endpoint: "198.51.100.3:443",
+		Region:   "NL",
+		SNI:      "www.heise.de",
+	}
+	atV5 := core.V5TransportEntry{
+		ID:       "ptls-at-orf",
+		Carrier:  "phantom-tls",
+		Endpoint: "198.51.100.1:443",
+		Region:   "AT",
+		SNI:      "www.orf.at",
+	}
+
+	strippedEnv := signTestPTM3Manifest(t, priv, aesKey, core.ManifestDocument{
+		Ver:       10,
+		IssuedUTC: nowUTC,
+		Secret:    testSecret,
+		Nodes:     []core.NodeConfig{atNode, euNode},
+	})
+	fullEnv := signTestPTM3Manifest(t, priv, aesKey, core.ManifestDocument{
+		Ver:          10,
+		IssuedUTC:    nowUTC,
+		Secret:       testSecret,
+		Nodes:        []core.NodeConfig{atNode, nlNode},
+		V5Transports: []core.V5TransportEntry{nlV5, atV5},
+	})
+
+	// 1. Seed manager with stripped v10 (0 V5Transports, only AT + EU) -> AvailableRegions has [auto, AT].
+	if err := core.WriteCachedManifestEnvelope(cachePath, strippedEnv); err != nil {
+		t.Fatalf("write stripped v10 cache: %v", err)
+	}
+	store, err := config.NewStore(cfgPath)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	mgr := NewManager(store)
+	defer func() { _, _ = mgr.Stop() }()
+
+	mgr.mu.Lock()
+	mgr.manifestVer = 0
+	mgr.manifestDoc = nil
+	mgr.manifestSrc = ""
+	mgr.manifestOptsOverride = &mOpts
+	mgr.mu.Unlock()
+
+	if _, err := mgr.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	st1 := mgr.Status()
+	if st1.ManifestVersion != 10 {
+		t.Fatalf("expected ManifestVersion=10, got %d", st1.ManifestVersion)
+	}
+	if len(st1.AvailableRegions) != 2 || st1.AvailableRegions[0].Code != "auto" || st1.AvailableRegions[1].Code != "AT" {
+		t.Fatalf("expected initial AvailableRegions=[auto, AT], got %+v", st1.AvailableRegions)
+	}
+
+	// 2. Write full v10 (with V5Transports for NL + AT) to cache and call RefreshManifest(ctx, false) -> true, NL + AT present.
+	if err := core.WriteCachedManifestEnvelope(cachePath, fullEnv); err != nil {
+		t.Fatalf("write full v10 cache: %v", err)
+	}
+	if !mgr.RefreshManifest(context.Background(), false) {
+		t.Fatalf("expected RefreshManifest(full v10) to heal stripped v10 and return true")
+	}
+
+	st2 := mgr.Status()
+	if st2.ManifestVersion != 10 {
+		t.Fatalf("expected ManifestVersion=10 after heal, got %d", st2.ManifestVersion)
+	}
+	if !hasRegionCode(st2.AvailableRegions, "NL") || !hasRegionCode(st2.AvailableRegions, "AT") {
+		t.Fatalf("expected NL and AT in AvailableRegions after heal, got %+v", st2.AvailableRegions)
+	}
+
+	// 3. Call RefreshManifest(ctx, false) again with unchanged full v10 -> returns false.
+	if mgr.RefreshManifest(context.Background(), false) {
+		t.Fatalf("expected RefreshManifest with unchanged full v10 to return false")
+	}
+
+	// 4. Write stripped v10 back to cache and call RefreshManifest(ctx, false) -> returns false, NL and V5Transports stay intact.
+	if err := core.WriteCachedManifestEnvelope(cachePath, strippedEnv); err != nil {
+		t.Fatalf("write stripped v10 downgrade cache: %v", err)
+	}
+	if mgr.RefreshManifest(context.Background(), false) {
+		t.Fatalf("expected RefreshManifest to block same-version stripped downgrade")
+	}
+
+	st4 := mgr.Status()
+	if !hasRegionCode(st4.AvailableRegions, "NL") || !hasRegionCode(st4.AvailableRegions, "AT") {
+		t.Fatalf("expected NL and AT preserved after blocked downgrade, got %+v", st4.AvailableRegions)
+	}
+	mgr.mu.Lock()
+	gotV5Len := len(mgr.manifestDoc.V5Transports)
+	mgr.mu.Unlock()
+	if gotV5Len != 2 {
+		t.Fatalf("expected 2 V5Transports to stay intact after blocked downgrade, got %d", gotV5Len)
+	}
+}

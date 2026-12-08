@@ -567,7 +567,7 @@ func (a *App) BuildSupportPassport(rep diag.CausalReport, fix *diag.AutoFixOutco
 		cancel()
 	}
 	return diag.BuildSupportPassport(rep, fix, diag.PassportEnv{
-		AppVersion:        "v4.2.3",
+		AppVersion:        "v4.2.4",
 		StickyRegion:      cfg.StickyRegion,
 		ActiveRegion:      st.ActiveRegion,
 		Profile:           cfg.Profile,

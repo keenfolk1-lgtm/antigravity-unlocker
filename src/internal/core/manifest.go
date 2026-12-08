@@ -29,6 +29,8 @@ import (
 	"time"
 )
 
+var manifestPersistMu sync.Mutex
+
 //go:embed embedded_nodes_v3.enc
 var embeddedManifestPTM3 string
 
@@ -318,19 +320,51 @@ func ReadPersistedManifestVersion(path string) int64 {
 	return v
 }
 
+func atomicWriteManifestFile(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func writePersistedManifestVersionLocked(path string, ver int64) error {
+	if path == "" {
+		return nil
+	}
+	return atomicWriteManifestFile(path, []byte(strconv.FormatInt(ver, 10)))
+}
+
 // WritePersistedManifestVersion atomically updates the anti-rollback version file.
 func WritePersistedManifestVersion(path string, ver int64) error {
 	if path == "" {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return err
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(strconv.FormatInt(ver, 10)), 0600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	manifestPersistMu.Lock()
+	defer manifestPersistMu.Unlock()
+	return writePersistedManifestVersionLocked(path, ver)
 }
 
 // ApplyManifestToConfig merges verified nodes, SPKI pins, SNIs, and active node secret into cfg.
@@ -432,27 +466,100 @@ func manifestHasUsableSecret(doc *ManifestDocument) bool {
 	return false
 }
 
+// ManifestRichness scores how complete a verified ManifestDocument is so equal-version
+// and cached/embedded comparisons prefer full manifests over compact DoH TXT subsets.
+func ManifestRichness(doc *ManifestDocument) int {
+	if doc == nil {
+		return 0
+	}
+	score := 0
+
+	v5Count := 0
+	for _, vt := range doc.V5Transports {
+		if strings.TrimSpace(vt.Endpoint) != "" {
+			v5Count++
+		}
+	}
+	if v5Count > 0 {
+		if v5Count > 10 {
+			v5Count = 10
+		}
+		score += 100 + v5Count
+	}
+
+	pwp5Count := 0
+	for _, n := range doc.Nodes {
+		if n.PWP5 || strings.TrimSpace(n.Hydra16) != "" {
+			pwp5Count++
+		}
+	}
+	if pwp5Count > 0 {
+		if pwp5Count > 10 {
+			pwp5Count = 10
+		}
+		score += 20 + pwp5Count
+	}
+
+	countries := make(map[string]struct{})
+	addRegion := func(raw string) {
+		r := strings.ToUpper(strings.TrimSpace(raw))
+		if len(r) == 2 && r != "EU" && r[0] >= 'A' && r[0] <= 'Z' && r[1] >= 'A' && r[1] <= 'Z' {
+			countries[r] = struct{}{}
+		}
+	}
+	for _, n := range doc.Nodes {
+		addRegion(n.Region)
+	}
+	for _, vt := range doc.V5Transports {
+		addRegion(vt.Region)
+	}
+	countryCount := len(countries)
+	if countryCount > 4 {
+		countryCount = 4
+	}
+	score += countryCount * 10
+
+	if strings.TrimSpace(doc.LatestVersion) != "" {
+		score += 2
+	}
+	if len(doc.SPKISHA256)+len(doc.CertPins) > 0 {
+		score += 1
+	}
+	if len(doc.EdgeSNIs) > 0 {
+		score += 1
+	}
+	if len(doc.Nodes) > 1 {
+		score += 1
+	}
+	return score
+}
+
+// ManifestDocBetter reports whether candidate strictly outranks current by usable secret,
+// version, and richness. It is nil-safe, irreflexive, and never breaks ties by source name.
+func ManifestDocBetter(candidate, current *ManifestDocument) bool {
+	if candidate == nil {
+		return false
+	}
+	if current == nil {
+		return true
+	}
+	candSec := manifestHasUsableSecret(candidate)
+	curSec := manifestHasUsableSecret(current)
+	if candSec != curSec {
+		return candSec
+	}
+	if candidate.Ver != current.Ver {
+		return candidate.Ver > current.Ver
+	}
+	return ManifestRichness(candidate) > ManifestRichness(current)
+}
+
 func defaultManifestCachePaths() []string {
-	seen := make(map[string]struct{})
-	var paths []string
-	add := func(p string) {
-		if p == "" {
-			return
-		}
-		clean := filepath.Clean(p)
-		if _, ok := seen[clean]; !ok {
-			seen[clean] = struct{}{}
-			paths = append(paths, clean)
-		}
+	p := defaultManifestCachePath()
+	if p == "" {
+		return nil
 	}
-	// B3 fix: primary cache is %LOCALAPPDATA%\PixelTunnel (matches C# cache location).
-	// Read-fallback to UserConfigDir (%APPDATA% on Windows) for legacy Go cache files.
-	add(defaultManifestCachePath())
-	add(filepath.Join(DefaultStateDir(), "nodes_v3.cache.enc"))
-	if ucd, err := os.UserCacheDir(); err == nil && ucd != "" {
-		add(filepath.Join(ucd, "PixelTunnel", "nodes_v3.cache.enc"))
-	}
-	return paths
+	return []string{filepath.Clean(p)}
 }
 
 func DefaultManifestCachePath() string {
@@ -467,20 +574,23 @@ func defaultManifestCachePath() string {
 	return filepath.Join(DefaultStateDir(), "nodes_v3.cache.enc")
 }
 
+func writeCachedManifestEnvelopeLocked(path, envelope string) error {
+	trimmed := strings.TrimSpace(envelope)
+	if path == "" || trimmed == "" {
+		return nil
+	}
+	return atomicWriteManifestFile(path, []byte(trimmed))
+}
+
 // WriteCachedManifestEnvelope atomically persists a verified PTM3 envelope to disk.
 func WriteCachedManifestEnvelope(path, envelope string) error {
 	trimmed := strings.TrimSpace(envelope)
 	if path == "" || trimmed == "" {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return err
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(trimmed), 0600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	manifestPersistMu.Lock()
+	defer manifestPersistMu.Unlock()
+	return writeCachedManifestEnvelopeLocked(path, trimmed)
 }
 
 // LoadCachedOrEmbeddedManifest loads the highest-version verified manifest from local cache
@@ -518,12 +628,12 @@ func LoadCachedOrEmbeddedManifest(opts ManifestVerifierOptions) (*ManifestDocume
 		if verr != nil || !manifestHasUsableSecret(parsed) {
 			continue
 		}
-		if bestCached == nil || parsed.Ver > bestCached.Ver {
+		if bestCached == nil || ManifestDocBetter(parsed, bestCached) {
 			bestCached = parsed
 		}
 	}
 
-	if bestCached != nil && (embeddedDoc == nil || !manifestHasUsableSecret(embeddedDoc) || bestCached.Ver >= embeddedDoc.Ver) {
+	if bestCached != nil && (embeddedDoc == nil || !manifestHasUsableSecret(embeddedDoc) || !ManifestDocBetter(embeddedDoc, bestCached)) {
 		return bestCached, "cache", nil
 	}
 	if embeddedDoc != nil {
@@ -541,25 +651,19 @@ type manifestURLCandidate struct {
 	sni string
 }
 
-func manifestSourceRank(src string, doc *ManifestDocument) int {
-	rank := 5
+func manifestSourceRank(src string, _ *ManifestDocument) int {
 	switch src {
 	case "edge":
-		rank = 30
+		return 30
 	case "github":
-		rank = 20
+		return 25
+	case "cache", "embedded":
+		return 20
 	case "doh_txt":
-		rank = 10
+		return 10
+	default:
+		return 5
 	}
-	if doc != nil {
-		if strings.TrimSpace(doc.LatestVersion) != "" {
-			rank += 2
-		}
-		if len(doc.Nodes) > 1 {
-			rank += 1
-		}
-	}
-	return rank
 }
 
 func defaultManifestURLs(githubURL string, overrideEdgeURLs []string) []manifestURLCandidate {
@@ -706,10 +810,16 @@ func FetchLatestManifest(ctx context.Context, resolver *DohResolver, opts Manife
 	parseOpts.VersionFilePath = ""
 
 	type fetchResult struct {
-		doc *ManifestDocument
-		env string
-		src string
-		err error
+		doc    *ManifestDocument
+		env    string
+		src    string
+		isHTTP bool
+		err    error
+	}
+
+	type fetchTask struct {
+		isHTTP bool
+		fn     func() fetchResult
 	}
 
 	urls := defaultManifestURLs(githubURL, opts.EdgeURLs)
@@ -718,14 +828,14 @@ func FetchLatestManifest(ctx context.Context, resolver *DohResolver, opts Manife
 	defer raceCancel()
 
 	// Collect all fetch tasks (HTTP URLs + DoH TXT) and run them in parallel.
-	tasks := make([]func() fetchResult, 0, len(urls)+1)
+	tasks := make([]fetchTask, 0, len(urls)+1)
 
 	failedDialHostsMu := sync.Mutex{}
 	failedDialHosts := make(map[string]bool)
 
 	for _, item := range urls {
 		item := item // capture
-		tasks = append(tasks, func() fetchResult {
+		tasks = append(tasks, fetchTask{isHTTP: true, fn: func() fetchResult {
 			if raceCtx.Err() != nil {
 				return fetchResult{err: raceCtx.Err()}
 			}
@@ -758,11 +868,8 @@ func FetchLatestManifest(ctx context.Context, resolver *DohResolver, opts Manife
 			}
 
 			resp, derr := c.Do(req)
-			if derr != nil && isDirectEdgeIP && !isRawTCPDialError(derr) && !isLoopbackHostOrIP(u.Hostname()) && raceCtx.Err() == nil {
-				reqCancel()
-				reqCtx2, reqCancel2 := context.WithTimeout(raceCtx, 2200*time.Millisecond)
-				defer reqCancel2()
-				if req2, rerr2 := http.NewRequestWithContext(reqCtx2, http.MethodGet, item.url, nil); rerr2 == nil {
+			if derr != nil && isDirectEdgeIP && !isRawTCPDialError(derr) && !isLoopbackHostOrIP(u.Hostname()) && reqCtx.Err() == nil && raceCtx.Err() == nil {
+				if req2, rerr2 := http.NewRequestWithContext(reqCtx, http.MethodGet, item.url, nil); rerr2 == nil {
 					req2.Host = item.sni
 					resp, derr = decoyClient.Do(req2)
 				}
@@ -786,12 +893,12 @@ func FetchLatestManifest(ctx context.Context, resolver *DohResolver, opts Manife
 				return fetchResult{err: verr}
 			}
 			return fetchResult{doc: parsed, env: rawBody, src: item.src}
-		})
+		}})
 	}
 
 	// DoH TXT task
 	if resolver != nil {
-		tasks = append(tasks, func() fetchResult {
+		tasks = append(tasks, fetchTask{isHTTP: false, fn: func() fetchResult {
 			if raceCtx.Err() != nil {
 				return fetchResult{err: raceCtx.Err()}
 			}
@@ -816,18 +923,19 @@ func FetchLatestManifest(ctx context.Context, resolver *DohResolver, opts Manife
 				}
 			}
 			return fetchResult{err: errors.New("no valid PTM3 TXT record")}
-		})
+		}})
 	}
 
 	// Run all tasks in parallel and collect results with B3-safe grace window.
-	currentVer := int64(0)
-	if opts.VersionFilePath != "" {
-		currentVer = ReadPersistedManifestVersion(opts.VersionFilePath)
-	}
+	httpRemaining := len(urls)
 	resultCh := make(chan fetchResult, len(tasks))
-	for _, task := range tasks {
-		task := task
-		go func() { resultCh <- task() }()
+	for _, t := range tasks {
+		t := t
+		go func() {
+			res := t.fn()
+			res.isHTTP = t.isHTTP
+			resultCh <- res
+		}()
 	}
 
 	var bestDoc *ManifestDocument
@@ -835,11 +943,32 @@ func FetchLatestManifest(ctx context.Context, resolver *DohResolver, opts Manife
 	var lastErr error
 	var graceTimer *time.Timer
 	var graceC <-chan time.Time
+	var graceDeadline time.Time
 	defer func() {
 		if graceTimer != nil {
 			graceTimer.Stop()
 		}
 	}()
+
+	setGrace := func(d time.Duration, allowShorten bool) {
+		target := time.Now().Add(d)
+		if graceTimer == nil {
+			graceTimer = time.NewTimer(d)
+			graceC = graceTimer.C
+			graceDeadline = target
+			return
+		}
+		if allowShorten && target.Before(graceDeadline) {
+			if !graceTimer.Stop() {
+				select {
+				case <-graceTimer.C:
+				default:
+				}
+			}
+			graceTimer.Reset(d)
+			graceDeadline = target
+		}
+	}
 
 collectLoop:
 	for remaining := len(tasks); remaining > 0; {
@@ -853,33 +982,40 @@ collectLoop:
 			break collectLoop
 		case r := <-resultCh:
 			remaining--
+			if r.isHTTP {
+				httpRemaining--
+			}
 			if r.err != nil {
 				if lastErr == nil {
 					lastErr = r.err
 				}
-				continue
-			}
-			if r.doc == nil {
-				continue
-			}
-			if !manifestHasUsableSecret(r.doc) {
-				if bestDoc == nil {
-					bestDoc, bestEnv, bestSrc = r.doc, r.env, r.src
+				if bestDoc != nil && manifestHasUsableSecret(bestDoc) && httpRemaining == 0 {
+					break collectLoop
 				}
 				continue
 			}
-			if bestDoc == nil || !manifestHasUsableSecret(bestDoc) || r.doc.Ver > bestDoc.Ver ||
-				(r.doc.Ver == bestDoc.Ver && manifestSourceRank(r.src, r.doc) > manifestSourceRank(bestSrc, bestDoc)) {
+			if r.doc == nil {
+				if bestDoc != nil && manifestHasUsableSecret(bestDoc) && httpRemaining == 0 {
+					break collectLoop
+				}
+				continue
+			}
+			if bestDoc == nil || ManifestDocBetter(r.doc, bestDoc) ||
+				(r.doc.Ver == bestDoc.Ver &&
+					ManifestRichness(r.doc) == ManifestRichness(bestDoc) &&
+					manifestHasUsableSecret(r.doc) == manifestHasUsableSecret(bestDoc) &&
+					manifestSourceRank(r.src, r.doc) > manifestSourceRank(bestSrc, bestDoc)) {
 				bestDoc, bestEnv, bestSrc = r.doc, r.env, r.src
 			}
-			// Exit early only on strictly newer signed manifest with usable secret, or start a 400ms grace window
-			// so faster stale mirrors never suppress fresher Edge/DoH manifests.
-			if currentVer > 0 && bestDoc.Ver > currentVer {
-				break collectLoop
-			}
-			if graceTimer == nil {
-				graceTimer = time.NewTimer(400 * time.Millisecond)
-				graceC = graceTimer.C
+			if bestDoc != nil && manifestHasUsableSecret(bestDoc) {
+				if httpRemaining == 0 {
+					break collectLoop
+				}
+				if bestSrc != "doh_txt" && len(bestDoc.V5Transports) > 0 {
+					setGrace(400*time.Millisecond, true)
+				} else {
+					setGrace(2200*time.Millisecond, false)
+				}
 			}
 		}
 	}
@@ -889,18 +1025,42 @@ collectLoop:
 		return nil, "", lastErr
 	}
 
-	// Commit the winning result (anti-rollback + cache write).
+	// Commit the winning result under lock (unconditional cache-downgrade guard + anti-rollback).
+	manifestPersistMu.Lock()
+	defer manifestPersistMu.Unlock()
+
+	var existingCached *ManifestDocument
+	if opts.CacheFilePath != "" {
+		if rawCached, rerr := os.ReadFile(opts.CacheFilePath); rerr == nil {
+			if parsedCached, verr := VerifyAndDecryptPTM3(string(rawCached), ManifestVerifierOptions{
+				PubKeyB64:    opts.PubKeyB64,
+				AesKeyHex:    opts.AesKeyHex,
+				AllowSameVer: true,
+				AllowExpired: true,
+			}); verr == nil && manifestHasUsableSecret(parsedCached) {
+				existingCached = parsedCached
+			}
+		}
+	}
+
+	if bestSrc == "doh_txt" && len(bestDoc.V5Transports) == 0 && existingCached != nil && len(existingCached.V5Transports) > 0 {
+		if bestDoc.Ver <= existingCached.Ver {
+			return existingCached, "cache", nil
+		}
+		return bestDoc, bestSrc, nil
+	}
+
 	if opts.VersionFilePath != "" {
 		prevVer := ReadPersistedManifestVersion(opts.VersionFilePath)
 		if prevVer > 0 && (bestDoc.Ver < prevVer || (!opts.AllowSameVer && bestDoc.Ver == prevVer)) {
 			return nil, "", fmt.Errorf("%w: got ver=%d, persisted=%d", ErrManifestRollback, bestDoc.Ver, prevVer)
 		}
-		if werr := WritePersistedManifestVersion(opts.VersionFilePath, bestDoc.Ver); werr != nil {
+		if werr := writePersistedManifestVersionLocked(opts.VersionFilePath, bestDoc.Ver); werr != nil {
 			return nil, "", fmt.Errorf("persist manifest version: %w", werr)
 		}
 	}
-	if opts.CacheFilePath != "" {
-		_ = WriteCachedManifestEnvelope(opts.CacheFilePath, bestEnv)
+	if opts.CacheFilePath != "" && (existingCached == nil || ManifestDocBetter(bestDoc, existingCached)) {
+		_ = writeCachedManifestEnvelopeLocked(opts.CacheFilePath, bestEnv)
 	}
 	return bestDoc, bestSrc, nil
 }

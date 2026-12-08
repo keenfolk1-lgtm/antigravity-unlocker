@@ -164,6 +164,7 @@ type Manager struct {
 	legacyRunningNotice  string
 	manifestVer          int64
 	manifestDoc          *core.ManifestDocument
+	manifestSrc          string
 	manifestOptsOverride *core.ManifestVerifierOptions
 
 	incidents     *IncidentDetector
@@ -195,13 +196,15 @@ func NewManager(store *config.Store) *Manager {
 	}
 	var initDoc *core.ManifestDocument
 	var initVer int64
-	if doc, _, err := core.LoadCachedOrEmbeddedManifest(core.ManifestVerifierOptions{
+	var initSrc string
+	if doc, src, err := core.LoadCachedOrEmbeddedManifest(core.ManifestVerifierOptions{
 		VersionFilePath: core.DefaultManifestVerPath(),
 		CacheFilePath:   core.DefaultManifestCachePath(),
 		AllowSameVer:    true,
 	}); err == nil && doc != nil {
 		initDoc = doc
 		initVer = doc.Ver
+		initSrc = src
 	}
 	mgr := &Manager{
 		store:               store,
@@ -214,6 +217,7 @@ func NewManager(store *config.Store) *Manager {
 		nowFn:               time.Now,
 		manifestDoc:         initDoc,
 		manifestVer:         initVer,
+		manifestSrc:         initSrc,
 		incidents:           NewIncidentDetector(),
 		regionHealth:        make(map[string]regionHealthEntry),
 	}
@@ -251,7 +255,7 @@ func (m *Manager) RefreshManifest(ctx context.Context, includeRemote bool) bool 
 	}
 
 	m.mu.Lock()
-	curVer := m.manifestVer
+	curDoc := m.manifestDoc
 	sandbox := m.sandboxMode
 	resolver := m.resolver
 	optsOverride := m.manifestOptsOverride
@@ -262,7 +266,7 @@ func (m *Manager) RefreshManifest(ctx context.Context, includeRemote bool) bool 
 	var bestDoc *core.ManifestDocument
 	var bestSrc string
 
-	if doc, src, err := core.LoadCachedOrEmbeddedManifest(mOpts); err == nil && doc != nil && doc.Ver > curVer {
+	if doc, src, err := core.LoadCachedOrEmbeddedManifest(mOpts); err == nil && doc != nil && core.ManifestDocBetter(doc, curDoc) {
 		bestDoc = doc
 		bestSrc = src
 	}
@@ -275,23 +279,24 @@ func (m *Manager) RefreshManifest(ctx context.Context, includeRemote bool) bool 
 		}
 		remoteDoc, remoteSrc, err := core.FetchLatestManifest(rCtx, res, mOpts, "")
 		rCancel()
-		if err == nil && remoteDoc != nil && (bestDoc == nil || remoteDoc.Ver > bestDoc.Ver) && remoteDoc.Ver > curVer {
+		if err == nil && remoteDoc != nil && core.ManifestDocBetter(remoteDoc, curDoc) && (bestDoc == nil || core.ManifestDocBetter(remoteDoc, bestDoc)) {
 			bestDoc = remoteDoc
 			bestSrc = remoteSrc
 		}
 	}
 
-	if bestDoc == nil || bestDoc.Ver <= curVer {
+	if bestDoc == nil || !core.ManifestDocBetter(bestDoc, curDoc) {
 		return false
 	}
 
 	m.mu.Lock()
-	if bestDoc.Ver <= m.manifestVer {
+	if !core.ManifestDocBetter(bestDoc, m.manifestDoc) {
 		m.mu.Unlock()
 		return false
 	}
 	m.manifestDoc = bestDoc
 	m.manifestVer = bestDoc.Ver
+	m.manifestSrc = bestSrc
 	proxySrv := m.proxySrv
 	mux := m.mux
 	m.mu.Unlock()
@@ -409,6 +414,9 @@ func (m *Manager) startLocked(ctx context.Context) (StatusDTO, error) {
 	sandbox := m.sandboxMode
 	resolver := m.resolver
 	optsOverride := m.manifestOptsOverride
+	existingDoc := m.manifestDoc
+	existingVer := m.manifestVer
+	existingSrc := m.manifestSrc
 	m.mu.Unlock()
 
 	gen := m.lifecycleGen.Add(1)
@@ -452,15 +460,20 @@ func (m *Manager) startLocked(ctx context.Context) (StatusDTO, error) {
 		}
 	}
 
-	var manifestVer int64
-	var manifestSrc string
+	manifestDoc := existingDoc
+	manifestVer := existingVer
+	manifestSrc := existingSrc
 	mOpts := effectiveManifestOpts(optsOverride)
-	var manifestDoc *core.ManifestDocument
 	if doc, src, err := core.LoadCachedOrEmbeddedManifest(mOpts); err == nil && doc != nil {
-		core.ApplyManifestToConfig(engCfg, doc)
-		manifestDoc = doc
-		manifestVer = doc.Ver
-		manifestSrc = src
+		if manifestDoc == nil || core.ManifestDocBetter(doc, manifestDoc) {
+			manifestDoc = doc
+			manifestVer = doc.Ver
+			manifestSrc = src
+		}
+	}
+	if manifestDoc != nil {
+		core.ApplyManifestToConfig(engCfg, manifestDoc)
+		manifestVer = manifestDoc.Ver
 	}
 
 	if resolver == nil {
@@ -532,6 +545,8 @@ func (m *Manager) startLocked(ctx context.Context) (StatusDTO, error) {
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 
+	var lateDoc *core.ManifestDocument
+	var lateSrc string
 	m.mu.Lock()
 	m.running = true
 	m.startedAt = time.Now()
@@ -543,9 +558,15 @@ func (m *Manager) startLocked(ctx context.Context) (StatusDTO, error) {
 	m.liveRegion = ""
 	m.usingLegacyKey = usingLegacy
 	m.legacyRunningNotice = ""
-	m.manifestVer = manifestVer
 	if manifestDoc != nil {
-		m.manifestDoc = manifestDoc
+		if m.manifestDoc == nil || core.ManifestDocBetter(manifestDoc, m.manifestDoc) {
+			m.manifestDoc = manifestDoc
+			m.manifestVer = manifestVer
+			m.manifestSrc = manifestSrc
+		} else if core.ManifestDocBetter(m.manifestDoc, manifestDoc) {
+			lateDoc = m.manifestDoc
+			lateSrc = m.manifestSrc
+		}
 	}
 	m.resolver = resolver
 	m.mux = muxMgr
@@ -553,6 +574,10 @@ func (m *Manager) startLocked(ctx context.Context) (StatusDTO, error) {
 	m.bgCtx = bgCtx
 	m.bgCancel = bgCancel
 	m.mu.Unlock()
+
+	if lateDoc != nil {
+		proxySrv.UpdateManifestDoc(lateDoc, lateSrc)
+	}
 
 	if usingLegacy {
 		m.logs.Add("INFO", "Обнаружен ранний ключ v3.1.0", "Подхвачен в тихом режиме; при истечении автоматически перейдёт на бесплатный режим.")
@@ -606,10 +631,11 @@ func (m *Manager) backgroundConnectAndWatch(
 		}
 		if merr == nil && doc != nil {
 			m.mu.Lock()
-			newer := doc.Ver > m.manifestVer
+			newer := core.ManifestDocBetter(doc, m.manifestDoc)
 			if newer {
 				m.manifestDoc = doc
 				m.manifestVer = doc.Ver
+				m.manifestSrc = src
 			}
 			m.mu.Unlock()
 			if newer {

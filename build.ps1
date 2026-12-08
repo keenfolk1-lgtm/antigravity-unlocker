@@ -30,7 +30,16 @@ if (-not $goCmd) {
 
 $sysoPath = Join-Path $srcDir "rsrc_windows_amd64.syso"
 $genSyso = Join-Path $srcDir "tools\gen_syso.go"
-if ((Test-Path -LiteralPath $genSyso) -and ((-not (Test-Path -LiteralPath $sysoPath)) -or ((Get-Item -LiteralPath $genSyso).LastWriteTimeUtc -gt (Get-Item -LiteralPath $sysoPath).LastWriteTimeUtc))) {
+$iconSrcDir = Join-Path $srcDir "build\windows\icon_src"
+$sysoInputs = @()
+if (Test-Path -LiteralPath $genSyso) {
+    $sysoInputs += Get-Item -LiteralPath $genSyso
+}
+if (Test-Path -LiteralPath $iconSrcDir) {
+    $sysoInputs += Get-ChildItem -LiteralPath $iconSrcDir -Filter "*.png" -File
+}
+$latestSysoInputUtc = ($sysoInputs | Sort-Object -Property LastWriteTimeUtc -Descending | Select-Object -First 1).LastWriteTimeUtc
+if ((Test-Path -LiteralPath $genSyso) -and ((-not (Test-Path -LiteralPath $sysoPath)) -or ($latestSysoInputUtc -gt (Get-Item -LiteralPath $sysoPath).LastWriteTimeUtc))) {
     Write-Host "[0/3] Generating Windows icon & resource .syso..."
     & $goExe -C $srcDir run .\tools\gen_syso.go
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

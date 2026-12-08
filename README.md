@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest"><strong>Скачать билд (v4.2.3)</strong></a>
+  <a href="https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest"><strong>Скачать билд (v4.2.4)</strong></a>
   &nbsp;&middot;&nbsp;
   <a href="https://keenfolk1-lgtm.github.io/antigravity-unlocker/"><strong>Сайт проекта</strong></a>
   &nbsp;&middot;&nbsp;
@@ -115,12 +115,13 @@ pixeltunnel activate <ключ>  # активирует старый PRO-клю�
 
 ## Что изменилось в v4.2
 
+- **Защита манифеста от гонок и отката (v4.2.4):** исправлена гонка между быстрым компактным ответом DoH TXT и полными HTTP-зеркалами в `FetchLatestManifest`, добавлены `ManifestDocBetter` и атомарная запись кэша (`os.CreateTemp` под `manifestPersistMu`), обновлены иконка приложения и встроенный манифест `embedded_nodes_v3.enc` (`v179606017` с `NL`/`AT` в `v5_transports`).
 - **Горячее обновление манифеста (v4.2.3):** фоновый `watchManifestLoop` проверяет локальный кэш каждые `15 с` и удалённый подписанный манифест каждые `5 мин`. Новые серверы и регионы (`GB`, `CH`, `PL`) появляются без перезапуска и без обрыва соединения, а выведенные узлы корректно сбрасываются обратно на `auto`.
 - **Чистый Go + Win32 GDI (v4.2.0):** нативный интерфейс заменил Wails v2 и React 19 — размер бинарника снизился с 16.3 МБ до ~12 МБ, исчезла зависимость от WebView2 и Node.js при сборке.
 - **Чёткая типографика и трей Windows 11:** рендеринг переведён на ClearType + `Segoe UI Semibold`, убран конфликтующий `NIF_GUID` трея, добавлен перехват `TaskbarCreated` и авто-закрепление значка.
 - **Умная диагностика и стабильность `Hydra-16` (v4.2.1–v4.2.2):** 2-probe Ping + `lastRx` watchdog, матрица X-Ray (`CF_ONLY_16KB` vs `FOREIGN_ASN_16KB`), 4-шаговое самовосстановление драйвера Wintun и кнопка «Починить автоматически».
 
-[Полная история версий (v2.1.3 — v4.2.3)](CHANGELOG.md)
+[Полная история версий (v2.1.3 — v4.2.4)](CHANGELOG.md)
 
 ## Частые вопросы
 

@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest"><strong>Download (v4.2.3)</strong></a>
+  <a href="https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest"><strong>Download (v4.2.4)</strong></a>
   &nbsp;&middot;&nbsp;
   <a href="https://keenfolk1-lgtm.github.io/antigravity-unlocker/"><strong>Project Website</strong></a>
   &nbsp;&middot;&nbsp;
@@ -112,12 +112,13 @@ eval "$(pixeltunnel env)"    # export HTTP_PROXY/HTTPS_PROXY/ALL_PROXY and AG_LS
 
 ## What Changed in v4.2
 
+- **Manifest Race & Anti-Downgrade Hardening (v4.2.4):** fixed the DoH TXT vs full HTTP mirror race in `FetchLatestManifest`, added richness-aware `ManifestDocBetter` selection and atomic cache writes (`os.CreateTemp` under `manifestPersistMu`), and updated the Windows app icon and embedded manifest `embedded_nodes_v3.enc` (`v179606017` with explicit `NL`/`AT` regions in `v5_transports`).
 - **Live Manifest Hot-Reload (v4.2.3):** background `watchManifestLoop` checks local cache every `15 s` and signed remote manifests every `5 min`, adding new nodes/regions (`GB`, `CH`, `PL`) without restarting or dropping tunnels.
 - **Pure-Go Win32 GDI UI (v4.2.0):** replaced Wails v2 + React 19 (`internal/ui/`), dropping binary size from 16.3 MB to ~12 MB and removing Node.js/WebView2 dependencies.
 - **ClearType & Windows 11 Tray:** switched UI rendering to ClearType + `Segoe UI Semibold`, dropped conflicting `NIF_GUID`, handled `TaskbarCreated` on explorer restarts, and added automatic icon promotion.
 - **Diagnostics 3.0 & `Hydra-16` Stability (v4.2.1–v4.2.2):** 2-probe Ping + `lastRx` watchdog, X-Ray matrix (`CF_ONLY_16KB` vs `FOREIGN_ASN_16KB`), 4-step Wintun driver self-healing, and one-click AutoFix.
 
-[Full version history (v2.1.3 — v4.2.3)](CHANGELOG.md)
+[Full version history (v2.1.3 — v4.2.4)](CHANGELOG.md)
 
 ## Build from Source
 
