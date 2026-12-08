@@ -1,0 +1,826 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <script>
+    try {
+      var savedScheme = localStorage.getItem('color-scheme');
+      if (savedScheme === 'dark' || savedScheme === 'light') {
+        document.querySelector('meta[name="color-scheme"]').content = savedScheme;
+        document.documentElement.dataset.theme = savedScheme;
+      }
+      var savedLang = localStorage.getItem('pt-lang');
+      if (savedLang === 'en' || savedLang === 'ru') {
+        document.documentElement.lang = savedLang;
+      }
+    } catch (e) {}
+  </script>
+  <title>PixelTunnel v4.2 — Open-Source Unlocker для Antigravity IDE, Cursor и AI-сервисов</title>
+  <meta name="description" content="Бесплатный open-source split-tunnel прокси и region unlocker на чистом Go для Antigravity IDE, Cursor, Claude Code, Gemini CLI, AI Studio и Telegram. Один бинарник ~12,3 МБ на Windows, CLI и веб-панель на macOS и Linux." />
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="PixelTunnel v4.2 — Open-Source Unlocker для Antigravity IDE и AI-инструментов" />
+  <meta property="og:description" content="Точечная маршрутизация Zero-DNS Smart PAC, адаптивный транспорт PWP-5 / Hydra-16 против 16 КБ блокировок и встроенный SOCKS5 для Telegram." />
+  <meta property="og:image" content="./ui.png" />
+  <link rel="icon" type="image/png" href="./avatar.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Golos+Text:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="surface-grain" aria-hidden="true"></div>
+  <div class="scroll-progress" aria-hidden="true"></div>
+  <a class="skip-link" href="#main-content" data-i18n="skip_link">Перейти к основному содержимому</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <div class="brand-cluster">
+        <a class="brand" href="#top" aria-label="PixelTunnel">
+          <img src="./avatar.png" alt="Логотип PixelTunnel" width="24" height="24" />
+          <span class="brand-name">PixelTunnel</span>
+        </a>
+        <span class="version-tag mono" id="nav-version">v4.2.3</span>
+      </div>
+
+      <nav class="main-nav" aria-label="Навигация по странице" data-i18n-aria="nav_aria">
+        <a href="#features"><span class="nav-idx mono">01</span><span data-i18n="nav_features">Возможности</span></a>
+        <a href="#routing"><span class="nav-idx mono">02</span><span data-i18n="nav_routing">Маршрутизация</span></a>
+        <a href="#interface"><span class="nav-idx mono">03</span><span data-i18n="nav_interface">Интерфейс</span></a>
+        <a href="#install"><span class="nav-idx mono">04</span><span data-i18n="nav_install">Установка</span></a>
+        <a href="#faq"><span class="nav-idx mono">05</span><span data-i18n="nav_faq">Вопросы</span></a>
+        <span class="nav-indicator" id="nav-indicator" aria-hidden="true"></span>
+      </nav>
+
+      <div class="header-actions">
+        <button type="button" class="ctrl-btn cmdk-trigger" id="cmdk-trigger" aria-label="Открыть палитру команд и проверку PAC (Ctrl+K)" data-i18n-aria="cmdk_trigger_aria">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="7"></circle>
+            <path d="m20 20-3.5-3.5"></path>
+          </svg>
+          <span class="cmdk-trigger-label" data-i18n="cmdk_btn">Поиск</span>
+          <kbd class="cmdk-kbd mono" id="cmdk-shortcut-hint">Ctrl+K</kbd>
+        </button>
+
+        <button type="button" class="ctrl-btn lang-btn" id="lang-toggle" aria-label="Switch language to English">
+          <span id="lang-label" class="mono">EN</span>
+        </button>
+
+        <button type="button" class="ctrl-btn theme-btn" id="theme-toggle">
+          <svg class="icon-sun" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+          </svg>
+          <svg class="icon-moon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>
+          </svg>
+          <span class="visually-hidden sr-to-light" data-i18n="theme_to_light">Переключить на светлую тему</span>
+          <span class="visually-hidden sr-to-dark" data-i18n="theme_to_dark">Переключить на тёмную тему</span>
+        </button>
+
+        <a class="ctrl-btn gh-link" href="https://github.com/keenfolk1-lgtm/antigravity-unlocker" target="_blank" rel="noopener noreferrer">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.57.1.78-.25.78-.55 0-.27-.01-1.17-.02-2.12-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.68-1.28-1.68-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.23-1.28-5.23-5.68 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.04 11.04 0 0 1 5.79 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.41-2.69 5.39-5.25 5.67.41.36.78 1.06.78 2.14 0 1.55-.01 2.79-.01 3.17 0 .31.21.66.79.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"></path>
+          </svg>
+          <span>GitHub</span>
+        </a>
+      </div>
+    </div>
+
+    <nav class="mobile-nav" aria-label="Быстрая навигация" data-i18n-aria="nav_aria">
+      <div class="container mobile-nav-track">
+        <a href="#features"><span class="nav-idx mono">01</span><span data-i18n="nav_features">Возможности</span></a>
+        <a href="#routing"><span class="nav-idx mono">02</span><span data-i18n="nav_routing">Маршрутизация</span></a>
+        <a href="#interface"><span class="nav-idx mono">03</span><span data-i18n="nav_interface">Интерфейс</span></a>
+        <a href="#install"><span class="nav-idx mono">04</span><span data-i18n="nav_install">Установка</span></a>
+        <a href="#faq"><span class="nav-idx mono">05</span><span data-i18n="nav_faq">Вопросы</span></a>
+      </div>
+    </nav>
+  </header>
+
+  <main id="main-content">
+    <!-- Band 1: Asymmetric 7/5 Instrument Hero -->
+    <section class="band band-hero" id="top">
+      <div class="hero-ambient" id="hero-ambient" aria-hidden="true"></div>
+      <div class="container grid-12 hero-grid">
+        <div class="col-7 hero-copy">
+          <p class="hero-kicker mono hero-stagger-1" data-i18n="hero_badge">GO 1.26 · WIN32 GDI · БЕЗ КЛЮЧА · OPEN SOURCE</p>
+
+          <h1 class="hero-stagger-2" data-i18n-html="hero_title">Точечный прокси для&nbsp;Antigravity&nbsp;IDE и&nbsp;AI&#8209;инструментов</h1>
+
+          <p class="hero-lead hero-stagger-3" data-i18n-html="hero_lead">
+            Проксирует только запросы к&nbsp;AI&#8209;сервисам и&nbsp;IDE, оставляя банки и&nbsp;сайты&nbsp;РФ напрямую. Один&nbsp;EXE <span class="tabular">~12,3&nbsp;МБ</span> без&nbsp;Node.js и&nbsp;WebView2.
+          </p>
+
+          <div class="hero-actions hero-stagger-4">
+            <a class="btn-primary" id="hero-download-btn" href="https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest/download/PixelTunnel_v4.exe">
+              <svg class="cta-dl-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                <polyline points="7 10 12 15 17 10"></polyline>
+                <line x1="12" y1="15" x2="12" y2="3"></line>
+              </svg>
+              <span data-i18n="hero_cta_win">Скачать PixelTunnel_v4.exe</span>
+              <span class="btn-meta tabular" id="hero-win-size">12,3&nbsp;МБ</span>
+            </a>
+
+            <a class="btn-secondary" href="#install" id="hero-unix-btn" data-install-target="unix" data-i18n="hero_cta_unix">
+              macOS и Linux
+            </a>
+          </div>
+
+          <div class="hero-colophon hero-stagger-4">
+            <a class="mono" href="https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest/download/SHA256SUMS.txt" target="_blank" rel="noopener noreferrer" data-i18n="link_sha">SHA256SUMS.txt</a>
+            <span class="sep" aria-hidden="true">·</span>
+            <a href="https://github.com/keenfolk1-lgtm/antigravity-unlocker/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer" data-i18n="link_changelog">Changelog</a>
+            <span class="sep" aria-hidden="true">·</span>
+            <a class="mono" href="https://t.me/pixel_antigravity_fix" target="_blank" rel="noopener noreferrer">@pixel_antigravity_fix</a>
+            <span class="sep" aria-hidden="true">·</span>
+            <a href="https://ai.pixelstore.space/donate" target="_blank" rel="noopener noreferrer" data-i18n="link_donate">Поддержать серверы</a>
+          </div>
+        </div>
+
+        <aside class="col-5 hero-bench hero-stagger-4" aria-label="Оптический стенд ASCII-призмы PixelTunnel" data-i18n-aria="prism_aside_aria">
+          <div class="instrument-card spotlight-surface" id="prism-card" data-state="connected">
+            <div class="instrument-head">
+              <div class="instrument-status">
+                <span class="state-dot" aria-hidden="true"></span>
+                <span class="state-text" id="prism-status-text" data-i18n="prism_status_connected">Подключён</span>
+              </div>
+              <div class="instrument-head-right">
+                <span class="mono engine-tag" id="prism-engine-profile">Phantom-TLS</span>
+                <button type="button" class="pause-btn" id="prism-pause" aria-label="Поставить анимацию призмы на паузу">
+                  <span id="prism-pause-label" data-i18n="prism_pause">Пауза</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="prism-chamber" id="prism-chamber">
+              <div class="chamber-caustic" aria-hidden="true"></div>
+              <div class="chamber-scanline" aria-hidden="true"></div>
+              <canvas id="prism-canvas" width="405" height="182" tabindex="0" aria-label="ASCII-призма PixelTunnel v4.2" data-i18n-aria="prism_canvas_aria"></canvas>
+              <span class="chamber-label mono" id="prism-grid-label">45×13 · 2×2 AA</span>
+              <span class="chamber-hint mono" id="prism-hint" data-i18n="prism_hint">клик — импульс</span>
+              <span class="chamber-tilt mono" id="prism-tilt-readout">t=0.85s · Δ(0.00, 0.00)</span>
+            </div>
+
+            <div class="state-switcher" id="state-switcher" role="group" aria-label="Режим шейдера призмы" data-i18n-aria="prism_states_aria" style="--active-idx: 0">
+              <span class="state-slider" aria-hidden="true"></span>
+              <button type="button" class="state-btn" data-prism-state="connected" aria-pressed="true" data-i18n="state_connected">Подключён</button>
+              <button type="button" class="state-btn" data-prism-state="connecting" aria-pressed="false" data-i18n="state_connecting">Поиск узла</button>
+              <button type="button" class="state-btn" data-prism-state="idle" aria-pressed="false" data-i18n="state_idle">Остановлен</button>
+            </div>
+
+            <div class="instrument-meta mono">
+              <span class="instrument-src">src/internal/ui/prism.go</span>
+              <span class="instrument-ports">
+                <span>PAC <strong>:17890</strong></span>
+                <span class="ok-ink">SOCKS5 :17891</span>
+              </span>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- Band 2: 4 × col-span-3 Ruled Architectural Spec Ledger -->
+    <section class="band band-ledger" aria-label="Ключевые характеристики" data-i18n-aria="ledger_aria">
+      <div class="container">
+        <dl class="spec-ledger">
+          <div class="ledger-cell">
+            <dt><span class="ledger-idx mono">01</span><span data-i18n="spec_bin_dt">Бинарник Win32 GDI</span></dt>
+            <dd class="tabular" id="spec-bin-size">12,3&nbsp;МБ</dd>
+            <p class="ledger-note" data-i18n-html="spec_bin_note">Чистый Go&nbsp;1.26 с&nbsp;<span class="tabular">0&nbsp;%</span> CPU в&nbsp;простое, без&nbsp;Node.js и&nbsp;WebView2</p>
+          </div>
+          <div class="ledger-cell">
+            <dt><span class="ledger-idx mono">02</span><span data-i18n="spec_pac_dt">Zero-DNS маршрутизация</span></dt>
+            <dd class="mono">:17890 · :17891</dd>
+            <p class="ledger-note" data-i18n-html="spec_pac_note">Локальный Smart PAC и&nbsp;SOCKS5 без&nbsp;вызовов <code>dnsResolve()</code></p>
+          </div>
+          <div class="ledger-cell">
+            <dt><span class="ledger-idx mono">03</span><span data-i18n="spec_trans_dt">Адаптивный транспорт</span></dt>
+            <dd class="mono">PWP-5 → Hydra-16</dd>
+            <p class="ledger-note" data-i18n-html="spec_trans_note">Chrome uTLS и&nbsp;обход 16&nbsp;КБ блокировок, режим <code>No&#8209;Split</code></p>
+          </div>
+          <div class="ledger-cell">
+            <dt><span class="ledger-idx mono">04</span><span data-i18n="spec_ptm_dt">Манифест узлов PTM3</span></dt>
+            <dd class="mono">ECDSA P-256</dd>
+            <p class="ledger-note" data-i18n-html="spec_ptm_note">Защита от&nbsp;отката версии и&nbsp;обновление раз в&nbsp;<span class="tabular">5&nbsp;минут</span></p>
+          </div>
+        </dl>
+      </div>
+    </section>
+
+    <!-- Band 3: 3 / 9 Hairline Index Rows (#features) -->
+    <section class="band band-features reveal-on-view" id="features" aria-labelledby="features-heading">
+      <div class="container grid-12">
+        <div class="col-3 section-rail">
+          <p class="rail-kicker mono" data-i18n="feat_kicker">01 · АРХИТЕКТУРА</p>
+          <h2 id="features-heading" data-i18n-html="features_title">Блокировки, транспорт PWP&#8209;5 и&nbsp;защита IDE</h2>
+          <p class="rail-sub" data-i18n-html="features_sub">
+            Точечный шлюз для&nbsp;IDE, CLI&#8209;агентов и&nbsp;API за&nbsp;фильтрацией 16&nbsp;КБ.
+          </p>
+        </div>
+
+        <div class="col-9 index-ledger">
+          <article class="index-row">
+            <div class="index-num mono">01</div>
+            <div class="index-content">
+              <h3 data-i18n="feat_errors_title">Устраняемые ошибки и каталог доменов</h3>
+              <p data-i18n-html="feat_errors_desc">
+                Снимает региональные отказы и&nbsp;обрывы OAuth2 при&nbsp;входе и&nbsp;работе в&nbsp;IDE, браузере и&nbsp;терминале:
+              </p>
+              <ul class="error-ledger mono">
+                <li>Your current account is not eligible</li>
+                <li>User location is not supported for the API use</li>
+                <li>HTTP 403 · OAuth2 callback timeout · 16KB TLS stall</li>
+              </ul>
+              <p class="catalog-heading" data-i18n="feat_tools_label">Встроенная база маршрутизации:</p>
+              <ul class="catalog-columns">
+                <li>Antigravity 2.0 / IDE</li>
+                <li>Google AI Studio</li>
+                <li>Gemini CLI</li>
+                <li>Cursor</li>
+                <li>Claude Code</li>
+                <li>Codex CLI</li>
+                <li>Windsurf</li>
+                <li>ChatGPT &amp; Claude</li>
+                <li>GitHub Copilot</li>
+                <li>Perplexity</li>
+                <li>Telegram Desktop</li>
+                <li>Spotify / X / Canva</li>
+              </ul>
+            </div>
+          </article>
+
+          <article class="index-row">
+            <div class="index-num mono">02</div>
+            <div class="index-content">
+              <h3 data-i18n="feat_pwp_title">Адаптивный транспорт PWP-5 и Zapret No-Split</h3>
+              <p data-i18n-html="feat_pwp_desc">
+                Канал <code>Phantom&#8209;TLS</code> имитирует Chrome uTLS. При&nbsp;зависании потока на&nbsp;<span class="tabular">16&nbsp;КБ</span> клиент переходит на&nbsp;<code>Hydra&#8209;16</code> с&nbsp;мелкой нарезкой кадров и&nbsp;возвращается после стабилизации маршрута.
+              </p>
+              <div class="pwp-viz" id="pwp-viz" data-mode="phantom">
+                <div class="pwp-viz-head">
+                  <div class="pwp-viz-tabs" role="tablist" aria-label="Режим визуализации транспорта PWP-5" data-i18n-aria="pwp_viz_aria">
+                    <button type="button" class="pwp-viz-btn" role="tab" id="pwp-mode-phantom" data-pwp-mode="phantom" aria-selected="true" data-i18n="pwp_tab_phantom">Phantom-TLS · Chrome uTLS</button>
+                    <button type="button" class="pwp-viz-btn" role="tab" id="pwp-mode-hydra" data-pwp-mode="hydra" aria-selected="false" data-i18n="pwp_tab_hydra">ТСПУ 16 КБ → Hydra-16</button>
+                  </div>
+                  <span class="pwp-viz-spec mono" id="pwp-viz-spec">uTLS · Chrome ClientHello</span>
+                </div>
+                <div class="pwp-viz-stage">
+                  <canvas id="pwp-viz-canvas" width="640" height="88" aria-label="Схема передачи кадров PWP-5 через границу 16 КБ" data-i18n-aria="pwp_canvas_aria"></canvas>
+                </div>
+              </div>
+              <ul class="detail-list">
+                <li data-i18n-html="feat_pwp_li1">2&#8209;probe Ping и&nbsp;<code>lastRx</code> watchdog защищают от&nbsp;тихих зависаний</li>
+                <li data-i18n-html="feat_pwp_li2">Автодетект <code>winws.exe</code> (Zapret) и&nbsp;WinDivert включает режим <code>No&#8209;Split</code></li>
+                <li data-i18n-html="feat_pwp_li3">Изоляция сессий AI и&nbsp;Telegram от&nbsp;фонового трафика</li>
+              </ul>
+            </div>
+          </article>
+
+          <article class="index-row">
+            <div class="index-num mono">03</div>
+            <div class="index-content">
+              <h3 data-i18n="feat_ide_title">Подхват открытой IDE (AG_LS_PROXY) и мост WSL2</h3>
+              <p data-i18n-html="feat_ide_desc">
+                На&nbsp;Windows синхронизирует <code>AG_LS_PROXY</code> для работающего процесса <code>language_server</code> в&nbsp;Antigravity&nbsp;IDE без&nbsp;перезапуска и&nbsp;восстанавливает системный WinINet при&nbsp;остановке.
+              </p>
+              <p data-i18n-html="feat_tg_desc">
+                Локальный SOCKS5 на&nbsp;<code>127.0.0.1:17891</code> настраивает Telegram Desktop в&nbsp;один клик. Для&nbsp;WSL2 мост слушает только <code>vEthernet&nbsp;(WSL)</code> и&nbsp;не&nbsp;открывает порт на&nbsp;<code>0.0.0.0</code>.
+              </p>
+            </div>
+          </article>
+
+          <article class="index-row">
+            <div class="index-num mono">04</div>
+            <div class="index-content">
+              <h3 data-i18n="feat_ptm_title">Подписанный манифест PTM3 и горячее обновление</h3>
+              <p data-i18n-html="feat_ptm_desc">
+                Список узлов <code>nodes_v3.enc</code> проверяется по&nbsp;подписи ECDSA&nbsp;P&#8209;256 и&nbsp;защите от&nbsp;отката версии. Новые серверы подтягиваются каждые <span class="tabular">5&nbsp;минут</span> без&nbsp;разрыва сессии.
+              </p>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Band 4: 7 / 5 Split Smart PAC Workbench (#routing) -->
+    <section class="band band-routing reveal-on-view" id="routing" aria-labelledby="routing-heading">
+      <div class="container">
+        <div class="section-head">
+          <p class="rail-kicker mono" data-i18n="routing_kicker">02 · МАРШРУТИЗАЦИЯ</p>
+          <h2 id="routing-heading" data-i18n-html="routing_title">Инспектор Zero&#8209;DNS Smart&nbsp;PAC и&nbsp;режимы работы</h2>
+          <p class="section-sub" data-i18n-html="routing_sub">
+            Проверьте маршрут любого домена по&nbsp;точной логике <code>src/internal/pac/pac.go</code> и&nbsp;<code>domains.go</code>.
+          </p>
+        </div>
+
+        <div class="grid-12 routing-grid">
+          <div class="col-7 pac-workbench spotlight-surface">
+            <div class="pac-bar">
+              <label for="pac-input" data-i18n="pac_input_label">Домен или локальный IP для трассировки</label>
+              <span class="mono pac-endpoint">http://127.0.0.1:17890/proxy.pac</span>
+            </div>
+
+            <div class="pac-input-row">
+              <input id="pac-input" type="text" value="antigravity.google" spellcheck="false" autocomplete="off" autocapitalize="off" />
+              <button type="button" class="btn-secondary pac-check-btn" id="pac-check-btn" data-i18n="pac_check_btn">Проверить</button>
+            </div>
+
+            <div class="pac-presets" role="group" aria-label="Примеры доменов" data-i18n-aria="pac_presets_aria">
+              <button type="button" class="preset-chip" data-host="antigravity.google">antigravity.google</button>
+              <button type="button" class="preset-chip" data-host="accounts.youtube.com">accounts.youtube.com</button>
+              <button type="button" class="preset-chip" data-host="generativelanguage.googleapis.com">googleapis.com</button>
+              <button type="button" class="preset-chip" data-host="api.anthropic.com">api.anthropic.com</button>
+              <button type="button" class="preset-chip" data-host="cursor.sh">cursor.sh</button>
+              <button type="button" class="preset-chip" data-host="gosuslugi.ru">gosuslugi.ru</button>
+              <button type="button" class="preset-chip" data-host="sberbank.ru">sberbank.ru</button>
+              <button type="button" class="preset-chip" data-host="youtube.com">youtube.com</button>
+              <button type="button" class="preset-chip" data-host="discord.com">discord.com</button>
+              <button type="button" class="preset-chip" data-host="192.168.1.1">192.168.1.1</button>
+            </div>
+
+            <div class="pac-result" id="pac-result" data-route="proxy" aria-live="polite">
+              <svg class="pac-conduit" id="pac-conduit" viewBox="0 0 560 72" width="100%" aria-hidden="true">
+                <rect class="conduit-box" x="4" y="21" width="66" height="30" rx="2" />
+                <text class="conduit-label" x="37" y="40" text-anchor="middle">CLIENT</text>
+
+                <rect class="conduit-box conduit-box-pac" x="142" y="21" width="118" height="30" rx="2" />
+                <text class="conduit-label" x="201" y="40" text-anchor="middle">PAC :17890</text>
+
+                <rect class="conduit-box conduit-box-proxy" x="382" y="4" width="174" height="28" rx="2" />
+                <text class="conduit-label conduit-label-proxy" x="469" y="22" text-anchor="middle">PROXY · PWP-5</text>
+
+                <rect class="conduit-box conduit-box-direct" x="382" y="40" width="174" height="28" rx="2" />
+                <text class="conduit-label conduit-label-direct" x="469" y="58" text-anchor="middle">DIRECT · ISP</text>
+
+                <path class="conduit-track conduit-track-in" d="M 70 36 L 142 36" />
+                <path class="conduit-track conduit-track-proxy" d="M 260 31 C 318 31, 324 18, 382 18" />
+                <path class="conduit-track conduit-track-direct" d="M 260 41 C 318 41, 324 54, 382 54" />
+
+                <path class="conduit-pulse conduit-pulse-in" d="M 70 36 L 142 36" />
+                <path class="conduit-pulse conduit-pulse-in conduit-pulse-2" d="M 70 36 L 142 36" />
+                <path class="conduit-pulse conduit-pulse-proxy" d="M 260 31 C 318 31, 324 18, 382 18" />
+                <path class="conduit-pulse conduit-pulse-proxy conduit-pulse-2" d="M 260 31 C 318 31, 324 18, 382 18" />
+                <path class="conduit-pulse conduit-pulse-direct" d="M 260 41 C 318 41, 324 54, 382 54" />
+                <path class="conduit-pulse conduit-pulse-direct conduit-pulse-2" d="M 260 41 C 318 41, 324 54, 382 54" />
+              </svg>
+
+              <div class="pac-verdict-row">
+                <span class="flow-verdict mono" id="pac-flow-verdict">PROXY · PWP-5</span>
+                <code class="pac-return mono" id="pac-return-str">"PROXY 127.0.0.1:17890; SOCKS5 127.0.0.1:17891"</code>
+              </div>
+
+              <ol class="pac-trace mono" id="pac-trace" aria-label="Трассировка правил FindProxyForURL" data-i18n-aria="pac_trace_aria">
+                <li data-step="1"><span class="trace-idx">1</span><span class="trace-name" data-i18n="trace_step1">Private / Plain</span><span class="trace-out">→ DIRECT</span></li>
+                <li data-step="2"><span class="trace-idx">2</span><span class="trace-name">BuiltinSelfBypass</span><span class="trace-out">→ DIRECT</span></li>
+                <li data-step="3"><span class="trace-idx">3</span><span class="trace-name" data-i18n="trace_step3">Custom / Temp OAuth</span><span class="trace-out">→ PROXY</span></li>
+                <li data-step="4"><span class="trace-idx">4</span><span class="trace-name" data-i18n="trace_step4">.ru/.рф/.by + RUDirect</span><span class="trace-out">→ DIRECT</span></li>
+                <li data-step="5" data-matched="true"><span class="trace-idx">5</span><span class="trace-name">AIAndIDEDomains</span><span class="trace-out">→ PROXY</span></li>
+                <li data-step="6"><span class="trace-idx">6</span><span class="trace-name" data-i18n="trace_step6">Default fallthrough</span><span class="trace-out">→ DIRECT</span></li>
+              </ol>
+
+              <p class="pac-reason" id="pac-reason">Совпадение с встроенным списком AI и IDE (AIAndIDEDomains: antigravity.google).</p>
+            </div>
+
+            <p class="pac-note" data-i18n-html="pac_note">
+              В&nbsp;<code>FindProxyForURL</code> не&nbsp;используются вызовы <code>dnsResolve()</code>, поэтому браузер и&nbsp;система не&nbsp;зависают при&nbsp;проверке локальных адресов.
+            </p>
+          </div>
+
+          <div class="col-5 modes-ledger">
+            <article class="mode-row is-default">
+              <div class="mode-head">
+                <h3 data-i18n="mode_pac_title">Точечный (Smart PAC)</h3>
+                <span class="mode-tag mono" data-i18n="mode_default_tag">По умолчанию</span>
+              </div>
+              <p data-i18n-html="mode_pac_desc">
+                Проксирует только AI&#8209;платформы, IDE, пакетные реестры (<code>npm</code>, <code>pypi</code>, <code>ghcr.io</code>) и&nbsp;добавленные вами домены. Банки, госсайты, <code>.ru</code>/<code>.рф</code>, YouTube и&nbsp;Discord идут напрямую, а&nbsp;Telegram работает через локальный SOCKS5.
+              </p>
+              <dl class="mode-specs mono">
+                <div><dt>HTTP PAC</dt><dd>:17890</dd></div>
+                <div><dt>SOCKS5</dt><dd>:17891</dd></div>
+                <div><dt>IDE Env</dt><dd>AG_LS_PROXY</dd></div>
+              </dl>
+            </article>
+
+            <article class="mode-row">
+              <div class="mode-head">
+                <h3 data-i18n="mode_tun_title">Весь ПК (Wintun TUN)</h3>
+                <span class="mode-tag mono">L3 Driver</span>
+              </div>
+              <p data-i18n-html="mode_tun_desc">
+                Виртуальный адаптер Wintun на&nbsp;Windows для&nbsp;CLI&#8209;утилит и&nbsp;дочерних процессов, игнорирующих системный PAC. Локальные подсети остаются в&nbsp;обходе, а&nbsp;при&nbsp;сбоях на&nbsp;Windows&nbsp;10/11 работает <span class="tabular">4&#8209;шаговое</span> самовосстановление драйвера.
+              </p>
+              <dl class="mode-specs mono">
+                <div><dt>Stack</dt><dd>IPv4 TCP / DNS</dd></div>
+                <div><dt>Scope</dt><dd>LAN Bypass</dd></div>
+                <div><dt>Recovery</dt><dd>4-Step Self-Heal</dd></div>
+              </dl>
+            </article>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Band 5: Editorial 4 / 8 Plate Spread (#interface) -->
+    <section class="band band-interface reveal-on-view" id="interface" aria-labelledby="interface-heading">
+      <div class="container">
+        <div class="grid-12 interface-spread tabs-shell" data-tabs-group="ui-showcase">
+          <div class="col-4 interface-aside">
+            <p class="rail-kicker mono" data-i18n="ui_kicker">03 · ИНТЕРФЕЙС</p>
+            <h2 id="interface-heading" data-i18n-html="ui_title">Нативный Win32&#8209;интерфейс без&nbsp;Electron и&nbsp;WebView2</h2>
+            <p class="rail-sub" data-i18n-html="ui_sub">
+              Переписан в&nbsp;v4.2 с&nbsp;Wails/React на&nbsp;чистый Go и&nbsp;Win32&nbsp;GDI с&nbsp;ClearType. Размер файла снизился с&nbsp;<span class="tabular">16,3&nbsp;МБ</span> до&nbsp;<span class="tabular">~12,3&nbsp;МБ</span>.
+            </p>
+
+            <div class="tablist vertical-tablist" focusgroup="tablist nomemory" role="tablist" aria-orientation="vertical" aria-label="Скриншоты интерфейса PixelTunnel" data-i18n-aria="ui_tabs_aria">
+              <span class="tab-rail-indicator" aria-hidden="true"></span>
+              <button type="button" class="tab-btn" role="tab" id="tab-ui-dark" aria-selected="true" focusgroupstart>
+                <span class="tab-idx mono">01</span>
+                <span data-i18n="tab_ui_dark">Тёмная тема · Carbon #0A0A0A</span>
+              </button>
+              <button type="button" class="tab-btn" role="tab" id="tab-ui-light" aria-selected="false">
+                <span class="tab-idx mono">02</span>
+                <span data-i18n="tab_ui_light">Светлая тема · Warm Paper #F7F7F5</span>
+              </button>
+              <button type="button" class="tab-btn" role="tab" id="tab-ui-diag" aria-selected="false">
+                <span class="tab-idx mono">03</span>
+                <span data-i18n="tab_ui_diag">Диагностика 3.0 · X-Ray &amp; AutoFix</span>
+              </button>
+            </div>
+
+            <dl class="gdi-colophon mono">
+              <div><dt>Runtime</dt><dd>Win32 GDI + ClearType</dd></div>
+              <div><dt>Node.js / WebView2</dt><dd>0 MB</dd></div>
+            </dl>
+          </div>
+
+          <div class="col-8 interface-stage">
+            <div class="tab-panels-stack">
+              <div class="tab-panel" role="tabpanel" aria-labelledby="tab-ui-dark" tabindex="0">
+                <figure class="plate-frame">
+                  <div class="plate-canvas">
+                    <img src="./ui.png" alt="Главное окно PixelTunnel v4.2 в тёмной теме на Windows" width="720" height="492" />
+                    <button type="button" class="plate-zoom-btn" data-zoom-src="./ui.png" data-zoom-title="tab_ui_dark" data-zoom-cap="cap_ui_dark" aria-label="Открыть скриншот в масштабе 1:1" data-i18n-aria="plate_zoom_aria">
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polyline points="15 3 21 3 21 9"></polyline>
+                        <polyline points="9 21 3 21 3 15"></polyline>
+                        <line x1="21" y1="3" x2="14" y2="10"></line>
+                        <line x1="3" y1="21" x2="10" y2="14"></line>
+                      </svg>
+                    </button>
+                  </div>
+                  <figcaption data-i18n-html="cap_ui_dark">Главное окно PixelTunnel v4.2 в&nbsp;тёмной теме (Carbon #0A0A0A): ASCII&#8209;призма, выбор режима PAC/TUN, страна выхода и&nbsp;быстрая настройка Telegram SOCKS5.</figcaption>
+                </figure>
+              </div>
+              <div class="tab-panel" role="tabpanel" aria-labelledby="tab-ui-light" hidden="until-found">
+                <figure class="plate-frame">
+                  <div class="plate-canvas">
+                    <img src="./ui-light.png" alt="Главное окно PixelTunnel v4.2 в светлой теме на Windows" width="720" height="492" />
+                    <button type="button" class="plate-zoom-btn" data-zoom-src="./ui-light.png" data-zoom-title="tab_ui_light" data-zoom-cap="cap_ui_light" aria-label="Открыть скриншот в масштабе 1:1" data-i18n-aria="plate_zoom_aria">
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polyline points="15 3 21 3 21 9"></polyline>
+                        <polyline points="9 21 3 21 3 15"></polyline>
+                        <line x1="21" y1="3" x2="14" y2="10"></line>
+                        <line x1="3" y1="21" x2="10" y2="14"></line>
+                      </svg>
+                    </button>
+                  </div>
+                  <figcaption data-i18n-html="cap_ui_light">Светлая тема Warm Paper (#F7F7F5): переключение профиля транспорта и&nbsp;настройка Telegram в&nbsp;один клик.</figcaption>
+                </figure>
+              </div>
+              <div class="tab-panel" role="tabpanel" aria-labelledby="tab-ui-diag" hidden="until-found">
+                <figure class="plate-frame">
+                  <div class="plate-canvas">
+                    <img src="./ui-diag.png" alt="Вкладка диагностики PixelTunnel v4.2 с проверкой сервисов и кнопкой авторемонта" width="720" height="492" />
+                    <button type="button" class="plate-zoom-btn" data-zoom-src="./ui-diag.png" data-zoom-title="tab_ui_diag" data-zoom-cap="cap_ui_diag" aria-label="Открыть скриншот в масштабе 1:1" data-i18n-aria="plate_zoom_aria">
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polyline points="15 3 21 3 21 9"></polyline>
+                        <polyline points="9 21 3 21 3 15"></polyline>
+                        <line x1="21" y1="3" x2="14" y2="10"></line>
+                        <line x1="3" y1="21" x2="10" y2="14"></line>
+                      </svg>
+                    </button>
+                  </div>
+                  <figcaption data-i18n-html="cap_ui_diag">Диагностика 3.0: проверка Antigravity, Gemini API, Claude и&nbsp;Telegram, матрица X&#8209;Ray и&nbsp;кнопка «Починить автоматически».</figcaption>
+                </figure>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Band 6: 5 / 7 Split CLI & Checksum Matrix (#install) -->
+    <section class="band band-install reveal-on-view" id="install" aria-labelledby="install-heading">
+      <div class="container">
+        <div class="grid-12 install-matrix tabs-shell" data-tabs-group="install-os">
+          <div class="col-5 install-rail">
+            <p class="rail-kicker mono" data-i18n="install_kicker">04 · УСТАНОВКА И CLI</p>
+            <h2 id="install-heading" data-i18n-html="install_title">Установка, CLI и&nbsp;проверка подлинности</h2>
+            <p class="rail-sub" data-i18n-html="install_sub">
+              Работает из&nbsp;коробки с&nbsp;бесплатными серверами. Прежние PRO&#8209;ключи и&nbsp;свои домены из&nbsp;v3.1.0 переносятся автоматически.
+            </p>
+
+            <div class="tablist os-tablist" focusgroup="tablist nomemory" role="tablist" aria-label="Выбор операционной системы" data-i18n-aria="install_tabs_aria">
+              <span class="tab-rail-indicator" aria-hidden="true"></span>
+              <button type="button" class="tab-btn" role="tab" id="tab-os-win" aria-selected="true" focusgroupstart>
+                <span class="tab-idx mono">01</span><span>Windows x64</span>
+              </button>
+              <button type="button" class="tab-btn" role="tab" id="tab-os-unix" aria-selected="false">
+                <span class="tab-idx mono">02</span><span>macOS &amp; Linux</span>
+              </button>
+              <button type="button" class="tab-btn" role="tab" id="tab-os-wsl" aria-selected="false">
+                <span class="tab-idx mono">03</span><span>CLI &amp; WSL2</span>
+              </button>
+              <button type="button" class="tab-btn" role="tab" id="tab-os-src" aria-selected="false">
+                <span class="tab-idx mono">04</span><span data-i18n="tab_os_src">Сборка из исходников</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="col-7 install-stage">
+            <div class="tab-panels-stack">
+              <div class="tab-panel" role="tabpanel" aria-labelledby="tab-os-win" tabindex="0">
+                <div class="terminal-plate">
+                  <ol class="step-list">
+                    <li data-i18n-html="win_step1">Скачайте <code>PixelTunnel_v4.exe</code> со&nbsp;страницы <a href="https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest" target="_blank" rel="noopener noreferrer">GitHub Releases</a>.</li>
+                    <li data-i18n-html="win_step2">Запустите файл и&nbsp;нажмите «Запустить туннель». Ключ не&nbsp;требуется.</li>
+                    <li data-i18n-html="win_step3">При&nbsp;желании сверьте контрольную сумму файла в&nbsp;PowerShell:</li>
+                  </ol>
+                  <div class="copyable">
+                    <pre tabindex="0"><code id="code-win-hash">Get-FileHash .\PixelTunnel_v4.exe -Algorithm SHA256</code></pre>
+                    <span class="copy">
+                      <button type="button" class="copy-button" command="--copy" commandfor="code-win-hash" aria-label="Скопировать команду PowerShell для SHA256">
+                        <svg class="icon-copy" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <rect x="9" y="9" width="13" height="13" rx="2"></rect>
+                          <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                        </svg>
+                        <svg class="icon-check" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d="M5 13l4 4L19 7"></path>
+                        </svg>
+                      </button>
+                      <span class="tip" role="status"></span>
+                    </span>
+                  </div>
+                  <div class="sha-ledger">
+                    <span class="sha-label mono" id="sha-release-label">SHA-256 (v4.2.3)</span>
+                    <code class="sha-value mono" id="sha-expected-value">e6285ce5ba5c66bc23109485f6025f1dd27012d188f67f9ffbbcbcae7393a440</code>
+                  </div>
+                </div>
+              </div>
+
+              <div class="tab-panel" role="tabpanel" aria-labelledby="tab-os-unix" hidden="until-found">
+                <div class="terminal-plate">
+                  <p data-i18n-html="unix_desc">
+                    Скрипт определяет архитектуру (Apple Silicon / Intel / Linux x64 &amp; ARM64), скачивает бинарник, проверяет <code>SHA256SUMS.txt</code> и&nbsp;регистрирует <code>pixeltunnel://</code>:
+                  </p>
+                  <div class="copyable">
+                    <pre tabindex="0"><code id="code-unix-install">curl -fsSL https://raw.githubusercontent.com/keenfolk1-lgtm/antigravity-unlocker/main/install.sh | sh</code></pre>
+                    <span class="copy">
+                      <button type="button" class="copy-button" command="--copy" commandfor="code-unix-install" aria-label="Скопировать команду установки для macOS и Linux">
+                        <svg class="icon-copy" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <rect x="9" y="9" width="13" height="13" rx="2"></rect>
+                          <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                        </svg>
+                        <svg class="icon-check" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d="M5 13l4 4L19 7"></path>
+                        </svg>
+                      </button>
+                      <span class="tip" role="status"></span>
+                    </span>
+                  </div>
+                  <div class="copyable">
+                    <pre tabindex="0"><code id="code-unix-cmds">pixeltunnel start            # запускает туннель и веб-панель http://127.0.0.1:17890/ui?t=...
+pixeltunnel status           # активный узел, транспорт и задержка
+pixeltunnel doctor           # проверка сети, ТСПУ и доступности AI API
+eval "$(pixeltunnel env)"    # переменные HTTP_PROXY/HTTPS_PROXY/ALL_PROXY и AG_LS_PROXY</code></pre>
+                    <span class="copy">
+                      <button type="button" class="copy-button" command="--copy" commandfor="code-unix-cmds" aria-label="Скопировать основные команды CLI">
+                        <svg class="icon-copy" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <rect x="9" y="9" width="13" height="13" rx="2"></rect>
+                          <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                        </svg>
+                        <svg class="icon-check" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d="M5 13l4 4L19 7"></path>
+                        </svg>
+                      </button>
+                      <span class="tip" role="status"></span>
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="tab-panel" role="tabpanel" aria-labelledby="tab-os-wsl" hidden="until-found">
+                <div class="terminal-plate">
+                  <p data-i18n-html="wsl_desc">
+                    Задайте переменные окружения в&nbsp;PowerShell для&nbsp;Claude Code, Codex CLI или Gemini CLI, либо используйте <code>eval "$(pixeltunnel env)"</code> на&nbsp;Linux/macOS и&nbsp;WSL2:
+                  </p>
+                  <div class="copyable">
+                    <pre tabindex="0"><code id="code-ps-proxy">$env:HTTP_PROXY="http://127.0.0.1:17890"
+$env:HTTPS_PROXY="http://127.0.0.1:17890"
+$env:ALL_PROXY="socks5h://127.0.0.1:17891"</code></pre>
+                    <span class="copy">
+                      <button type="button" class="copy-button" command="--copy" commandfor="code-ps-proxy" aria-label="Скопировать переменные прокси для PowerShell">
+                        <svg class="icon-copy" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <rect x="9" y="9" width="13" height="13" rx="2"></rect>
+                          <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                        </svg>
+                        <svg class="icon-check" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d="M5 13l4 4L19 7"></path>
+                        </svg>
+                      </button>
+                      <span class="tip" role="status"></span>
+                    </span>
+                  </div>
+                  <p class="muted-note" data-i18n-html="wsl_note">
+                    В&nbsp;WSL2 локальный мост автоматически слушает подсеть виртуального адаптера <code>vEthernet&nbsp;(WSL)</code> (<code>172.16.0.0/12</code>) и&nbsp;никогда не&nbsp;публикует порты на&nbsp;<code>0.0.0.0</code>.
+                  </p>
+                </div>
+              </div>
+
+              <div class="tab-panel" role="tabpanel" aria-labelledby="tab-os-src" hidden="until-found">
+                <div class="terminal-plate">
+                  <p data-i18n-html="src_desc">
+                    Требуется только <strong>Go&nbsp;1.26+</strong> (<code>CGO_ENABLED=0</code>). Компилятор&nbsp;C и&nbsp;Node.js больше не&nbsp;нужны:
+                  </p>
+                  <div class="copyable">
+                    <pre tabindex="0"><code id="code-build-win">powershell -ExecutionPolicy Bypass -File .\build.ps1</code></pre>
+                    <span class="copy">
+                      <button type="button" class="copy-button" command="--copy" commandfor="code-build-win" aria-label="Скопировать команду сборки Windows">
+                        <svg class="icon-copy" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <rect x="9" y="9" width="13" height="13" rx="2"></rect>
+                          <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                        </svg>
+                        <svg class="icon-check" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d="M5 13l4 4L19 7"></path>
+                        </svg>
+                      </button>
+                      <span class="tip" role="status"></span>
+                    </span>
+                  </div>
+                  <div class="copyable">
+                    <pre tabindex="0"><code id="code-go-test">cd src &amp;&amp; PIXEL_TEST_LOCAL_SANDBOX=1 go test -v ./...</code></pre>
+                    <span class="copy">
+                      <button type="button" class="copy-button" command="--copy" commandfor="code-go-test" aria-label="Скопировать команду запуска Go тестов">
+                        <svg class="icon-copy" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <rect x="9" y="9" width="13" height="13" rx="2"></rect>
+                          <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                        </svg>
+                        <svg class="icon-check" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d="M5 13l4 4L19 7"></path>
+                        </svg>
+                      </button>
+                      <span class="tip" role="status"></span>
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Band 7a: 3 / 9 Changelog v4.2.3 Ledger -->
+    <section class="band band-changelog reveal-on-view" aria-labelledby="release-heading">
+      <div class="container grid-12">
+        <div class="col-3 section-rail">
+          <p class="rail-kicker mono">CHANGELOG · v4.2.3</p>
+          <h2 id="release-heading" data-i18n-html="release_title">Что нового в&nbsp;релизе v4.2.3</h2>
+          <a class="rail-link" href="https://github.com/keenfolk1-lgtm/antigravity-unlocker/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer" data-i18n="rel_cta">
+            Открыть полный Changelog
+          </a>
+        </div>
+
+        <div class="col-9 changelog-rows">
+          <div class="changelog-row">
+            <span class="changelog-idx mono">01</span>
+            <p data-i18n-html="rel_li1">Горячее обновление списка серверов (<code>RefreshManifest</code> + <code>watchManifestLoop</code>) каждые <span class="tabular">5&nbsp;минут</span> без&nbsp;перезапуска клиента и&nbsp;разрыва сессии.</p>
+          </div>
+          <div class="changelog-row">
+            <span class="changelog-idx mono">02</span>
+            <p data-i18n-html="rel_li2">Автоматический сброс удалённого региона обратно на&nbsp;<code>auto</code> и&nbsp;поддержка новых регионов <code>GB</code>, <code>CH</code>, <code>PL</code>.</p>
+          </div>
+          <div class="changelog-row">
+            <span class="changelog-idx mono">03</span>
+            <p data-i18n-html="rel_li3">Встроенный офлайн&#8209;манифест <code>embedded_nodes_v3.enc</code> обновлён до&nbsp;подписанной версии с&nbsp;<code>AT</code>, <code>NL</code> и&nbsp;<code>v5_transports</code>.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Band 7b: 5 / 7 Unboxed Hairline FAQ (#faq) -->
+    <section class="band band-faq reveal-on-view" id="faq" aria-labelledby="faq-heading">
+      <div class="container grid-12">
+        <div class="col-5 section-rail">
+          <p class="rail-kicker mono" data-i18n="faq_kicker">05 · ВОПРОСЫ</p>
+          <h2 id="faq-heading" data-i18n="faq_title">Частые вопросы</h2>
+          <p class="rail-sub" data-i18n-html="faq_sub">
+            Ответы про&nbsp;ключи, Zapret, Windows SmartScreen и&nbsp;проверку сборок.
+          </p>
+        </div>
+
+        <div class="col-7 faq-ledger">
+          <details open>
+            <summary data-i18n="faq_q1">Нужен ли ключ или подписка для работы?</summary>
+            <div class="faq-body">
+              <p data-i18n-html="faq_a1">Нет. Выдача новых платных ключей закрыта, а&nbsp;бесплатные серверы работают без&nbsp;ограничений по&nbsp;времени из&nbsp;коробки. Действующие PRO&#8209;ключи от&nbsp;v3.1.0 подхватываются автоматически или через <code>pixeltunnel activate</code>.</p>
+            </div>
+          </details>
+
+          <details>
+            <summary data-i18n="faq_q2">Конфликтует ли PixelTunnel с Zapret или GoodbyeDPI?</summary>
+            <div class="faq-body">
+              <p data-i18n-html="faq_a2">Нет. В&nbsp;режиме Smart PAC домены YouTube и&nbsp;Discord идут напрямую (<code>DIRECT</code>). При&nbsp;старте клиент проверяет наличие <code>winws.exe</code> или драйвера WinDivert и&nbsp;автоматически отключает собственную TLS&#8209;фрагментацию (<code>No&#8209;Split</code>).</p>
+            </div>
+          </details>
+
+          <details>
+            <summary data-i18n="faq_q3">Почему Windows Defender или SmartScreen предупреждают при первом запуске?</summary>
+            <div class="faq-body">
+              <p data-i18n-html="faq_a3">Бинарник не&nbsp;подписан коммерческим EV&#8209;сертификатом, поэтому SmartScreen показывает стандартное предупреждение для&nbsp;неизвестного <code>.exe</code>. Сверьте хэш файла с&nbsp;<code>SHA256SUMS.txt</code> из&nbsp;релиза или соберите бинарник из&nbsp;<code>src/</code>.</p>
+            </div>
+          </details>
+
+          <details>
+            <summary data-i18n="faq_q4">Как проверяется целостность серверов и открытого кода?</summary>
+            <div class="faq-body">
+              <p data-i18n-html="faq_a4">Весь код клиента открыт в&nbsp;<code>src/</code>, а&nbsp;релизные бинарники собираются чистым Go без&nbsp;внешних скриптов. Манифест узлов (<code>nodes_v3.enc</code>) проверяется встроенным ключом по&nbsp;подписи ECDSA&nbsp;P&#8209;256 и&nbsp;защите от&nbsp;отката версии.</p>
+            </div>
+          </details>
+
+          <details>
+            <summary data-i18n="faq_q5">Как поддержать бесплатные серверы проекта?</summary>
+            <div class="faq-body">
+              <p data-i18n-html="faq_a5">Вы можете поставить звёздочку репозиторию на&nbsp;GitHub или помочь с&nbsp;арендой зарубежных узлов на&nbsp;странице проекта.</p>
+              <div class="faq-action-row">
+                <a class="btn-secondary" href="https://ai.pixelstore.space/donate" target="_blank" rel="noopener noreferrer" data-i18n="faq_donate_btn">Перейти к донату (ai.pixelstore.space/donate)</a>
+              </div>
+            </div>
+          </details>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <img src="./avatar.png" alt="PixelTunnel" width="20" height="20" />
+        <span>PixelTunnel · Open-Source Antigravity Unlocker</span>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/keenfolk1-lgtm/antigravity-unlocker" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest" target="_blank" rel="noopener noreferrer" data-i18n="footer_releases">Релизы</a>
+        <a href="https://t.me/pixel_antigravity_fix" target="_blank" rel="noopener noreferrer">Telegram</a>
+        <a href="https://pixelstore.space/" target="_blank" rel="noopener noreferrer">pixelstore.space</a>
+        <a href="https://ai.pixelstore.space/donate" target="_blank" rel="noopener noreferrer" data-i18n="footer_donate">Донат</a>
+      </div>
+    </div>
+  </footer>
+
+  <dialog id="cmd-palette" class="instrument-dialog cmdk-dialog" aria-labelledby="cmdk-title">
+    <h2 id="cmdk-title" class="visually-hidden" data-i18n="cmdk_dialog_title">Палитра команд и проверка Smart PAC</h2>
+    <div class="cmdk-search-row">
+      <span class="cmdk-prompt mono" aria-hidden="true">&gt;</span>
+      <input id="cmdk-input" type="text" role="combobox" aria-expanded="true" aria-controls="cmdk-list" aria-autocomplete="list" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="Команда, раздел, ОС или домен для Smart PAC..." data-i18n-placeholder="cmdk_placeholder" />
+      <button type="button" class="dialog-close-btn" id="cmdk-close" aria-label="Закрыть палитру" data-i18n-aria="dialog_close_aria">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="18" y1="6" x2="6" y2="18"></line>
+          <line x1="6" y1="6" x2="18" y2="18"></line>
+        </svg>
+      </button>
+    </div>
+    <div class="cmdk-list" id="cmdk-list" role="listbox" aria-label="Результаты поиска" data-i18n-aria="cmdk_results_aria"></div>
+    <div class="cmdk-foot mono">
+      <span data-i18n="cmdk_foot_nav">↑↓ выбор · ↵ выполнить · ESC закрыть</span>
+      <span class="cmdk-foot-pac" data-i18n="cmdk_foot_pac">Любой домен → Smart PAC</span>
+    </div>
+  </dialog>
+
+  <dialog id="ui-lightbox" class="instrument-dialog lightbox-dialog" aria-labelledby="lightbox-title">
+    <div class="lightbox-head">
+      <div class="lightbox-title-wrap">
+        <span class="lightbox-kicker mono">WIN32 GDI · 1:1</span>
+        <h2 id="lightbox-title">Тёмная тема · Carbon #0A0A0A</h2>
+      </div>
+      <button type="button" class="dialog-close-btn" id="lightbox-close" aria-label="Закрыть просмотр" data-i18n-aria="dialog_close_aria">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="18" y1="6" x2="6" y2="18"></line>
+          <line x1="6" y1="6" x2="18" y2="18"></line>
+        </svg>
+      </button>
+    </div>
+    <div class="lightbox-stage">
+      <img id="lightbox-img" src="./ui.png" alt="PixelTunnel Win32 UI" />
+    </div>
+    <p class="lightbox-caption" id="lightbox-caption"></p>
+  </dialog>
+
+  <script src="./app.js" defer></script>
+</body>
+</html>

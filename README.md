@@ -1,46 +1,74 @@
 <p align="center">
-  <img src="docs/avatar.png" alt="PixelTunnel" width="68" />
+  <a href="https://keenfolk1-lgtm.github.io/antigravity-unlocker/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/banner-dark.svg" />
+      <source media="(prefers-color-scheme: light)" srcset="docs/banner-light.svg" />
+      <img src="docs/banner-dark.svg" alt="PixelTunnel v4.2 — Open-Source Unlocker для Antigravity IDE, Cursor и AI-сервисов" width="100%" />
+    </picture>
+  </a>
 </p>
-
-# PixelTunnel v4.2: open-source unlocker for Antigravity IDE, Cursor, Claude Code, and AI Studio
-
-[![Release](https://img.shields.io/github/v/release/keenfolk1-lgtm/antigravity-unlocker?label=release&color=2ea44f)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
-[![CI](https://github.com/keenfolk1-lgtm/antigravity-unlocker/actions/workflows/build.yml/badge.svg)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/actions/workflows/build.yml)
-[![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-blue)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
-[![Go](https://img.shields.io/badge/Go-1.26+-00ADD8)](src/go.mod)
-[![Website](https://img.shields.io/badge/site-pixelstore.space-111827)](https://pixelstore.space/)
-[![Telegram Channel](https://img.shields.io/badge/Telegram-@pixel__antigravity__fix-26A5E4)](https://t.me/pixel_antigravity_fix)
-
-[English version (README_EN.md)](README_EN.md)
-
-PixelTunnel отправляет через прокси только запросы к AI-инструментам, IDE и выбранным сайтам, оставляя российские сервисы и локальную сеть в прямом подключении. На Windows это один файл `PixelTunnel_v4.exe` (~12 МБ) на чистом Go с нативным интерфейсом Win32: без .NET, без Node.js и без WebView2. На macOS и Linux клиент работает как CLI-сервис с локальной веб-панелью.
-
-An open-source split-tunneling proxy and region unlocker for Windows, macOS, and Linux. It fixes `Your current account is not eligible`, `User location is not supported for the API use`, `HTTP 403`, and OAuth2 login failures in Google Antigravity IDE, Google AI Studio, Gemini CLI, Cursor, Claude Code, Codex CLI, Windsurf, ChatGPT, and Claude using a Go Chrome uTLS engine, adaptive PWP-5/Hydra-16 transport for 16KB DPI throttling, Zero-DNS Smart PAC, and an optional Wintun TUN mode.
-
-- Скачать готовый билд: [GitHub Releases (v4.2.3)](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest)
-- Telegram-канал с обновлениями и помощью: [t.me/pixel_antigravity_fix](https://t.me/pixel_antigravity_fix)
-- Статус проекта: [pixelstore.space](https://pixelstore.space/)
-- Поддержать бесплатные серверы: [ai.pixelstore.space/donate](https://ai.pixelstore.space/donate)
 
 <p align="center">
-  <img src="docs/ui.png" alt="PixelTunnel v4.2 в тёмной теме" width="760" />
-  <br />
-  <sub>Главное окно PixelTunnel v4.2 на Windows (нативный Win32 GDI + ClearType)</sub>
+  <a href="https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest"><img src="https://img.shields.io/github/v/release/keenfolk1-lgtm/antigravity-unlocker?label=release&color=047857&style=flat-square" alt="Release" /></a>
+  <a href="https://github.com/keenfolk1-lgtm/antigravity-unlocker/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/keenfolk1-lgtm/antigravity-unlocker/build.yml?label=CI&style=flat-square" alt="CI" /></a>
+  <a href="https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest"><img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-1D4ED8?style=flat-square" alt="Platforms" /></a>
+  <a href="src/go.mod"><img src="https://img.shields.io/badge/Go-1.26+-00ADD8?style=flat-square" alt="Go 1.26+" /></a>
+  <a href="https://keenfolk1-lgtm.github.io/antigravity-unlocker/"><img src="https://img.shields.io/badge/pages-antigravity--unlocker-141413?style=flat-square" alt="GitHub Pages" /></a>
+  <a href="https://pixelstore.space/"><img src="https://img.shields.io/badge/site-pixelstore.space-111827?style=flat-square" alt="Website" /></a>
+  <a href="https://t.me/pixel_antigravity_fix"><img src="https://img.shields.io/badge/Telegram-@pixel__antigravity__fix-26A5E4?style=flat-square" alt="Telegram Channel" /></a>
 </p>
 
-<table>
-  <tr>
-    <td align="center" width="50%"><img src="docs/ui-light.png" alt="PixelTunnel v4.2 в светлой теме" /><br /><sub>Светлая тема</sub></td>
-    <td align="center" width="50%"><img src="docs/ui-diag.png" alt="Диагностика PixelTunnel v4.2" /><br /><sub>Вкладка диагностики с проверкой сервисов</sub></td>
-  </tr>
-</table>
+<p align="center">
+  <a href="https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest"><strong>Скачать билд (v4.2.3)</strong></a>
+  &nbsp;&middot;&nbsp;
+  <a href="https://keenfolk1-lgtm.github.io/antigravity-unlocker/"><strong>Сайт проекта</strong></a>
+  &nbsp;&middot;&nbsp;
+  <a href="#быстрая-установка">Установка</a>
+  &nbsp;&middot;&nbsp;
+  <a href="#частые-вопросы">FAQ</a>
+  &nbsp;&middot;&nbsp;
+  <a href="README_EN.md">English (README_EN.md)</a>
+</p>
+
+---
+
+**PixelTunnel v4.2** — бесплатный open-source split-tunneling прокси и region unlocker для Windows, macOS и Linux. Он отправляет через туннель только запросы к AI-инструментам, IDE и выбранным сайтам, оставляя российские сервисы, банки и локальную сеть в прямом подключении (`DIRECT`).
+
+На Windows это один файл `PixelTunnel_v4.exe` (~12 МБ) на чистом Go с нативным интерфейсом Win32 GDI + ClearType: без .NET, без Node.js и без WebView2. На macOS и Linux клиент работает как CLI-сервис с локальной веб-панелью.
+
+> **Страница проекта с интерактивным инспектором маршрутов Smart PAC:** [keenfolk1-lgtm.github.io/antigravity-unlocker](https://keenfolk1-lgtm.github.io/antigravity-unlocker/)
+> **Поддержка и обновления:** [Telegram @pixel_antigravity_fix](https://t.me/pixel_antigravity_fix) · [Статус на pixelstore.space](https://pixelstore.space/) · [Поддержать бесплатные серверы](https://ai.pixelstore.space/donate)
+
+## Интерфейс
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/ui.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/ui-light.png" />
+    <img src="docs/ui.png" alt="Главное окно PixelTunnel v4.2 на Windows (нативный Win32 GDI + ClearType)" width="760" />
+  </picture>
+  <br />
+  <sub>Главное окно PixelTunnel v4.2 на Windows (автоматически адаптируется под тему GitHub)</sub>
+</p>
+
+<details>
+  <summary>Показать обе темы и экран Диагностики 3.0</summary>
+  <br />
+  <table>
+    <tr>
+      <td align="center" width="33%"><img src="docs/ui.png" alt="PixelTunnel v4.2 в тёмной теме" /><br /><sub>Тёмная тема (Carbon #0A0A0A)</sub></td>
+      <td align="center" width="33%"><img src="docs/ui-light.png" alt="PixelTunnel v4.2 в светлой теме" /><br /><sub>Светлая тема (Warm Paper #F7F7F5)</sub></td>
+      <td align="center" width="33%"><img src="docs/ui-diag.png" alt="Диагностика PixelTunnel v4.2" /><br /><sub>Диагностика 3.0 и AutoFix</sub></td>
+    </tr>
+  </table>
+</details>
 
 ## Быстрая установка
 
 ### Windows (x64)
 
 1. Скачайте `PixelTunnel_v4.exe` на странице [GitHub Releases](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest).
-2. Запустите файл и нажмите "Запустить туннель". Все основные AI-сервисы и IDE работают бесплатно без ключа.
+2. Запустите файл и нажмите **«Запустить туннель»**. Все основные AI-сервисы и IDE работают бесплатно без ключа.
 3. Если вы ранее активировали ключ в v3.1.0, программа подхватит его из старого профиля автоматически.
 
 ### macOS (Apple Silicon / Intel) и Linux (x64 / ARM64)
@@ -63,29 +91,36 @@ pixeltunnel activate <ключ>  # активирует старый PRO-клю�
 
 ## Какие ошибки и задачи решает
 
-- Ошибки региона в Google Antigravity 2.0 / IDE, Google AI Studio и Gemini CLI (`Your current account is not eligible`, `User location is not supported for the API use`, `HTTP 403`, зависания OAuth2-входа и сбои MCP-серверов).
-- Доступ к Cursor, Claude Code, Codex CLI, Windsurf, ChatGPT, Claude, Copilot, Perplexity, Midjourney, Suno и ElevenLabs без перевода всего системного трафика через зарубежный IP.
-- Работа Telegram Desktop через встроенный локальный SOCKS5-прокси `127.0.0.1:17891` с кнопкой быстрой настройки, а также доступ к Spotify, X, Instagram, LinkedIn и Canva.
-- Зависания Cloudflare на провайдерах с 16 КБ блокировкой ТСПУ: движок PWP-5 сам переключается между `Phantom-TLS` и `Hydra-16` с разбивкой запросов на мелкие кадры.
-- Совместимость с `Zapret` (`winws.exe`) и `GoodbyeDPI`: домены YouTube и Discord идут напрямую (`DIRECT`), а при обнаружении WinDivert клиент отключает повторное дробление TLS.
+- **Ошибки региона в Google Antigravity 2.0 / IDE, Google AI Studio и Gemini CLI:** `Your current account is not eligible`, `User location is not supported for the API use`, `HTTP 403`, зависания OAuth2-входа и сбои MCP-серверов.
+- **IDE, веб-сервисы и терминальные агенты:** Cursor, Claude Code, Codex CLI, Windsurf, ChatGPT, Claude, Copilot, Perplexity, Midjourney, Suno и ElevenLabs без перевода всего системного трафика через зарубежный IP.
+- **Telegram Desktop и соцсети:** встроенный локальный SOCKS5-прокси `127.0.0.1:17891` с кнопкой быстрой настройки, а также доступ к Spotify, X, Instagram, LinkedIn и Canva.
+- **Борьба с 16 КБ блокировкой ТСПУ на Cloudflare:** адаптивный движок PWP-5 автоматически переключается между `Phantom-TLS` (Chrome uTLS) и `Hydra-16` с разбивкой запросов на мелкие кадры.
+- **Совместимость с `Zapret` (`winws.exe`) и `GoodbyeDPI`:** домены YouTube и Discord идут напрямую (`DIRECT`), а при обнаружении WinDivert клиент отключает повторное дробление TLS (`No-Split`).
 
-## Режимы работы
+## Режимы работы и маршрутизация
 
-![Схема маршрутизации PixelTunnel](docs/architecture.png)
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/architecture-light.svg" />
+    <img src="docs/architecture-dark.svg" alt="Схема маршрутизации PixelTunnel v4.2" width="100%" />
+  </picture>
+</p>
 
-По умолчанию включён точечный режим (Smart PAC): система получает локальный PAC-скрипт с `http://127.0.0.1:17890/proxy.pac` без локальных DNS-запросов (`dnsResolve`). Через туннель идут только AI-сервисы, IDE, Telegram и добавленные вами домены, а банки, госсайты, домены `.ru`/`.рф`/`.su`/`.by` и адреса `192.168.0.0/16` открываются напрямую. Дополнительно при старте на Windows синхронизируется переменная `AG_LS_PROXY` для `language_server` в Antigravity IDE, чтобы запущенную IDE не приходилось перезапускать.
-
-Если нужно проксировать весь компьютер или программы, которые игнорируют системный PAC (игры, консольные утилиты, дочерние процессы), можно переключиться на режим "Весь ПК (TUN)" на базе встроенного драйвера Wintun (IPv4 TCP и DNS, с сохранением прямых маршрутов для локальных подсетей).
+| Режим | Платформы | Область действия | Ключевые особенности |
+| --- | --- | --- | --- |
+| **Точечный (Smart PAC)** *(по умолчанию)* | Windows, macOS, Linux | AI-сервисы, IDE, Telegram, свои домены | Zero-DNS PAC на `127.0.0.1:17890/proxy.pac` (без `dnsResolve`), авто-синхронизация `AG_LS_PROXY` для открытой Antigravity IDE, `.ru`/`.рф`/`.su`/`.by` и `192.168.0.0/16` идут напрямую |
+| **Весь ПК (Wintun TUN)** | Windows 10/11 | Весь трафик IPv4 TCP/DNS (кроме РФ/LAN) | Для утилит и дочерних процессов, игнорирующих системный PAC; 4-шаговое самовосстановление драйвера Wintun при сбоях инициализации |
+| **CLI + Веб-панель + WSL2** | macOS, Linux, WSL2 | Терминал и локальная подсеть WSL2 | `eval "$(pixeltunnel env)"` на Unix; на Windows мост для WSL2 автоматически слушает `vEthernet (WSL)` (`172.16.0.0/12`), не открывая порты на `0.0.0.0` |
 
 ## Что изменилось в v4.2
 
-- Нативный интерфейс Windows на чистом Go и Win32 GDI заменил Wails v2 и React 19: размер бинарника снизился с 16.3 МБ до ~12 МБ, исчезла зависимость от WebView2 и Node.js при сборке.
-- Исправлен шрифт заголовков и подписей на Windows (ClearType + `Segoe UI Semibold`), убраны лишние фильтры в диагностике и ручные переключатели DPI с главного экрана.
-- Добавлено автоматическое самовосстановление драйвера Wintun на Windows 10 и Windows 11 (удаление зависшего адаптера, сброс состояния сервиса и пересоздание интерфейса при ошибке инициализации).
-- Исправлена видимость иконки в системном трее Windows 11: убран конфликтующий `NIF_GUID`, добавлен обработчик перезапуска `explorer.exe` (`TaskbarCreated`) и автоматическое закрепление значка при первом запуске.
-- Почищена кросс-платформенная сборка ядра Go (`os_linux.go`, `os_darwin.go`) и убраны устаревшие проверки Node.js из `build.ps1` и [GitHub Actions](.github/workflows/build.yml).
+- **Горячее обновление манифеста (v4.2.3):** фоновый `watchManifestLoop` проверяет локальный кэш каждые `15 с` и удалённый подписанный манифест каждые `5 мин`. Новые серверы и регионы (`GB`, `CH`, `PL`) появляются без перезапуска и без обрыва соединения, а выведенные узлы корректно сбрасываются обратно на `auto`.
+- **Чистый Go + Win32 GDI (v4.2.0):** нативный интерфейс заменил Wails v2 и React 19 — размер бинарника снизился с 16.3 МБ до ~12 МБ, исчезла зависимость от WebView2 и Node.js при сборке.
+- **Чёткая типографика и трей Windows 11:** рендеринг переведён на ClearType + `Segoe UI Semibold`, убран конфликтующий `NIF_GUID` трея, добавлен перехват `TaskbarCreated` и авто-закрепление значка.
+- **Умная диагностика и стабильность `Hydra-16` (v4.2.1–v4.2.2):** 2-probe Ping + `lastRx` watchdog, матрица X-Ray (`CF_ONLY_16KB` vs `FOREIGN_ASN_16KB`), 4-шаговое самовосстановление драйвера Wintun и кнопка «Починить автоматически».
 
-[Полная история версий (v2.1.3 - v4.2.3)](CHANGELOG.md)
+[Полная история версий (v2.1.3 — v4.2.3)](CHANGELOG.md)
 
 ## Частые вопросы
 
