@@ -44,8 +44,8 @@ func sha256HexBytes(b []byte) string {
 }
 
 func TestCompareSemver(t *testing.T) {
-	if AppVersion != "v4.2.6" {
-		t.Fatalf("AppVersion = %q, want v4.2.6", AppVersion)
+	if AppVersion != "v4.2.7" {
+		t.Fatalf("AppVersion = %q, want v4.2.7", AppVersion)
 	}
 
 	cases := []struct {
@@ -54,8 +54,8 @@ func TestCompareSemver(t *testing.T) {
 	}{
 		{"v4.2.5", "4.2.5", 0},
 		{"V4.2.5", "v4.2.5", 0},
-		{"4.2.6", "v4.2.5", 1},
-		{"v4.2.5", "4.2.6", -1},
+		{"4.2.7", "v4.2.6", 1},
+		{"v4.2.6", "4.2.7", -1},
 		{"v4.10.0", "v4.2.9", 1},
 		{"v4.2", "v4.2.0", 0},
 		{"v5.0.0", "v4.99.99", 1},

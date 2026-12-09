@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"pixeltunnel-v4/internal/config"
+	"pixeltunnel-v4/internal/core"
 	"pixeltunnel-v4/internal/diag"
 	"pixeltunnel-v4/internal/engine"
 )
@@ -459,18 +460,18 @@ func (c *Controller) TrayTooltip() string {
 	case "connected":
 		if c.status.TUNActive {
 			if c.status.RTTMs > 0 {
-				return fmt.Sprintf("PixelTunnel v4.2 — TUN (%d мс)%s", c.status.RTTMs, suffix)
+				return fmt.Sprintf("PixelTunnel %s — TUN (%d мс)%s", core.AppVersion, c.status.RTTMs, suffix)
 			}
-			return "PixelTunnel v4.2 — Подключено (TUN)" + suffix
+			return fmt.Sprintf("PixelTunnel %s — Подключено (TUN)%s", core.AppVersion, suffix)
 		}
 		if c.status.RTTMs > 0 {
-			return fmt.Sprintf("PixelTunnel v4.2 — Подключено (%d мс)%s", c.status.RTTMs, suffix)
+			return fmt.Sprintf("PixelTunnel %s — Подключено (%d мс)%s", core.AppVersion, c.status.RTTMs, suffix)
 		}
-		return "PixelTunnel v4.2 — Подключено" + suffix
+		return fmt.Sprintf("PixelTunnel %s — Подключено%s", core.AppVersion, suffix)
 	case "connecting":
-		return "PixelTunnel v4.2 — Подключение…"
+		return fmt.Sprintf("PixelTunnel %s — Подключение…", core.AppVersion)
 	default:
-		return "PixelTunnel v4.2 — Отключено"
+		return fmt.Sprintf("PixelTunnel %s — Отключено", core.AppVersion)
 	}
 }
 
@@ -1824,9 +1825,9 @@ func (c *Controller) renderHomePanel(
 	DrawV4Logo(canvas, px(pad), px(12), px(28), st.State, dark)
 	addText("PixelTunnel", rectF{pad + 36, 14, 90, 24}, th.Ink, fontBrand, alignLeft, true)
 
-	verRect := rectF{pad + 128, 16, 38, 20}
+	verRect := rectF{pad + 128, 16, 48, 20}
 	canvas.DrawCard(px(verRect.X), px(verRect.Y), px(verRect.W), px(verRect.H), px(6), px(1), th.Well, th.BorderStrong)
-	addText("v4.2", verRect, th.Muted, fontBadge, alignCenter, true)
+	addText(core.AppVersion, verRect, th.Muted, fontBadge, alignCenter, true)
 
 	canvas.DrawLineAA(px(pad), px(52), px(float64(BaseWindowWidth)-pad), px(52), px(1), th.Border)
 	c.renderWindowControls(canvas, th, s, hoverID, diagRep, true, true, addText, addHit)

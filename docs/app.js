@@ -102,10 +102,10 @@
       wsl_desc: 'Задайте переменные окружения в&nbsp;PowerShell для&nbsp;Claude Code, Codex CLI или Gemini CLI, либо используйте <code>eval "$(pixeltunnel env)"</code> на&nbsp;Linux/macOS и&nbsp;WSL2:',
       wsl_note: 'В&nbsp;WSL2 локальный мост автоматически слушает подсеть виртуального адаптера <code>vEthernet&nbsp;(WSL)</code> (<code>172.16.0.0/12</code>) и&nbsp;никогда не&nbsp;публикует порты на&nbsp;<code>0.0.0.0</code>.',
       src_desc: 'Требуется только <strong>Go&nbsp;1.26+</strong> (<code>CGO_ENABLED=0</code>). Компилятор&nbsp;C и&nbsp;Node.js больше не&nbsp;нужны:',
-      release_title: 'Что нового в&nbsp;релизе v4.2.6',
-      rel_li1: 'Сетка стран выхода расширена под&nbsp;4+ регионов (<code>AUTO</code>, <code>NL</code>, <code>AT</code>, <code>SE</code>, <code>FI</code>); в&nbsp;PWP&#8209;5 устранены ложные 5&#8209;секундные обрывы на&nbsp;джиттере и&nbsp;закрытие последней живой сессии.',
-      rel_li2: 'Добавлены <code>AckStallAge</code>&#8209;фильтр при загрузке, 36&nbsp;КБ&#8209;гейт MBB <code>PWP5&#8209;Mux</code>, скользящие <code>60/90&nbsp;с</code> таймауты plain&#8209;HTTP и&nbsp;живой подхват более быстрых новых серверов (<code>ReevaluateManifestUpdate</code>).',
-      rel_li3: 'Обновлён встроенный манифест <code>embedded_nodes_v3.enc</code> до&nbsp;<code>v179606020</code> (<code>4.2.6</code>), а&nbsp;опубликованный <code>manifest/nodes_v3.enc</code> — до&nbsp;<code>v179606021</code> (<code>NL</code>, <code>AT</code>, <code>SE</code>, <code>FI</code>).',
+      release_title: 'Что нового в&nbsp;релизе v4.2.7',
+      rel_li1: 'Бейдж версии в&nbsp;шапке окна и&nbsp;подсказка в&nbsp;системном трее теперь динамически отображают полную версию <code>core.AppVersion</code> (<code>v4.2.7</code>) вместо фиксированной <code>v4.2</code>.',
+      rel_li2: 'Сохранены все улучшения стабильности v4.2.6: многорядная сетка стран, анти&#8209;обрыв PWP&#8209;5 на&nbsp;джиттере, 36&nbsp;КБ&#8209;гейт MBB и&nbsp;живой подхват новых серверов.',
+      rel_li3: 'Обновлён встроенный манифест <code>embedded_nodes_v3.enc</code> до&nbsp;<code>v179606023</code> (<code>4.2.7</code>), а&nbsp;опубликованный <code>manifest/nodes_v3.enc</code> — до&nbsp;<code>v179606024</code> (<code>NL</code>, <code>AT</code>, <code>FI</code>).',
       rel_cta: 'Открыть полный Changelog',
       faq_kicker: '05 · ВОПРОСЫ',
       faq_title: 'Частые вопросы',
@@ -262,10 +262,10 @@
       wsl_desc: 'Export proxy environment variables in PowerShell for Claude Code, Codex CLI, or Gemini CLI, or run <code>eval "$(pixeltunnel env)"</code> on Linux/macOS and WSL2:',
       wsl_note: 'On WSL2, the bridge listens only on the <code>vEthernet (WSL)</code> subnet (<code>172.16.0.0/12</code>) and never binds publicly to <code>0.0.0.0</code>.',
       src_desc: 'Requires only <strong>Go 1.26+</strong> (<code>CGO_ENABLED=0</code>). No C compiler or Node.js needed:',
-      release_title: 'What changed in v4.2.6',
-      rel_li1: 'Expanded Exit Country chip grid for 4+ regions (<code>AUTO</code>, <code>NL</code>, <code>AT</code>, <code>SE</code>, <code>FI</code>); eliminated false 5s PWP-5 jitter drops and preserved the last surviving live session.',
-      rel_li2: 'Added upload <code>AckStallAge</code> guard, 36 KB MBB <code>PWP5-Mux</code> gating, <code>60/90s</code> sliding plain-HTTP idle deadlines, and live adoption of faster new servers (<code>ReevaluateManifestUpdate</code>).',
-      rel_li3: 'Updated embedded offline manifest <code>embedded_nodes_v3.enc</code> to <code>v179606020</code> (<code>4.2.6</code>) and published <code>manifest/nodes_v3.enc</code> to <code>v179606021</code> (<code>NL</code>, <code>AT</code>, <code>SE</code>, <code>FI</code>).',
+      release_title: 'What changed in v4.2.7',
+      rel_li1: 'Header version badge and system tray tooltip now dynamically display full <code>core.AppVersion</code> (<code>v4.2.7</code>) instead of the hardcoded <code>v4.2</code> label.',
+      rel_li2: 'Includes all v4.2.6 stability upgrades: multi-row region grid, anti-drop PWP-5 jitter tolerance, 36 KB MBB gating, and live server adoption.',
+      rel_li3: 'Updated embedded offline manifest <code>embedded_nodes_v3.enc</code> to <code>v179606023</code> (<code>4.2.7</code>) and published <code>manifest/nodes_v3.enc</code> to <code>v179606024</code> (<code>NL</code>, <code>AT</code>, <code>FI</code>).',
       rel_cta: 'Read full Changelog',
       faq_kicker: '05 · FAQ',
       faq_title: 'Frequently asked questions',
@@ -1794,7 +1794,7 @@
         }
       }
     } catch (_) {
-      // Offline / rate-limited fallback silently keeps static v4.2.6 values
+      // Offline / rate-limited fallback silently keeps static v4.2.7 values
     } finally {
       window.clearTimeout(timer);
     }

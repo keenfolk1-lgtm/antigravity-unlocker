@@ -839,7 +839,7 @@ func testUpdateManifestDoc(ver, sha string) *core.ManifestDocument {
 
 func TestManagerAutoUpdateGuardsAndDeduplication(t *testing.T) {
 	sha := strings.Repeat("a", 64)
-	doc := testUpdateManifestDoc("4.2.7", sha)
+	doc := testUpdateManifestDoc("4.2.8", sha)
 
 	t.Run("nil quit hook skips automatic update", func(t *testing.T) {
 		t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "")
@@ -855,7 +855,7 @@ func TestManagerAutoUpdateGuardsAndDeduplication(t *testing.T) {
 		if dlCalls.Load() != 0 {
 			t.Fatalf("expected nil quit hook to skip automatic update, got %d calls", dlCalls.Load())
 		}
-		if st := mgr.Status(); st.UpdateAvailableVersion != "v4.2.7" || st.UpdateState != "" {
+		if st := mgr.Status(); st.UpdateAvailableVersion != "v4.2.8" || st.UpdateState != "" {
 			t.Fatalf("unexpected status with nil quit hook: %+v", st)
 		}
 	})
@@ -903,7 +903,7 @@ func TestManagerSelfUpdateLifecycleTransitionsAndLaunch(t *testing.T) {
 	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "")
 
 	sha := strings.Repeat("b", 64)
-	doc := testUpdateManifestDoc("4.2.7", sha)
+	doc := testUpdateManifestDoc("4.2.8", sha)
 
 	var (
 		mu           sync.Mutex
@@ -992,7 +992,7 @@ func TestManagerSelfUpdateFailureAndManualRetry(t *testing.T) {
 	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "")
 
 	sha := strings.Repeat("c", 64)
-	doc := testUpdateManifestDoc("4.2.7", sha)
+	doc := testUpdateManifestDoc("4.2.8", sha)
 
 	var (
 		dlAttempts atomic.Int32

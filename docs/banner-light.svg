@@ -10,7 +10,7 @@
 
   <text x="48" y="114" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="48" font-weight="700" letter-spacing="-0.8" fill="#141413">PixelTunnel</text>
   <rect x="318" y="80" width="78" height="32" fill="#EFEFEC" stroke="#C4C4BC" />
-  <text x="357" y="101" text-anchor="middle" font-family="'JetBrains Mono', 'Cascadia Mono', Consolas, monospace" font-size="14" font-weight="600" fill="#141413">v4.2.6</text>
+  <text x="357" y="101" text-anchor="middle" font-family="'JetBrains Mono', 'Cascadia Mono', Consolas, monospace" font-size="14" font-weight="600" fill="#141413">v4.2.7</text>
 
   <text x="48" y="152" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="18.5" font-weight="500" fill="#575753">Точечный прокси и region unlocker для Antigravity IDE,</text>
   <text x="48" y="178" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="18.5" font-weight="500" fill="#575753">Cursor, Claude Code, Gemini CLI, AI Studio и Telegram</text>
