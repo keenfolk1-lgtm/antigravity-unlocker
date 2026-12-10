@@ -99,11 +99,15 @@ func reportHealthyForSymptom(rep CausalReport, symptom string) bool {
 	if hasRootCause(rep, "CAUSE_TSPU_16KB") {
 		return false
 	}
+	sym := strings.ToLower(strings.TrimSpace(symptom))
+	if hasRootCause(rep, "CAUSE_IDE_LAUNCHED_BEFORE_TUNNEL") && (sym == "" || sym == "full" || sym == "antigravity") {
+		return false
+	}
 	// Non-auto-fixable advisory warnings must not mask a healthy working tunnel.
 	if len(rep.Services) > 0 && allServicesOK(rep.Services) && hasOnlyAdvisoryWarnings(rep) {
 		return true
 	}
-	switch strings.ToLower(strings.TrimSpace(symptom)) {
+	switch sym {
 	case "ai":
 		if len(rep.Services) == 0 {
 			return false
@@ -198,6 +202,13 @@ func RunAutoFixPlaybook(ctx context.Context, symptom string, ops AutoFixOps, onS
 	updateMatrix(rep)
 	if reportHealthyForSymptom(rep, sym) {
 		outcome.Fixed = true
+		outcome.FinalReport = rep
+		return outcome
+	}
+	// If all probed tunnel services are healthy and only manual/IDE-relaunch warnings remain
+	// (e.g. CAUSE_IDE_LAUNCHED_BEFORE_TUNNEL on "antigravity"/"full"), do not churn profiles/regions.
+	if len(rep.Services) > 0 && allServicesOK(rep.Services) && hasOnlyAdvisoryWarnings(rep) {
+		outcome.Fixed = false
 		outcome.FinalReport = rep
 		return outcome
 	}

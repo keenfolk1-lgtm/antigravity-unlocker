@@ -450,14 +450,15 @@ func EvaluateCausality(s SignalSnapshot) CausalReport {
 	if s.AGEnvMissing {
 		addCause("CAUSE_AG_ENV_MISSING", "warn",
 			"Antigravity IDE не привязан к локальному прокси (AG_LS_PROXY)",
-			"Переменная AG_LS_PROXY не указывает на порт v4. Нажмите «Починить» и перезапустите IDE.",
+			"Переменная AG_LS_PROXY не указывает на порт v4. Нажмите «Рестарт IDE» для записи прокси и перезапуска Antigravity.",
 			&AdviceCard{
 				ID:          "restart_ag_proxy",
 				Severity:    "warn",
-				Title:       "Записать AG_LS_PROXY и перезапустить IDE",
-				Detail:      "После починки закройте и откройте Antigravity, чтобы подхватить прокси.",
-				ButtonLabel: "Починить",
-				Action:      "autofix",
+				Title:       "Привязать AG_LS_PROXY и перезапустить IDE",
+				Detail:      "Перезапустит Antigravity с --disable-quic, HTTPS_PROXY/AG_LS_PROXY и обновит language_server.exe.",
+				ButtonLabel: "Рестарт IDE",
+				Action:      "restart_ide",
+				External:    false,
 			})
 	}
 	if shouldFlagIDELeak(s) {
@@ -467,13 +468,15 @@ func EvaluateCausality(s SignalSnapshot) CausalReport {
 		}
 		addCause("CAUSE_IDE_LAUNCHED_BEFORE_TUNNEL", "warn",
 			fmt.Sprintf("%s открыт в обход прокси (%d сок.)", procLbl, s.IDELeakedCount),
-			"IDE запущена до включения туннеля и шлёт запросы напрямую с РФ IP. Закройте и откройте IDE заново.",
+			"IDE запущена до включения туннеля и шлёт запросы напрямую с РФ IP. Нажмите «Рестарт IDE», чтобы перезапустить Antigravity в туннеле.",
 			&AdviceCard{
-				ID:       "restart_ide_notice",
-				Severity: "warn",
-				Title:    fmt.Sprintf("Перезапустите %s вручную", procLbl),
-				Detail:   "Мы никогда не убиваем процессы IDE сами — просто закройте окно и откройте снова.",
-				External: true,
+				ID:          "restart_ide_in_tunnel",
+				Severity:    "warn",
+				Title:       fmt.Sprintf("Перезапустить %s в туннеле", procLbl),
+				Detail:      "Перезапустит Antigravity с --disable-quic, HTTPS_PROXY/AG_LS_PROXY и обновит language_server.exe.",
+				ButtonLabel: "Рестарт IDE",
+				Action:      "restart_ide",
+				External:    false,
 			})
 	}
 	if s.AIGeoBlocked {
@@ -662,15 +665,36 @@ func EvaluateCausality(s SignalSnapshot) CausalReport {
 	if s.IneligibleTiers > 0 {
 		addCause("CAUSE_INELIGIBLE_TIERS", "warn",
 			fmt.Sprintf("В логе Antigravity замечен ineligible_tiers (%d)", s.IneligibleTiers),
-			"Google/IDE зафиксировали неподдерживаемый регион или QUIC-сессию. Закрепите страну (NL/AT) и войдите через чистое окно без QUIC.",
+			"Google/IDE зафиксировали неподдерживаемый регион или неподпатченный language_server.exe. Перезапустите IDE в туннеле или войдите через чистое окно.",
 			&AdviceCard{
+				ID:          "restart_ide_tiers",
+				Severity:    "warn",
+				Title:       "Перезапустить Antigravity в туннеле",
+				Detail:      "Обновит language_server.exe и перезапустит Antigravity с --disable-quic и HTTPS_PROXY/AG_LS_PROXY.",
+				ButtonLabel: "Рестарт IDE",
+				Action:      "restart_ide",
+				External:    false,
+			})
+		if len(rep.Actions) < 4 {
+			cleanCard := AdviceCard{
 				ID:          "clean_oauth",
 				Severity:    "warn",
 				Title:       "Войти через чистое окно (--disable-quic)",
 				Detail:      "Откроет изолированный профиль браузера без UDP/QUIC утечек.",
 				ButtonLabel: "Чистый вход",
 				Action:      "open_clean_oauth",
-			})
+			}
+			dup := false
+			for _, ex := range rep.Actions {
+				if ex.ID == cleanCard.ID {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				rep.Actions = append(rep.Actions, cleanCard)
+			}
+		}
 	}
 	if s.TelegramSOCKSChecked && !s.TelegramSOCKSOK && !isDisconnected {
 		addCause("CAUSE_TELEGRAM_SOCKS", "warn",

@@ -761,7 +761,8 @@ func probeTelegramSOCKS5(ctx context.Context, socksPort int, timeout time.Durati
 	return time.Since(start).Milliseconds(), nil
 }
 
-// scanAntigravityLogsForIneligibleTiers performs a read-only tail scan (max 64KB of the newest log)
+// scanAntigravityLogsForIneligibleTiers performs a read-only tail scan (max 64KB per recent log)
+// across both top-level *.log files (Antigravity 2.0) and nested session subdirectories (legacy),
 // returning ONLY an integer count of ineligible_tiers / geo-tier errors (never storing raw log lines).
 func scanAntigravityLogsForIneligibleTiers() int {
 	if runtime.GOOS != "windows" {
@@ -772,40 +773,94 @@ func scanAntigravityLogsForIneligibleTiers() int {
 		return 0
 	}
 	logsDir := filepath.Join(appData, "Antigravity", "logs")
+	return scanAntigravityLogsDirForIneligibleTiers(logsDir, time.Now())
+}
+
+type agLogCandidate struct {
+	path     string
+	modTime  time.Time
+	priority bool
+}
+
+func scanAntigravityLogsDirForIneligibleTiers(logsDir string, now time.Time) int {
 	entries, err := os.ReadDir(logsDir)
 	if err != nil || len(entries) == 0 {
 		return 0
 	}
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].Name() > entries[j].Name()
-	})
-	var newestPath string
-	var newestMod time.Time
-	for i := 0; i < len(entries) && i < 3; i++ {
-		if !entries[i].IsDir() {
+
+	var candidates []agLogCandidate
+	var subdirs []os.DirEntry
+
+	for _, ent := range entries {
+		if ent.IsDir() {
+			subdirs = append(subdirs, ent)
 			continue
 		}
-		sub := filepath.Join(logsDir, entries[i].Name())
+		nameLow := strings.ToLower(ent.Name())
+		if !strings.HasSuffix(nameLow, ".log") {
+			continue
+		}
+		info, iErr := ent.Info()
+		if iErr != nil || info.Size() <= 0 || now.Sub(info.ModTime()) > 24*time.Hour {
+			continue
+		}
+		candidates = append(candidates, agLogCandidate{
+			path:     filepath.Join(logsDir, ent.Name()),
+			modTime:  info.ModTime(),
+			priority: strings.Contains(nameLow, "language_server") || strings.Contains(nameLow, "antigravity"),
+		})
+	}
+
+	sort.Slice(subdirs, func(i, j int) bool {
+		return subdirs[i].Name() > subdirs[j].Name()
+	})
+	for i := 0; i < len(subdirs) && i < 3; i++ {
+		sub := filepath.Join(logsDir, subdirs[i].Name())
 		_ = filepath.WalkDir(sub, func(p string, d os.DirEntry, werr error) error {
 			if werr != nil || d.IsDir() {
 				return nil
 			}
-			if strings.HasSuffix(strings.ToLower(d.Name()), ".log") {
-				if info, serr := d.Info(); serr == nil && info.ModTime().After(newestMod) {
-					newestMod = info.ModTime()
-					newestPath = p
-				}
+			nameLow := strings.ToLower(d.Name())
+			if !strings.HasSuffix(nameLow, ".log") {
+				return nil
 			}
+			info, serr := d.Info()
+			if serr != nil || info.Size() <= 0 || now.Sub(info.ModTime()) > 24*time.Hour {
+				return nil
+			}
+			candidates = append(candidates, agLogCandidate{
+				path:     p,
+				modTime:  info.ModTime(),
+				priority: strings.Contains(nameLow, "language_server") || strings.Contains(nameLow, "antigravity"),
+			})
 			return nil
 		})
-		if newestPath != "" {
-			break
-		}
 	}
-	if newestPath == "" || time.Since(newestMod) > 24*time.Hour {
+
+	if len(candidates) == 0 {
 		return 0
 	}
-	f, err := os.Open(newestPath)
+
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].priority != candidates[j].priority {
+			return candidates[i].priority
+		}
+		return candidates[i].modTime.After(candidates[j].modTime)
+	})
+
+	const (
+		maxFiles = 5
+		maxTail  = 64 * 1024
+	)
+	total := 0
+	for i := 0; i < len(candidates) && i < maxFiles; i++ {
+		total += countIneligibleTiersInLogTail(candidates[i].path, maxTail)
+	}
+	return total
+}
+
+func countIneligibleTiersInLogTail(path string, maxTail int64) int {
+	f, err := os.Open(path)
 	if err != nil {
 		return 0
 	}
@@ -814,7 +869,6 @@ func scanAntigravityLogsForIneligibleTiers() int {
 	if err != nil || info.Size() <= 0 {
 		return 0
 	}
-	const maxTail = 64 * 1024
 	offset := int64(0)
 	if info.Size() > maxTail {
 		offset = info.Size() - maxTail
@@ -828,9 +882,8 @@ func scanAntigravityLogsForIneligibleTiers() int {
 	}
 	low := strings.ToLower(string(buf))
 	cnt := strings.Count(low, "ineligible_tiers")
-	if cnt == 0 {
-		cnt = strings.Count(low, "ineligible tier")
-	}
+	cnt += strings.Count(low, "ineligibletiers")
+	cnt += strings.Count(low, "ineligible tier")
 	return cnt
 }
 

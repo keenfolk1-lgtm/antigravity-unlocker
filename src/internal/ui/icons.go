@@ -299,6 +299,17 @@ func DrawIcon(c *Canvas, name string, x, y, size float64, col Color) {
 		c.DrawLineAA(cx-size*0.24, cy+size*0.24, cx+size*0.24, cy-size*0.24, sw, col)
 		c.DrawLineAA(cx-size*0.04, cy-size*0.24, cx+size*0.24, cy-size*0.24, sw, col)
 		c.DrawLineAA(cx+size*0.24, cy-size*0.24, cx+size*0.24, cy+size*0.04, sw, col)
+
+	case "refresh":
+		r := size * 0.34
+		// Open circular arrow clockwise from ~4:30 (130 deg) around to ~1:45 (50 deg)
+		c.DrawCircleArcAA(cx, cy, r, sw, 130, 50, col)
+		// Clockwise arrowhead at 50 deg (upper-right tip)
+		rad := 50.0 * math.Pi / 180.0
+		ax := cx + math.Sin(rad)*r
+		ay := cy - math.Cos(rad)*r
+		c.DrawLineAA(ax, ay, ax-size*0.22, ay-size*0.01, sw, col)
+		c.DrawLineAA(ax, ay, ax-size*0.01, ay-size*0.22, sw, col)
 	}
 }
 

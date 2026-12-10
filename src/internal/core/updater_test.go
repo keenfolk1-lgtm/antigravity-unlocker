@@ -44,8 +44,8 @@ func sha256HexBytes(b []byte) string {
 }
 
 func TestCompareSemver(t *testing.T) {
-	if AppVersion != "v4.2.7" {
-		t.Fatalf("AppVersion = %q, want v4.2.7", AppVersion)
+	if AppVersion != "v4.2.8" {
+		t.Fatalf("AppVersion = %q, want v4.2.8", AppVersion)
 	}
 
 	cases := []struct {
@@ -541,8 +541,8 @@ func TestLaunchReplacementCommandSpec(t *testing.T) {
 	}
 
 	exePath := filepath.Join(t.TempDir(), "PixelTunnel_v4.exe")
-	cmd := buildReplacementExecCommand(exePath, []string{"--connect", "--mode", "tun", "--replace", "", "--region", "NL"})
-	wantArgs := []string{exePath, "--replace", "--connect", "--mode", "tun", "--region", "NL"}
+	cmd := buildReplacementExecCommand(exePath, []string{"--connect", "--tray", "--mode", "tun", "--replace", "--connect", "--tray", "", "--region", "NL"})
+	wantArgs := []string{exePath, "--replace", "--connect", "--tray", "--mode", "tun", "--region", "NL"}
 	if !reflect.DeepEqual(cmd.Args, wantArgs) {
 		t.Fatalf("cmd.Args = %v, want %v", cmd.Args, wantArgs)
 	}

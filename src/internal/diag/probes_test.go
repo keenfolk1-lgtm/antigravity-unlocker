@@ -3,6 +3,8 @@ package diag
 import (
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -143,6 +145,64 @@ func TestRunProbesAndCausalityHonestTUNL3(t *testing.T) {
 		}
 		if !strings.Contains(rep.PlainReport, "TUN: active=true | adapter=PixelTunnel v4 | os_up=true | elevated=true | direct_ip=sandbox") {
 			t.Fatalf("unexpected PlainReport:\n%s", rep.PlainReport)
+		}
+	})
+}
+
+func TestScanAntigravityLogsDirForIneligibleTiers(t *testing.T) {
+	now := time.Now()
+
+	t.Run("Antigravity 2.0 top-level language_server.log alongside newer main.log", func(t *testing.T) {
+		logsDir := t.TempDir()
+		lsLog := filepath.Join(logsDir, "language_server.log")
+		mainLog := filepath.Join(logsDir, "main.log")
+		if err := os.WriteFile(lsLog, []byte("WARN rpc error: ineligible_tiers=[FREE] and ineligibleTiers\n"), 0o600); err != nil {
+			t.Fatalf("write language_server.log: %v", err)
+		}
+		if err := os.WriteFile(mainLog, []byte("INFO startup ok\n"), 0o600); err != nil {
+			t.Fatalf("write main.log: %v", err)
+		}
+		_ = os.Chtimes(lsLog, now.Add(-2*time.Minute), now.Add(-2*time.Minute))
+		_ = os.Chtimes(mainLog, now.Add(-1*time.Minute), now.Add(-1*time.Minute))
+
+		got := scanAntigravityLogsDirForIneligibleTiers(logsDir, now)
+		if got != 2 {
+			t.Fatalf("expected 2 ineligible_tiers hits from top-level language_server.log, got %d", got)
+		}
+	})
+
+	t.Run("Legacy nested subdirectory logs are still scanned", func(t *testing.T) {
+		logsDir := t.TempDir()
+		nestedDir := filepath.Join(logsDir, "20261210T100000", "window1", "exthost")
+		if err := os.MkdirAll(nestedDir, 0o755); err != nil {
+			t.Fatalf("mkdir nested: %v", err)
+		}
+		nestedLog := filepath.Join(nestedDir, "antigravity.log")
+		if err := os.WriteFile(nestedLog, []byte("ERR ineligible tier detected\n"), 0o600); err != nil {
+			t.Fatalf("write nested log: %v", err)
+		}
+		got := scanAntigravityLogsDirForIneligibleTiers(logsDir, now)
+		if got != 1 {
+			t.Fatalf("expected 1 hit from legacy nested log, got %d", got)
+		}
+	})
+
+	t.Run("Stale logs older than 24h and head beyond 64KB tail are ignored", func(t *testing.T) {
+		logsDir := t.TempDir()
+		staleLog := filepath.Join(logsDir, "old.log")
+		if err := os.WriteFile(staleLog, []byte("ineligible_tiers\n"), 0o600); err != nil {
+			t.Fatalf("write stale log: %v", err)
+		}
+		oldTime := now.Add(-25 * time.Hour)
+		_ = os.Chtimes(staleLog, oldTime, oldTime)
+
+		bigLog := filepath.Join(logsDir, "language_server.log")
+		head := "ineligible_tiers\n" + strings.Repeat("x", 70*1024)
+		if err := os.WriteFile(bigLog, []byte(head), 0o600); err != nil {
+			t.Fatalf("write big log: %v", err)
+		}
+		if got := scanAntigravityLogsDirForIneligibleTiers(logsDir, now); got != 0 {
+			t.Fatalf("expected 0 hits for stale/out-of-tail logs, got %d", got)
 		}
 	})
 }

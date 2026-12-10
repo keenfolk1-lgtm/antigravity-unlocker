@@ -337,7 +337,6 @@ func TestReportHealthyForSymptomAdvisoryWarnings(t *testing.T) {
 		"CAUSE_INELIGIBLE_TIERS",
 		"CAUSE_AV_SSL_MITM",
 		"CAUSE_HOSTS_OVERRIDE",
-		"CAUSE_IDE_LAUNCHED_BEFORE_TUNNEL",
 	}
 	for _, adv := range advisories {
 		for _, sym := range []string{"full", "tun", "site", "ai", "antigravity", "telegram"} {
@@ -354,6 +353,39 @@ func TestReportHealthyForSymptomAdvisoryWarnings(t *testing.T) {
 			if !reportHealthyForSymptom(rep, sym) {
 				t.Fatalf("expected advisory %s with all services OK to be healthy for symptom %s", adv, sym)
 			}
+		}
+	}
+
+	// CAUSE_IDE_LAUNCHED_BEFORE_TUNNEL must NOT report healthy for "antigravity", "full", or ""
+	// because leaked IDE sockets still require clicking "Рестарт IDE".
+	for _, sym := range []string{"antigravity", "full", ""} {
+		rep := CausalReport{
+			RootCauseID: "CAUSE_IDE_LAUNCHED_BEFORE_TUNNEL",
+			Severity:    "warn",
+			Symptom:     sym,
+			RootCauses:  []RootCause{{ID: "CAUSE_IDE_LAUNCHED_BEFORE_TUNNEL", Severity: "warn"}},
+			Services: []ServiceCheck{
+				{Name: "Antigravity", Host: "cloudcode-pa.googleapis.com", OK: true, Status: 200},
+				{Name: "Gemini", Host: "generativelanguage.googleapis.com", OK: true, Status: 200},
+			},
+		}
+		if reportHealthyForSymptom(rep, sym) {
+			t.Fatalf("expected CAUSE_IDE_LAUNCHED_BEFORE_TUNNEL to be unhealthy for symptom %q", sym)
+		}
+	}
+	for _, sym := range []string{"tun", "site", "ai", "telegram"} {
+		rep := CausalReport{
+			RootCauseID: "CAUSE_IDE_LAUNCHED_BEFORE_TUNNEL",
+			Severity:    "warn",
+			Symptom:     sym,
+			RootCauses:  []RootCause{{ID: "CAUSE_IDE_LAUNCHED_BEFORE_TUNNEL", Severity: "warn"}},
+			Services: []ServiceCheck{
+				{Name: "Antigravity", Host: "cloudcode-pa.googleapis.com", OK: true, Status: 200},
+				{Name: "Gemini", Host: "generativelanguage.googleapis.com", OK: true, Status: 200},
+			},
+		}
+		if !reportHealthyForSymptom(rep, sym) {
+			t.Fatalf("expected CAUSE_IDE_LAUNCHED_BEFORE_TUNNEL to stay advisory for non-IDE symptom %q", sym)
 		}
 	}
 
@@ -387,6 +419,83 @@ func TestReportHealthyForSymptomAdvisoryWarnings(t *testing.T) {
 		if reportHealthyForSymptom(emptyServicesWarn, sym) {
 			t.Fatalf("expected empty Services report to return false for symptom %s", sym)
 		}
+	}
+}
+
+func TestEvaluateCausalityRestartIDECardsAndAutoFixNoChurn(t *testing.T) {
+	t.Run("CAUSE_IDE_LAUNCHED_BEFORE_TUNNEL emits 1-click restart_ide card", func(t *testing.T) {
+		rep := EvaluateCausality(SignalSnapshot{
+			Symptom:           "antigravity",
+			InternetReachable: true,
+			PACReachable:      true,
+			PACPort:           17890,
+			EngineState:       "connected",
+			AIReachable:       true,
+			IDELeakedCount:    3,
+			IDELeakedProc:     "language_server.exe",
+		})
+		if rep.RootCauseID != "CAUSE_IDE_LAUNCHED_BEFORE_TUNNEL" {
+			t.Fatalf("RootCauseID = %q, want CAUSE_IDE_LAUNCHED_BEFORE_TUNNEL", rep.RootCauseID)
+		}
+		if len(rep.Actions) == 0 || rep.Actions[0].Action != "restart_ide" || rep.Actions[0].ButtonLabel != "Рестарт IDE" || rep.Actions[0].External {
+			t.Fatalf("expected actionable 1-click restart_ide card, got %+v", rep.Actions)
+		}
+	})
+
+	t.Run("CAUSE_AG_ENV_MISSING and CAUSE_INELIGIBLE_TIERS emit restart_ide card", func(t *testing.T) {
+		repEnv := EvaluateCausality(SignalSnapshot{
+			InternetReachable: true,
+			PACReachable:      true,
+			PACPort:           17890,
+			EngineState:       "connected",
+			ApplySystemProxy:  true,
+			AGEnvMissing:      true,
+		})
+		if len(repEnv.Actions) == 0 || repEnv.Actions[0].Action != "restart_ide" || repEnv.Actions[0].External {
+			t.Fatalf("expected restart_ide card for CAUSE_AG_ENV_MISSING, got %+v", repEnv.Actions)
+		}
+
+		repTiers := EvaluateCausality(SignalSnapshot{
+			InternetReachable: true,
+			PACReachable:      true,
+			PACPort:           17890,
+			EngineState:       "connected",
+			IneligibleTiers:   4,
+		})
+		if len(repTiers.Actions) < 2 || repTiers.Actions[0].Action != "restart_ide" || repTiers.Actions[1].Action != "open_clean_oauth" {
+			t.Fatalf("expected restart_ide + open_clean_oauth cards for CAUSE_INELIGIBLE_TIERS, got %+v", repTiers.Actions)
+		}
+	})
+
+	t.Run("AutoFix on leaked IDE returns Fixed=false without churning profiles or regions", func(t *testing.T) {
+		ops := &ideLeakAutoFixOps{
+			fakeAutoFixOps: fakeAutoFixOps{
+				mode: "pac", profile: "auto", stickyRegion: "NL", applySys: true, running: true,
+				httpPort: 17890, availRegions: []string{"NL", "AT"},
+			},
+		}
+		out := RunAutoFixPlaybook(context.Background(), "antigravity", ops, nil)
+		if out.Fixed || out.RolledBack || ops.switchProfCalls != 0 || ops.switchRegCalls != 0 {
+			t.Fatalf("expected Fixed=false with zero churn on IDE leak, got fixed=%v rb=%v prof=%d reg=%d",
+				out.Fixed, out.RolledBack, ops.switchProfCalls, ops.switchRegCalls)
+		}
+	})
+}
+
+type ideLeakAutoFixOps struct {
+	fakeAutoFixOps
+}
+
+func (f *ideLeakAutoFixOps) RunCheck(_ context.Context, symptom string) CausalReport {
+	return CausalReport{
+		RootCauseID: "CAUSE_IDE_LAUNCHED_BEFORE_TUNNEL",
+		Severity:    "warn",
+		Symptom:     symptom,
+		RootCauses:  []RootCause{{ID: "CAUSE_IDE_LAUNCHED_BEFORE_TUNNEL", Severity: "warn"}},
+		Services: []ServiceCheck{
+			{Name: "Antigravity", Host: "cloudcode-pa.googleapis.com", OK: true, Status: 200},
+			{Name: "Gemini", Host: "generativelanguage.googleapis.com", OK: true, Status: 200},
+		},
 	}
 }
 

@@ -49,6 +49,7 @@ func (c *Controller) renderDiagPanel(
 	diagMsg string,
 	autoFixSteps []diag.FixStepResult,
 	busyAutoFix bool,
+	busyRestartIDE bool,
 	lastAutoFixFailed bool,
 	addText func(string, rectF, Color, fontRole, textAlign, bool),
 	addHit func(string, rectF, func()),
@@ -201,11 +202,24 @@ func (c *Controller) renderDiagPanel(
 					btnR := rectF{cr.X + cr.W - 102, cr.Y + 28 + (cr.H-34-30)*0.5, 90, 30}
 					bFill, bBrd, bInk := th.Well, th.BorderStrong, th.Ink
 					hitID := "advice-" + card.ID
-					if hoverID == hitID {
+					btnLbl := card.ButtonLabel
+					if card.Action == "restart_ide" {
+						if busyRestartIDE {
+							btnLbl = "Перезапуск…"
+							bFill, bBrd, bInk = th.AccentSoft, th.AccentBorder, th.Accent
+						} else if card.Severity == "warn" || card.Severity == "critical" {
+							bFill, bBrd, bInk = Mix(th.WarnSoft, th.Warn, 0.16), th.WarnBorder, th.Warn
+							if hoverID == hitID {
+								bFill = Mix(th.WarnSoft, th.Warn, 0.28)
+							}
+						} else if hoverID == hitID {
+							bFill = th.SurfaceHover
+						}
+					} else if hoverID == hitID {
 						bFill = th.SurfaceHover
 					}
 					canvas.DrawCard(px(btnR.X), px(btnR.Y), px(btnR.W), px(btnR.H), px(6), px(1), bFill, bBrd)
-					addText(card.ButtonLabel, btnR, bInk, fontBadge, alignCenter, true)
+					addText(btnLbl, btnR, bInk, fontBadge, alignCenter, true)
 					actCopy := card.Action
 					addHit(hitID, btnR, func() { c.TriggerAdviceAction(actCopy) })
 				}

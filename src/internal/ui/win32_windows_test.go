@@ -132,4 +132,26 @@ func TestWindowMessageConstants(t *testing.T) {
 	if wmAppReplace != 0x8006 {
 		t.Fatalf("expected wmAppReplace = 0x8006, got 0x%X", wmAppReplace)
 	}
+	if elevatedTUNLaunchParams != "-mode=tun -connect -replace" {
+		t.Fatalf("expected elevatedTUNLaunchParams to include -replace, got %q", elevatedTUNLaunchParams)
+	}
+	if trayRestartIDELabel != "Перезапустить Antigravity в туннеле" {
+		t.Fatalf("unexpected trayRestartIDELabel: %q", trayRestartIDELabel)
+	}
+}
+
+func TestTrayCommandRestartIDETriggersBackend(t *testing.T) {
+	b := &stubBackend{}
+	ctrl := NewController(b, &stubHooks{})
+	w := &nativeWindow{ctrl: ctrl}
+
+	w.handleTrayCommand(0, menuRestartIDEID)
+	ctrl.WaitBackground()
+
+	b.mu.Lock()
+	calls := b.relaunchIDECalls
+	b.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("expected tray menuRestartIDEID to invoke RelaunchAntigravity once, got %d", calls)
+	}
 }

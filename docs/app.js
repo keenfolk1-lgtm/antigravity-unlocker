@@ -102,10 +102,10 @@
       wsl_desc: 'Задайте переменные окружения в&nbsp;PowerShell для&nbsp;Claude Code, Codex CLI или Gemini CLI, либо используйте <code>eval "$(pixeltunnel env)"</code> на&nbsp;Linux/macOS и&nbsp;WSL2:',
       wsl_note: 'В&nbsp;WSL2 локальный мост автоматически слушает подсеть виртуального адаптера <code>vEthernet&nbsp;(WSL)</code> (<code>172.16.0.0/12</code>) и&nbsp;никогда не&nbsp;публикует порты на&nbsp;<code>0.0.0.0</code>.',
       src_desc: 'Требуется только <strong>Go&nbsp;1.26+</strong> (<code>CGO_ENABLED=0</code>). Компилятор&nbsp;C и&nbsp;Node.js больше не&nbsp;нужны:',
-      release_title: 'Что нового в&nbsp;релизе v4.2.7',
-      rel_li1: 'Бейдж версии в&nbsp;шапке окна и&nbsp;подсказка в&nbsp;системном трее теперь динамически отображают полную версию <code>core.AppVersion</code> (<code>v4.2.7</code>) вместо фиксированной <code>v4.2</code>.',
-      rel_li2: 'Сохранены все улучшения стабильности v4.2.6: многорядная сетка стран, анти&#8209;обрыв PWP&#8209;5 на&nbsp;джиттере, 36&nbsp;КБ&#8209;гейт MBB и&nbsp;живой подхват новых серверов.',
-      rel_li3: 'Обновлён встроенный манифест <code>embedded_nodes_v3.enc</code> до&nbsp;<code>v179606023</code> (<code>4.2.7</code>), а&nbsp;опубликованный <code>manifest/nodes_v3.enc</code> — до&nbsp;<code>v179606024</code> (<code>NL</code>, <code>AT</code>, <code>FI</code>).',
+      release_title: 'Что нового в&nbsp;релизе v4.2.8',
+      rel_li1: 'Кнопка «Рестарт IDE» (главный экран, диагностика, трей) с&nbsp;полной поддержкой Antigravity&nbsp;2.0 (<code>resources\\bin\\language_server.exe</code>, патч <code>AG_LS_PROXY</code> + <code>inexigible_tiers</code>, <code>--proxy-server</code>, <code>--disable-quic</code>).',
+      rel_li2: 'Отключено тихое авто&#8209;обновление: теперь появляется интерактивная плашка «Доступна версия&nbsp;…» с&nbsp;кнопками «Обновить» и&nbsp;«×», а&nbsp;после ручного обновления туннель автоматически переподключается (<code>--connect</code>).',
+      rel_li3: 'Исправлены диагностика <code>language_server.log</code> (Antigravity&nbsp;2.0, честный вердикт <code>CAUSE_IDE_LAUNCHED_BEFORE_TUNNEL</code> в&nbsp;AutoFix) и&nbsp;UAC&#8209;перезапуск TUN (<code>-replace</code>); опубликован манифест <code>v179606025</code>.',
       rel_cta: 'Открыть полный Changelog',
       faq_kicker: '05 · ВОПРОСЫ',
       faq_title: 'Частые вопросы',
@@ -262,10 +262,10 @@
       wsl_desc: 'Export proxy environment variables in PowerShell for Claude Code, Codex CLI, or Gemini CLI, or run <code>eval "$(pixeltunnel env)"</code> on Linux/macOS and WSL2:',
       wsl_note: 'On WSL2, the bridge listens only on the <code>vEthernet (WSL)</code> subnet (<code>172.16.0.0/12</code>) and never binds publicly to <code>0.0.0.0</code>.',
       src_desc: 'Requires only <strong>Go 1.26+</strong> (<code>CGO_ENABLED=0</code>). No C compiler or Node.js needed:',
-      release_title: 'What changed in v4.2.7',
-      rel_li1: 'Header version badge and system tray tooltip now dynamically display full <code>core.AppVersion</code> (<code>v4.2.7</code>) instead of the hardcoded <code>v4.2</code> label.',
-      rel_li2: 'Includes all v4.2.6 stability upgrades: multi-row region grid, anti-drop PWP-5 jitter tolerance, 36 KB MBB gating, and live server adoption.',
-      rel_li3: 'Updated embedded offline manifest <code>embedded_nodes_v3.enc</code> to <code>v179606023</code> (<code>4.2.7</code>) and published <code>manifest/nodes_v3.enc</code> to <code>v179606024</code> (<code>NL</code>, <code>AT</code>, <code>FI</code>).',
+      release_title: 'What changed in v4.2.8',
+      rel_li1: 'Added 1-click «Restart IDE» action (Home, Diagnostics, system tray) with full Antigravity 2.0 support (<code>resources\\bin\\language_server.exe</code>, <code>AG_LS_PROXY</code> + <code>inexigible_tiers</code> patch, <code>--proxy-server</code>, <code>--disable-quic</code>).',
+      rel_li2: 'Disabled silent auto-updates: an interactive «Update available …» banner with «Update» and «×» now appears, and manual upgrades automatically reconnect the tunnel (<code>--connect</code>).',
+      rel_li3: 'Fixed Antigravity 2.0 <code>language_server.log</code> diagnostics (<code>CAUSE_IDE_LAUNCHED_BEFORE_TUNNEL</code> in AutoFix) and TUN UAC relaunch (<code>-replace</code>); published manifest <code>v179606025</code>.',
       rel_cta: 'Read full Changelog',
       faq_kicker: '05 · FAQ',
       faq_title: 'Frequently asked questions',
@@ -1794,7 +1794,7 @@
         }
       }
     } catch (_) {
-      // Offline / rate-limited fallback silently keeps static v4.2.7 values
+      // Offline / rate-limited fallback silently keeps static v4.2.8 values
     } finally {
       window.clearTimeout(timer);
     }

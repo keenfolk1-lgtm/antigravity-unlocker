@@ -169,4 +169,73 @@ func TestDumpVisualScreenshots(t *testing.T) {
 	cDiagLight.diagReport = &bDiagLight.report
 	cDiagLight.SetPanel("diag")
 	renderAndSave("v42_diag_light_clean.png", cDiagLight, 1.0)
+
+	// 3. Dark Home with Update Available Banner ("Плашка") + Restart IDE quick action
+	stUpd := bHome.status
+	stUpd.UpdateState = "available"
+	stUpd.UpdateAvailableVersion = "v4.2.9"
+	bHomeUpd := &stubBackend{
+		status: stUpd,
+		cfg:    bHome.cfg,
+		doms:   bHome.doms,
+	}
+	cHomeUpd := NewController(bHomeUpd, &stubHooks{})
+	cHomeUpd.rxBps = 2000
+	cHomeUpd.txBps = 4000
+	cHomeUpd.sparkSamples = []float64{800, 1900, 1400, 2600, 2100, 1600, 2800, 2400, 1900, 2200, 2000}
+	renderAndSave("v42_home_dark_update_banner.png", cHomeUpd, 1.0)
+
+	// 4. Light Home with Warm Amber IDE Leak Warning + Update Available Banner
+	stLeak := stUpd
+	stLeak.ActiveIncident = &engine.IncidentDTO{
+		ID:       "ide_leaked:antigravity.exe",
+		Kind:     "ide_leaked",
+		Severity: "warn",
+		Title:    "Antigravity.exe открыт в обход прокси (2)",
+	}
+	bHomeLeak := &stubBackend{
+		status: stLeak,
+		cfg:    bHomeLight.cfg,
+		doms:   bHome.doms,
+	}
+	cHomeLeak := NewController(bHomeLeak, &stubHooks{})
+	cHomeLeak.rxBps = 1800
+	cHomeLeak.txBps = 3200
+	cHomeLeak.sparkSamples = []float64{600, 1500, 1200, 2200, 1900, 1700, 2500, 2100}
+	renderAndSave("v42_home_light_ide_warn_update.png", cHomeLeak, 1.0)
+
+	// 5. Dark Diagnostics with Restart IDE AdviceCard
+	bDiagRestart := &stubBackend{
+		status: bHome.status,
+		cfg:    bHome.cfg,
+		doms:   bHome.doms,
+		report: diag.CausalReport{
+			RootCauseID: "CAUSE_IDE_LAUNCHED_BEFORE_TUNNEL",
+			Severity:    "warn",
+			Headline:    "Antigravity.exe открыт в обход прокси (2 сок.)",
+			Explanation: "IDE была запущена до включения туннеля и держит старые соединения напрямую.",
+			Nodes: []diag.NodeStatus{
+				{ID: "net", Label: "Сеть", State: "ok", LatencyMs: 32},
+				{ID: "transport", Label: "Туннель", State: "ok"},
+				{ID: "pac", Label: "Маршрут", State: "ok"},
+				{ID: "hygiene", Label: "Система", State: "warn"},
+				{ID: "ai", Label: "Сервисы", State: "ok", LatencyMs: 142},
+			},
+			Services: bDiagLight.report.Services,
+			Actions: []diag.AdviceCard{
+				{
+					ID:          "restart_ide_notice",
+					Severity:    "warn",
+					Title:       "Перезапустить Antigravity",
+					Detail:      "Закроет старые сокеты, пропатчит language_server.exe и запустит IDE в туннеле.",
+					ButtonLabel: "Рестарт IDE",
+					Action:      "restart_ide",
+				},
+			},
+		},
+	}
+	cDiagRestart := NewController(bDiagRestart, &stubHooks{})
+	cDiagRestart.diagReport = &bDiagRestart.report
+	cDiagRestart.SetPanel("diag")
+	renderAndSave("v42_diag_dark_restart_ide.png", cDiagRestart, 1.0)
 }

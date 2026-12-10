@@ -24,9 +24,10 @@ type App struct {
 	manager *engine.Manager
 
 	// Optional unexported hooks for deterministic offline unit tests.
-	clearNegCachesHook   func()
-	reconnectProfileHook func(ctx context.Context, profile string) error
-	diagMatrixHook       func(ctx context.Context) core.DiagMatrixReport
+	clearNegCachesHook      func()
+	reconnectProfileHook    func(ctx context.Context, profile string) error
+	diagMatrixHook          func(ctx context.Context) core.DiagMatrixReport
+	relaunchAntigravityHook func(httpPort int) (core.AntigravityRelaunchResult, error)
 }
 
 // NewApp creates an isolated App instance with its own config store and engine manager.
@@ -536,6 +537,8 @@ func (a *App) ExecuteAdviceAction(actionID string) (string, error) {
 			return "", err
 		}
 		return "Открыта настройка прокси в Telegram", nil
+	case act == "restart_ide":
+		return a.RelaunchAntigravity()
 	case act == "open_hosts_dir":
 		if runtime.GOOS == "windows" && !a.manager.IsSandbox() {
 			etcDir := filepath.Join(os.Getenv("SystemRoot"), "System32", "drivers", "etc")
@@ -592,7 +595,59 @@ func (a *App) DismissIncident(id string) {
 	a.manager.DismissIncident(id)
 }
 
-// TriggerUpdate starts or retries an application self-update from the latest verified manifest.
+// RelaunchAntigravity starts the tunnel if needed, patches language_server.exe, sets proxy env,
+// and relaunches Antigravity IDE routed through the active local HTTP proxy port.
+func (a *App) RelaunchAntigravity() (string, error) {
+	if a == nil || a.manager == nil {
+		return "", fmt.Errorf("движок не инициализирован")
+	}
+	st := a.manager.Status()
+	httpPort, _ := a.manager.ActualPorts()
+	if st.State == "disconnected" || httpPort <= 0 {
+		if _, err := a.Connect(); err != nil {
+			a.manager.AddLog("WARN", "Рестарт Antigravity: не удалось запустить туннель", err.Error())
+			return "", fmt.Errorf("не удалось запустить туннель перед рестартом IDE: %w", err)
+		}
+		httpPort, _ = a.manager.ActualPorts()
+	}
+	if httpPort <= 0 {
+		return "", fmt.Errorf("локальный прокси не готов — повторите попытку")
+	}
+
+	relaunchFn := a.relaunchAntigravityHook
+	if relaunchFn == nil {
+		relaunchFn = core.RelaunchAntigravityInTunnel
+	}
+	res, err := relaunchFn(httpPort)
+	if err != nil {
+		a.manager.AddLog("WARN", "Рестарт Antigravity не удался", err.Error())
+		return "", err
+	}
+	detail := fmt.Sprintf("127.0.0.1:%d", httpPort)
+	if res.Patched {
+		detail += " · language_server обновлён"
+	}
+	a.manager.AddLog("INFO", "Antigravity перезапущен в туннеле", detail)
+	return fmt.Sprintf("Antigravity перезапущен в туннеле :%d", httpPort), nil
+}
+
+// StartUpdate starts or retries a user-approved application update from the pending verified manifest.
+func (a *App) StartUpdate() error {
+	if a == nil || a.manager == nil {
+		return fmt.Errorf("движок не инициализирован")
+	}
+	return a.manager.TriggerManualUpdate()
+}
+
+// DismissUpdate hides the available update banner for the current version during this session.
+func (a *App) DismissUpdate() {
+	if a == nil || a.manager == nil {
+		return
+	}
+	a.manager.DismissUpdate()
+}
+
+// TriggerUpdate is a compatibility alias for StartUpdate.
 func (a *App) TriggerUpdate() error {
-	return a.manager.TriggerSelfUpdate()
+	return a.StartUpdate()
 }

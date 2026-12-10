@@ -143,7 +143,9 @@ type Backend interface {
 	AddCustomDomainsBatch(domains []string) (config.DomainsDTO, error)
 	RemoveCustomDomain(domain string) (config.DomainsDTO, error)
 	DiscoverSiteDeps(target string) (diag.SiteDepsResult, error)
-	TriggerUpdate() error
+	RelaunchAntigravity() (string, error)
+	StartUpdate() error
+	DismissUpdate()
 	Shutdown()
 }
 
@@ -242,6 +244,7 @@ type Controller struct {
 	busySave             bool
 	busyDomains          bool
 	busyUpdate           bool
+	busyRestartIDE       bool
 	lastProfileSwitchErr bool
 	prevRX               int64
 	prevTX               int64
@@ -1009,6 +1012,9 @@ func (c *Controller) TriggerAdviceAction(action string) {
 	case "autofix":
 		c.TriggerAutoFix()
 		return
+	case "restart_ide":
+		c.TriggerRestartIDE()
+		return
 	case "elevate_tun":
 		c.SetMode("tun", true)
 		return
@@ -1161,8 +1167,98 @@ func (c *Controller) DismissActiveIncident(id string) {
 	})
 }
 
-// TriggerUpdate starts or retries an application self-update asynchronously.
-func (c *Controller) TriggerUpdate() {
+// TriggerRestartIDE restarts Antigravity IDE inside the active tunnel proxy asynchronously.
+func (c *Controller) TriggerRestartIDE() {
+	c.mu.Lock()
+	if c.busyRestartIDE || c.busyAutoFix {
+		c.mu.Unlock()
+		return
+	}
+	c.busyRestartIDE = true
+	inDiag := c.activePanel == "diag"
+	if inDiag {
+		c.diagStatusMsg = "Перезапускаю Antigravity в туннеле…"
+	}
+	c.mu.Unlock()
+	c.setToast("Перезапускаю Antigravity в туннеле…", "info")
+
+	c.goRun("RelaunchAntigravity", func() {
+		defer func() {
+			c.mu.Lock()
+			c.busyRestartIDE = false
+			c.mu.Unlock()
+			if c.hooks != nil {
+				c.hooks.RequestRender()
+			}
+		}()
+
+		msg, err := c.backend.RelaunchAntigravity()
+		st := c.backend.GetStatus()
+
+		var rerunDiag bool
+		var sym string
+		c.mu.Lock()
+		c.status = st
+		if err != nil {
+			if c.activePanel == "diag" {
+				c.diagStatusMsg = "Ошибка рестарта IDE: " + err.Error()
+			}
+		} else if c.activePanel == "diag" && !c.busyDiag && !c.busyAutoFix {
+			rerunDiag = true
+			c.busyDiag = true
+			c.diagReport = nil
+			c.diagStatusMsg = "Antigravity перезапущен — обновляю диагностику…"
+			sym = strings.TrimSpace(c.diagSymptom)
+			if sym == "" {
+				sym = "full"
+			}
+		}
+		c.mu.Unlock()
+
+		if err != nil {
+			c.setToast("Ошибка рестарта IDE: "+err.Error(), "err")
+		} else if strings.TrimSpace(msg) != "" {
+			c.setToast(strings.TrimSpace(msg), "ok")
+		} else {
+			c.setToast("Antigravity перезапущен в туннеле", "ok")
+		}
+		if c.hooks != nil {
+			c.hooks.UpdateTrayTooltip(c.TrayTooltip())
+			c.hooks.SyncTimer(c.ShouldRunTimer())
+			c.hooks.RequestRender()
+		}
+
+		if rerunDiag {
+			defer func() {
+				c.mu.Lock()
+				c.busyDiag = false
+				c.mu.Unlock()
+				if c.hooks != nil {
+					c.hooks.RequestRender()
+				}
+			}()
+			rep, dErr := c.backend.RunDiagnosticsForSymptom(sym, "")
+			st2 := c.backend.GetStatus()
+			c.mu.Lock()
+			c.status = st2
+			if dErr == nil {
+				repCopy := rep
+				c.diagReport = &repCopy
+				c.diagStatusMsg = fmt.Sprintf("Проверено в %s: %s", time.Now().Format("15:04:05"), rep.Headline)
+			} else {
+				c.diagStatusMsg = "Ошибка проверки: " + dErr.Error()
+			}
+			c.mu.Unlock()
+			if c.hooks != nil {
+				c.hooks.UpdateTrayTooltip(c.TrayTooltip())
+				c.hooks.RequestRender()
+			}
+		}
+	})
+}
+
+// StartUpdate starts or retries an application self-update asynchronously after user confirmation.
+func (c *Controller) StartUpdate() {
 	c.mu.Lock()
 	if c.busyUpdate {
 		c.mu.Unlock()
@@ -1170,14 +1266,20 @@ func (c *Controller) TriggerUpdate() {
 	}
 	c.busyUpdate = true
 	c.mu.Unlock()
+	if c.hooks != nil {
+		c.hooks.RequestRender()
+	}
 
-	c.goRun("TriggerUpdate", func() {
+	c.goRun("StartUpdate", func() {
 		defer func() {
 			c.mu.Lock()
 			c.busyUpdate = false
 			c.mu.Unlock()
+			if c.hooks != nil {
+				c.hooks.RequestRender()
+			}
 		}()
-		err := c.backend.TriggerUpdate()
+		err := c.backend.StartUpdate()
 		st := c.backend.GetStatus()
 		c.mu.Lock()
 		c.status = st
@@ -1189,6 +1291,26 @@ func (c *Controller) TriggerUpdate() {
 		}
 		if c.hooks != nil {
 			c.hooks.UpdateTrayTooltip(c.TrayTooltip())
+			c.hooks.SyncTimer(c.ShouldRunTimer())
+			c.hooks.RequestRender()
+		}
+	})
+}
+
+// TriggerUpdate is an alias for StartUpdate kept for controller callers.
+func (c *Controller) TriggerUpdate() {
+	c.StartUpdate()
+}
+
+// DismissUpdate hides the update-available banner for the current version asynchronously.
+func (c *Controller) DismissUpdate() {
+	c.goRun("DismissUpdate", func() {
+		c.backend.DismissUpdate()
+		st := c.backend.GetStatus()
+		c.mu.Lock()
+		c.status = st
+		c.mu.Unlock()
+		if c.hooks != nil {
 			c.hooks.SyncTimer(c.ShouldRunTimer())
 			c.hooks.RequestRender()
 		}
@@ -1513,6 +1635,8 @@ func (c *Controller) RenderLogicalFrame(canvas *Canvas, dpiScale float64) []Text
 	diagMsg := c.diagStatusMsg
 	fixSteps := append([]diag.FixStepResult(nil), c.autoFixSteps...)
 	busyAutoFix := c.busyAutoFix
+	busyRestartIDE := c.busyRestartIDE
+	busyUpdate := c.busyUpdate
 	lastFixFailed := c.lastAutoFixFailed
 	siteDeps := c.siteDeps
 	hoverID := c.hoverID
@@ -1568,13 +1692,13 @@ func (c *Controller) RenderLogicalFrame(canvas *Canvas, dpiScale float64) []Text
 
 	switch panel {
 	case "diag":
-		c.renderDiagPanel(canvas, th, s, hoverID, st, diagSym, diagRep, diagMsg, fixSteps, busyAutoFix, lastFixFailed, addText, addHit)
+		c.renderDiagPanel(canvas, th, s, hoverID, st, diagSym, diagRep, diagMsg, fixSteps, busyAutoFix, busyRestartIDE, lastFixFailed, addText, addHit)
 	case "domains":
 		domainEditVisible, domainEditRect = c.renderDomainsPanel(canvas, th, s, hoverID, doms, domPage, siteDeps, addText, addHit)
 	case "settings":
 		c.renderSettingsPanel(canvas, th, s, hoverID, st, cfg, addText, addHit)
 	default:
-		c.renderHomePanel(canvas, th, s, dark, hoverID, st, cfg, doms, diagRep, rxBps, txBps, spark, pTime, ptrActive, ptrX, ptrY, addText, addHit)
+		c.renderHomePanel(canvas, th, s, dark, hoverID, st, cfg, doms, diagRep, busyRestartIDE, busyUpdate, rxBps, txBps, spark, pTime, ptrActive, ptrX, ptrY, addText, addHit)
 	}
 
 	// Floating bottom toast notification
@@ -1809,6 +1933,8 @@ func (c *Controller) renderHomePanel(
 	cfg config.PublicConfigDTO,
 	doms config.DomainsDTO,
 	diagRep *diag.CausalReport,
+	busyRestartIDE bool,
+	busyUpdate bool,
 	rxBps float64,
 	txBps float64,
 	spark []float64,
@@ -2091,9 +2217,10 @@ func (c *Controller) renderHomePanel(
 	const chipGap = 8.0
 	cols := len(regions)
 	chipH := 50.0
+	chipStartY := 198.0
 	rowGap := 0.0
-	extraY := 0.0
-	if len(regions) >= 4 {
+	multiRowRegions := len(regions) >= 4
+	if multiRowRegions {
 		switch {
 		case len(regions) == 4:
 			cols = 2
@@ -2102,9 +2229,9 @@ func (c *Controller) renderHomePanel(
 		default:
 			cols = 4
 		}
-		chipH = 44.0
-		rowGap = 6.0
-		extraY = 44.0
+		chipH = 40.0
+		chipStartY = 194.0
+		rowGap = 5.0
 	}
 	if cols < 1 {
 		cols = 1
@@ -2118,7 +2245,7 @@ func (c *Controller) renderHomePanel(
 		col := i % cols
 		row := i / cols
 		cx := rightX + float64(col)*(chipW+chipGap)
-		cy := 198.0 + float64(row)*(chipH+rowGap)
+		cy := chipStartY + float64(row)*(chipH+rowGap)
 		cr := rectF{cx, cy, chipW, chipH}
 		isSel := strings.ToLower(reg.Code) == activeReg
 		cFill, cBrd, cInk := th.Surface, th.Border, th.Muted
@@ -2138,21 +2265,27 @@ func (c *Controller) renderHomePanel(
 			}
 		}
 		codeY := cr.Y + 7
+		codeH := 18.0
 		rttY := cr.Y + 8
+		rttH := 16.0
 		subY := cr.Y + 26
-		if len(regions) >= 4 {
-			codeY = cr.Y + 5
-			rttY = cr.Y + 6
-			subY = cr.Y + 23
+		subH := 16.0
+		if multiRowRegions {
+			codeY = cr.Y + 4
+			codeH = 17.0
+			rttY = cr.Y + 5
+			rttH = 15.0
+			subY = cr.Y + 21
+			subH = 15.0
 		}
-		addText(codeLbl, rectF{cr.X + padX, codeY, codeW, 18}, cInk, fontBodyBold, alignLeft, true)
+		addText(codeLbl, rectF{cr.X + padX, codeY, codeW, codeH}, cInk, fontBodyBold, alignLeft, true)
 		hasRTT := isSel && isConnected && st.RTTMs > 0
 		if hasRTT {
 			rttW := 44.0
 			if cols >= 4 {
 				rttW = 40.0
 			}
-			addText(fmt.Sprintf("%d мс", st.RTTMs), rectF{cr.X + cr.W - padX - rttW, rttY, rttW, 16}, th.Ok, fontSmall, alignRight, true)
+			addText(fmt.Sprintf("%d мс", st.RTTMs), rectF{cr.X + cr.W - padX - rttW, rttY, rttW, rttH}, th.Ok, fontSmall, alignRight, true)
 		}
 		if codeLbl != "AUTO" && len(st.RegionHealth) > 0 {
 			if rh, ok := st.RegionHealth[codeLbl]; ok && rh != "" && rh != "ok" {
@@ -2169,8 +2302,8 @@ func (c *Controller) renderHomePanel(
 					if cols >= 4 {
 						dotX = cr.X + cr.W - 9
 					}
-					if len(regions) >= 4 {
-						dotY = cr.Y + 12
+					if multiRowRegions {
+						dotY = cr.Y + 11
 					}
 					if hasRTT {
 						dotX = cr.X + 42
@@ -2178,8 +2311,8 @@ func (c *Controller) renderHomePanel(
 						if cols >= 4 {
 							dotX = cr.X + padX + 26
 						}
-						if len(regions) >= 4 {
-							dotY = cr.Y + 13
+						if multiRowRegions {
+							dotY = cr.Y + 12
 						}
 					}
 					canvas.FillCircle(px(dotX), px(dotY), px(2.5), pCol)
@@ -2190,17 +2323,40 @@ func (c *Controller) renderHomePanel(
 		if codeLbl == "AUTO" {
 			subName = "Оптимальный"
 		}
-		addText(subName, rectF{cr.X + padX, subY, cr.W - padX*2, 16}, th.Muted, fontSmall, alignLeft, true)
+		addText(subName, rectF{cr.X + padX, subY, cr.W - padX*2, subH}, th.Muted, fontSmall, alignLeft, true)
 		codeCopy := reg.Code
 		addHit("reg-"+codeCopy, cr, func() { c.SelectRegion(codeCopy) })
 	}
 
-	// 3. Telegram Desktop Card (y=258..336 + extraY)
-	addText("Telegram Desktop", rectF{rightX + 2, 258 + extraY, 200, 16}, th.Faint, fontBadge, alignLeft, true)
-	tgCard := rectF{rightX, 278 + extraY, rightW, 58}
+	// 3. Quick Actions: Telegram Desktop + Antigravity IDE Restart
+	qaLabelY := 256.0
+	tgY := 275.0
+	qaCardH := 52.0
+	qaGap := 8.0
+	ghostY := 397.0
+	ghostH := 46.0
+	iconOffY := 18.0
+	titleOffY, titleH := 8.0, 18.0
+	subOffY, subH := 27.0, 16.0
+	btnOffY := 12.0
+	if multiRowRegions {
+		qaLabelY = 285.0
+		tgY = 303.0
+		qaCardH = 44.0
+		qaGap = 6.0
+		ghostY = 403.0
+		ghostH = 44.0
+		iconOffY = 14.0
+		titleOffY, titleH = 5.0, 17.0
+		subOffY, subH = 23.0, 15.0
+		btnOffY = 8.0
+	}
+
+	addText("Быстрые действия", rectF{rightX + 2, qaLabelY, 200, 15}, th.Faint, fontBadge, alignLeft, true)
+	tgCard := rectF{rightX, tgY, rightW, qaCardH}
 	canvas.DrawCard(px(tgCard.X), px(tgCard.Y), px(tgCard.W), px(tgCard.H), px(10), px(1), th.Surface, th.Border)
-	DrawIcon(canvas, "telegram", px(tgCard.X+14), px(tgCard.Y+21), px(16), th.Muted)
-	addText("SOCKS5-прокси", rectF{tgCard.X + 38, tgCard.Y + 10, 180, 18}, th.Ink, fontBodyBold, alignLeft, true)
+	DrawIcon(canvas, "telegram", px(tgCard.X+14), px(tgCard.Y+iconOffY), px(16), th.Muted)
+	addText("Telegram · SOCKS5", rectF{tgCard.X + 38, tgCard.Y + titleOffY, 188, titleH}, th.Ink, fontBodyBold, alignLeft, true)
 
 	socksAddr := strings.TrimSpace(st.SOCKS5Addr)
 	if socksAddr == "" {
@@ -2212,9 +2368,9 @@ func (c *Controller) renderHomePanel(
 		tgSub = socksAddr + " · активен"
 		tgSubCol = th.Ok
 	}
-	addText(tgSub, rectF{tgCard.X + 38, tgCard.Y + 30, 188, 16}, tgSubCol, fontSmall, alignLeft, true)
+	addText(tgSub, rectF{tgCard.X + 38, tgCard.Y + subOffY, 188, subH}, tgSubCol, fontSmall, alignLeft, true)
 
-	copyBtn := rectF{tgCard.X + rightW - 166, tgCard.Y + 15, 28, 28}
+	copyBtn := rectF{tgCard.X + rightW - 166, tgCard.Y + btnOffY, 28, 28}
 	copyFill := th.StatusCardBg
 	if hoverID == "tg-copy" {
 		copyFill = th.SurfaceHover
@@ -2223,7 +2379,7 @@ func (c *Controller) renderHomePanel(
 	DrawIcon(canvas, "copy", px(copyBtn.X+7), px(copyBtn.Y+7), px(14), th.Muted)
 	addHit("tg-copy", copyBtn, func() { c.CopyTelegramAddr() })
 
-	tgBtn := rectF{tgCard.X + rightW - 132, tgCard.Y + 15, 120, 28}
+	tgBtn := rectF{tgCard.X + rightW - 132, tgCard.Y + btnOffY, 120, 28}
 	tgBtnFill, tgBtnBrd, tgBtnInk := th.StatusCardBg, th.Border, th.Faint
 	if isConnected {
 		tgBtnFill, tgBtnBrd, tgBtnInk = th.Well, th.BorderStrong, th.Ink
@@ -2235,19 +2391,68 @@ func (c *Controller) renderHomePanel(
 	addText("Настроить в TG ↗", tgBtn, tgBtnInk, fontBadge, alignCenter, true)
 	addHit("tg-open", tgBtn, func() { c.TriggerTelegram() })
 
-	// 4. Contextual Alert / Ghost-Bar below Telegram (y=348..392 + extraY)
-	if updState := strings.TrimSpace(st.UpdateState); updState != "" || strings.TrimSpace(st.UpdateAvailableVersion) != "" {
-		updR := rectF{rightX, 348 + extraY, rightW, 44}
+	// 3b. Antigravity IDE Restart Quick-Action Card
+	ideWarn := isIDELeakWarning(st, diagRep)
+	ideCard := rectF{rightX, tgY + qaCardH + qaGap, rightW, qaCardH}
+	ideCardFill, ideCardBrd := th.Surface, th.Border
+	ideIconCol := th.Muted
+	ideSub := "Запустит туннель и IDE в прокси"
+	ideSubCol := th.Faint
+	if isConnected {
+		ideSub = "Перезапуск с прокси и патчем"
+		ideSubCol = th.Muted
+	}
+	if ideWarn {
+		ideCardFill, ideCardBrd = th.WarnSoft, th.WarnBorder
+		ideIconCol = th.Warn
+		ideSub = "Обход прокси · нужен перезапуск"
+		ideSubCol = th.Warn
+	}
+	if busyRestartIDE {
+		ideSub = "Перезапускаю IDE в туннеле…"
+		ideSubCol = th.Accent
+	}
+	canvas.DrawCard(px(ideCard.X), px(ideCard.Y), px(ideCard.W), px(ideCard.H), px(10), px(1), ideCardFill, ideCardBrd)
+	DrawIcon(canvas, "refresh", px(ideCard.X+14), px(ideCard.Y+iconOffY), px(16), ideIconCol)
+	addText("Antigravity IDE", rectF{ideCard.X + 38, ideCard.Y + titleOffY, rightW - 180, titleH}, th.Ink, fontBodyBold, alignLeft, true)
+	addText(ideSub, rectF{ideCard.X + 38, ideCard.Y + subOffY, rightW - 180, subH}, ideSubCol, fontSmall, alignLeft, true)
+
+	ideBtn := rectF{ideCard.X + rightW - 132, ideCard.Y + btnOffY, 120, 28}
+	ideBtnFill, ideBtnBrd, ideBtnInk := th.Well, th.BorderStrong, th.Ink
+	if ideWarn {
+		ideBtnFill, ideBtnBrd, ideBtnInk = Mix(th.WarnSoft, th.Warn, 0.16), th.WarnBorder, th.Warn
+		if hoverID == "home-restart-ide" {
+			ideBtnFill = Mix(th.WarnSoft, th.Warn, 0.28)
+		}
+	} else if busyRestartIDE {
+		ideBtnFill, ideBtnBrd, ideBtnInk = th.AccentSoft, th.AccentBorder, th.Accent
+	} else if hoverID == "home-restart-ide" {
+		ideBtnFill = th.SurfaceHover
+	}
+	canvas.DrawCard(px(ideBtn.X), px(ideBtn.Y), px(ideBtn.W), px(ideBtn.H), px(7), px(1), ideBtnFill, ideBtnBrd)
+	ideBtnLbl := "Рестарт IDE"
+	if busyRestartIDE {
+		ideBtnLbl = "Перезапуск…"
+	}
+	addText(ideBtnLbl, ideBtn, ideBtnInk, fontBadge, alignCenter, true)
+	addHit("home-restart-ide", ideBtn, func() { c.TriggerRestartIDE() })
+
+	// 4. Contextual Alert / Update Banner ("Плашка") / Ghost-Bar
+	updState := strings.TrimSpace(st.UpdateState)
+	if isActiveUpdateState(updState) {
+		updR := rectF{rightX, ghostY, rightW, ghostH}
 		updVer := strings.TrimSpace(st.UpdateAvailableVersion)
+		midTextY := updR.Y + (updR.H-20)*0.5
+		dotY := updR.Y + updR.H*0.5
 		switch updState {
 		case "downloading":
 			canvas.DrawCard(px(updR.X), px(updR.Y), px(updR.W), px(updR.H), px(8), px(1), th.Surface, th.BorderStrong)
-			canvas.FillCircle(px(updR.X+13), px(updR.Y+20), px(3.2), th.Accent)
-			lbl := fmt.Sprintf("Обновление • %d%%", st.UpdateProgressPct)
+			canvas.FillCircle(px(updR.X+13), px(updR.Y+updR.H*0.44), px(3.2), th.Accent)
+			lbl := fmt.Sprintf("Загрузка · %d%%", st.UpdateProgressPct)
 			if updVer != "" {
-				lbl = fmt.Sprintf("Обновление %s • %d%%", updVer, st.UpdateProgressPct)
+				lbl = fmt.Sprintf("Загрузка %s · %d%%", updVer, st.UpdateProgressPct)
 			}
-			addText(lbl, rectF{updR.X + 24, updR.Y + 10, updR.W - 36, 20}, th.Ink, fontSmall, alignLeft, true)
+			addText(lbl, rectF{updR.X + 24, updR.Y + 9, updR.W - 36, 20}, th.Ink, fontSmall, alignLeft, true)
 			barBg := rectF{updR.X + 12, updR.Y + updR.H - 6, updR.W - 24, 2.5}
 			canvas.FillRect(px(barBg.X), px(barBg.Y), px(barBg.W), px(barBg.H), th.Well)
 			pct := mathClamp(float64(st.UpdateProgressPct)/100.0, 0, 1)
@@ -2256,53 +2461,78 @@ func (c *Controller) renderHomePanel(
 			}
 		case "verifying":
 			canvas.DrawCard(px(updR.X), px(updR.Y), px(updR.W), px(updR.H), px(8), px(1), th.Surface, th.BorderStrong)
-			canvas.FillCircle(px(updR.X+13), px(updR.Y+22), px(3.2), th.Accent)
-			addText("Проверка...", rectF{updR.X + 24, updR.Y + 12, updR.W - 36, 20}, th.Ink, fontSmall, alignLeft, true)
+			canvas.FillCircle(px(updR.X+13), px(dotY), px(3.2), th.Accent)
+			addText("Проверка подписи…", rectF{updR.X + 24, midTextY, updR.W - 36, 20}, th.Ink, fontSmall, alignLeft, true)
 		case "installing":
 			canvas.DrawCard(px(updR.X), px(updR.Y), px(updR.W), px(updR.H), px(8), px(1), th.Surface, th.OkBorder)
-			canvas.FillCircle(px(updR.X+13), px(updR.Y+22), px(3.2), th.Ok)
-			addText("Перезапуск...", rectF{updR.X + 24, updR.Y + 12, updR.W - 36, 20}, th.Ok, fontSmall, alignLeft, true)
+			canvas.FillCircle(px(updR.X+13), px(dotY), px(3.2), th.Ok)
+			addText("Установка…", rectF{updR.X + 24, midTextY, updR.W - 36, 20}, th.Ok, fontSmall, alignLeft, true)
 		case "error":
 			canvas.DrawCard(px(updR.X), px(updR.Y), px(updR.W), px(updR.H), px(8), px(1), th.ErrSoft, th.ErrBorder)
-			canvas.FillCircle(px(updR.X+13), px(updR.Y+22), px(3.2), th.Err)
-			btnR := rectF{updR.X + updR.W - 102, updR.Y + 9, 92, 26}
+			canvas.FillCircle(px(updR.X+13), px(dotY), px(3.2), th.Err)
+			dismissR := rectF{updR.X + updR.W - 26, updR.Y + (updR.H-28)*0.5, 20, 28}
+			dInk := th.Muted
+			if hoverID == "ghost-update-dismiss" {
+				dInk = th.Ink
+			}
+			addText("×", dismissR, dInk, fontBodyBold, alignCenter, true)
+			addHit("ghost-update-dismiss", dismissR, func() { c.DismissUpdate() })
+
+			btnR := rectF{updR.X + updR.W - 118, updR.Y + (updR.H-26)*0.5, 86, 26}
 			bFill := th.Surface
 			if hoverID == "ghost-update" {
 				bFill = th.SurfaceHover
 			}
 			canvas.DrawCard(px(btnR.X), px(btnR.Y), px(btnR.W), px(btnR.H), px(6), px(1), bFill, th.ErrBorder)
 			addText("Повторить", btnR, th.Err, fontBadge, alignCenter, true)
-			addHit("ghost-update", btnR, func() { c.TriggerUpdate() })
+			addHit("ghost-update", btnR, func() { c.StartUpdate() })
+
 			errMsg := "Ошибка обновления"
 			if e := strings.TrimSpace(st.UpdateError); e != "" {
 				errMsg = "Ошибка: " + e
 			}
-			addText(errMsg, rectF{updR.X + 24, updR.Y + 12, updR.W - 134, 20}, th.Err, fontSmall, alignLeft, true)
-		default:
-			canvas.DrawCard(px(updR.X), px(updR.Y), px(updR.W), px(updR.H), px(8), px(1), th.Surface, th.BorderStrong)
-			canvas.FillCircle(px(updR.X+13), px(updR.Y+22), px(3.2), th.Accent)
-			btnR := rectF{updR.X + updR.W - 102, updR.Y + 9, 92, 26}
-			bFill := th.Well
-			if hoverID == "ghost-update" {
-				bFill = th.SurfaceHover
+			addText(errMsg, rectF{updR.X + 24, midTextY, updR.W - 148, 20}, th.Err, fontSmall, alignLeft, true)
+		case "available":
+			canvas.DrawCard(px(updR.X), px(updR.Y), px(updR.W), px(updR.H), px(8), px(1), th.AccentSoft, th.AccentBorder)
+			canvas.FillCircle(px(updR.X+13), px(dotY), px(3.2), th.Accent)
+			dismissR := rectF{updR.X + updR.W - 26, updR.Y + (updR.H-28)*0.5, 20, 28}
+			dInk := th.Muted
+			if hoverID == "ghost-update-dismiss" {
+				dInk = th.Ink
 			}
-			canvas.DrawCard(px(btnR.X), px(btnR.Y), px(btnR.W), px(btnR.H), px(6), px(1), bFill, th.BorderStrong)
-			addText("Обновить", btnR, th.Ink, fontBadge, alignCenter, true)
-			addHit("ghost-update", btnR, func() { c.TriggerUpdate() })
-			msg := fmt.Sprintf("Доступно обновление %s", updVer)
-			addText(msg, rectF{updR.X + 24, updR.Y + 12, updR.W - 134, 20}, th.Ink, fontSmall, alignLeft, true)
+			addText("×", dismissR, dInk, fontBodyBold, alignCenter, true)
+			addHit("ghost-update-dismiss", dismissR, func() { c.DismissUpdate() })
+
+			btnR := rectF{updR.X + updR.W - 118, updR.Y + (updR.H-26)*0.5, 86, 26}
+			bFill := th.Accent
+			if hoverID == "ghost-update" {
+				bFill = Mix(th.Accent, th.Ink, 0.14)
+			}
+			canvas.DrawCard(px(btnR.X), px(btnR.Y), px(btnR.W), px(btnR.H), px(6), px(1), bFill, th.Accent)
+			updBtnLbl := "Обновить"
+			if busyUpdate {
+				updBtnLbl = "Запуск…"
+			}
+			addText(updBtnLbl, btnR, th.AccentInk, fontBadge, alignCenter, true)
+			addHit("ghost-update", btnR, func() { c.StartUpdate() })
+
+			msg := "Доступно обновление"
+			if updVer != "" {
+				msg = fmt.Sprintf("Доступна версия %s", updVer)
+			}
+			addText(msg, rectF{updR.X + 24, midTextY, updR.W - 148, 20}, th.Ink, fontSmall, alignLeft, true)
 		}
 	} else if st.ActiveIncident != nil {
 		inc := st.ActiveIncident
-		incR := rectF{rightX, 348 + extraY, rightW, 44}
+		incR := rectF{rightX, ghostY, rightW, ghostH}
 		gFill, gBrd, gInk := th.WarnSoft, th.WarnBorder, th.Warn
 		if inc.Severity == "critical" {
 			gFill, gBrd, gInk = th.ErrSoft, th.ErrBorder, th.Err
 		}
 		canvas.DrawCard(px(incR.X), px(incR.Y), px(incR.W), px(incR.H), px(8), px(1), gFill, gBrd)
-		canvas.FillCircle(px(incR.X+13), px(incR.Y+22), px(3.2), gInk)
+		canvas.FillCircle(px(incR.X+13), px(incR.Y+incR.H*0.5), px(3.2), gInk)
 
-		dismissR := rectF{incR.X + incR.W - 26, incR.Y + 8, 20, 28}
+		dismissR := rectF{incR.X + incR.W - 26, incR.Y + (incR.H-28)*0.5, 20, 28}
 		dInk := th.Muted
 		if hoverID == "ghost-dismiss" {
 			dInk = th.Ink
@@ -2313,7 +2543,7 @@ func (c *Controller) renderHomePanel(
 
 		titleMaxW := incR.W - 56
 		if strings.TrimSpace(inc.ActionLabel) != "" && strings.TrimSpace(inc.ActionID) != "" {
-			btnR := rectF{incR.X + incR.W - 122, incR.Y + 9, 92, 26}
+			btnR := rectF{incR.X + incR.W - 122, incR.Y + (incR.H-26)*0.5, 92, 26}
 			titleMaxW = incR.W - 152
 			bFill := th.Surface
 			if hoverID == "ghost-action" {
@@ -2326,17 +2556,17 @@ func (c *Controller) renderHomePanel(
 				c.TriggerAdviceAction(actID)
 			})
 		}
-		addText(inc.Title, rectF{incR.X + 24, incR.Y + 12, titleMaxW, 20}, gInk, fontSmall, alignLeft, true)
+		addText(inc.Title, rectF{incR.X + 24, incR.Y + (incR.H-20)*0.5, titleMaxW, 20}, gInk, fontSmall, alignLeft, true)
 	} else if envWarn := formatEnvWarning(st); envWarn != "" {
-		warnR := rectF{rightX, 348 + extraY, rightW, 44}
+		warnR := rectF{rightX, ghostY, rightW, ghostH}
 		wFill := th.WarnSoft
 		if hoverID == "home-env-warn" {
 			wFill = Mix(th.WarnSoft, th.Warn, 0.12)
 		}
 		canvas.DrawCard(px(warnR.X), px(warnR.Y), px(warnR.W), px(warnR.H), px(8), px(1), wFill, th.WarnBorder)
-		canvas.FillCircle(px(warnR.X+14), px(warnR.Y+22), px(3.5), th.Warn)
-		addText(envWarn, rectF{warnR.X + 26, warnR.Y + 12, warnR.W - 118, 20}, th.Warn, fontSmall, alignLeft, true)
-		addText("Диагностика →", rectF{warnR.X + warnR.W - 92, warnR.Y + 12, 82, 20}, th.Warn, fontBadge, alignRight, true)
+		canvas.FillCircle(px(warnR.X+14), px(warnR.Y+warnR.H*0.5), px(3.5), th.Warn)
+		addText(envWarn, rectF{warnR.X + 26, warnR.Y + (warnR.H-20)*0.5, warnR.W - 118, 20}, th.Warn, fontSmall, alignLeft, true)
+		addText("Диагностика →", rectF{warnR.X + warnR.W - 92, warnR.Y + (warnR.H-20)*0.5, 82, 20}, th.Warn, fontBadge, alignRight, true)
 		addHit("home-env-warn", warnR, func() { c.SetPanel("diag") })
 	}
 
@@ -2367,6 +2597,28 @@ func (c *Controller) renderHomePanel(
 			c.hooks.OpenExternalURL(DonateURL)
 		}
 	})
+}
+
+func isActiveUpdateState(state string) bool {
+	switch state {
+	case "available", "downloading", "verifying", "installing", "error":
+		return true
+	default:
+		return false
+	}
+}
+
+func isIDELeakWarning(st engine.StatusDTO, diagRep *diag.CausalReport) bool {
+	if st.ActiveIncident != nil && st.ActiveIncident.Kind == "ide_leaked" {
+		return true
+	}
+	if diagRep != nil {
+		switch diagRep.RootCauseID {
+		case "CAUSE_IDE_LAUNCHED_BEFORE_TUNNEL", "CAUSE_AG_ENV_MISSING", "CAUSE_INELIGIBLE_TIERS":
+			return true
+		}
+	}
+	return false
 }
 
 func formatEnvWarning(st engine.StatusDTO) string {

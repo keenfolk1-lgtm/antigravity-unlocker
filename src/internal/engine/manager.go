@@ -185,7 +185,8 @@ type Manager struct {
 	onRequestQuitForUpdate func()
 	preserveLaunchArgs     []string
 	updateInFlight         bool
-	attemptedUpdateKey     string
+	pendingUpdate          *core.UpdateCandidate
+	updateDismissedVersion string
 	updateAvailableVersion string
 	updateState            string
 	updateProgressPct      int
@@ -1872,6 +1873,14 @@ func (m *Manager) LastRegionError() string {
 	return mux.LastRegionError()
 }
 
+// AddLog appends a structured log entry to the engine log ring.
+func (m *Manager) AddLog(level, msg, detail string) {
+	if m == nil || m.logs == nil {
+		return
+	}
+	m.logs.Add(level, msg, detail)
+}
+
 // RecentLogs returns formatted engine log strings up to limit.
 func (m *Manager) RecentLogs(limit int) []string {
 	entries := m.logs.Snapshot(limit)
@@ -2384,46 +2393,81 @@ func (m *Manager) SetPreserveLaunchArgs(args []string) {
 	m.mu.Unlock()
 }
 
-// TriggerSelfUpdate manually starts or retries an application self-update from the latest verified manifest.
+// TriggerSelfUpdate is an alias for TriggerManualUpdate kept for backwards compatibility.
 func (m *Manager) TriggerSelfUpdate() error {
+	return m.TriggerManualUpdate()
+}
+
+// TriggerManualUpdate starts or retries a user-approved application update from the pending or latest verified manifest.
+func (m *Manager) TriggerManualUpdate() error {
 	if m == nil {
 		return errors.New("engine manager is nil")
 	}
+	curVer := m.currentVersion()
 	m.mu.Lock()
 	if m.updateInFlight {
 		m.mu.Unlock()
 		return errors.New("обновление уже выполняется")
 	}
-	doc := m.manifestDoc
 	quitHook := m.onRequestQuitForUpdate
-	m.mu.Unlock()
-
 	if quitHook == nil {
-		return errors.New("автообновление недоступно в этом режиме")
+		m.mu.Unlock()
+		return errors.New("обновление недоступно в этом режиме")
 	}
-	cand, ok := core.ResolveUpdateCandidate(doc, m.currentVersion())
-	if !ok || cand == nil {
+	var cand *core.UpdateCandidate
+	if m.pendingUpdate != nil && core.CompareSemver(m.pendingUpdate.Version, curVer) > 0 {
+		cp := *m.pendingUpdate
+		cand = &cp
+	}
+	if docCand, ok := core.ResolveUpdateCandidate(m.manifestDoc, curVer); ok && docCand != nil {
+		if cand == nil || core.CompareSemver(docCand.Version, cand.Version) > 0 {
+			cp := *docCand
+			cand = &cp
+		}
+	}
+	if cand == nil {
+		m.mu.Unlock()
 		return errors.New("обновлений не найдено")
 	}
-
-	candKey := cand.Version + ":" + cand.SHA256
-	m.mu.Lock()
-	if m.updateInFlight {
-		m.mu.Unlock()
-		return errors.New("обновление уже выполняется")
-	}
-	m.attemptedUpdateKey = candKey
+	candCopy := *cand
+	m.pendingUpdate = &candCopy
+	m.updateDismissedVersion = ""
 	m.updateInFlight = true
-	m.updateAvailableVersion = cand.Version
+	m.updateAvailableVersion = candCopy.Version
 	m.updateState = "downloading"
 	m.updateProgressPct = 0
 	m.updateError = ""
 	m.mu.Unlock()
 
-	go m.runSelfUpdate(cand)
+	go m.runSelfUpdate(&candCopy)
 	return nil
 }
 
+// DismissUpdate hides the update banner for the current version for this session until a strictly newer version arrives.
+func (m *Manager) DismissUpdate() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.updateInFlight {
+		return
+	}
+	ver := strings.TrimSpace(m.updateAvailableVersion)
+	if ver == "" && m.pendingUpdate != nil {
+		ver = strings.TrimSpace(m.pendingUpdate.Version)
+	}
+	if ver != "" {
+		m.updateDismissedVersion = ver
+	}
+	m.updateState = ""
+	m.updateAvailableVersion = ""
+	m.updateProgressPct = 0
+	m.updateError = ""
+}
+
+// checkManifestForAppUpdate records an available update candidate from a verified manifest and exposes
+// updateState="available" for the UI banner. It NEVER auto-downloads or auto-installs without user action.
 func (m *Manager) checkManifestForAppUpdate(doc *core.ManifestDocument) {
 	if m == nil || doc == nil {
 		return
@@ -2432,28 +2476,82 @@ func (m *Manager) checkManifestForAppUpdate(doc *core.ManifestDocument) {
 	if !ok || cand == nil {
 		return
 	}
-	candKey := cand.Version + ":" + cand.SHA256
+	candCopy := *cand
+	var logNewVer string
 
 	m.mu.Lock()
-	if !m.updateInFlight {
-		m.updateAvailableVersion = cand.Version
+	if m.pendingUpdate == nil || core.CompareSemver(candCopy.Version, m.pendingUpdate.Version) >= 0 {
+		cp := candCopy
+		m.pendingUpdate = &cp
 	}
-	sandbox := m.sandboxMode || os.Getenv("PIXEL_TEST_LOCAL_SANDBOX") == "1"
-	disabled := os.Getenv("PIXEL_DISABLE_AUTO_UPDATE") == "1"
-	hasHook := m.onRequestQuitForUpdate != nil
-	if sandbox || disabled || !hasHook || m.updateInFlight || m.attemptedUpdateKey == candKey {
+	if m.updateInFlight {
 		m.mu.Unlock()
 		return
 	}
-	m.attemptedUpdateKey = candKey
-	m.updateInFlight = true
-	m.updateAvailableVersion = cand.Version
-	m.updateState = "downloading"
+	if m.updateDismissedVersion != "" {
+		if core.CompareSemver(candCopy.Version, m.updateDismissedVersion) <= 0 {
+			m.updateState = ""
+			m.updateAvailableVersion = ""
+			m.mu.Unlock()
+			return
+		}
+		// Strictly newer version supersedes previous dismissal.
+		m.updateDismissedVersion = ""
+	}
+	if m.updateState == "error" && m.updateAvailableVersion != "" && core.CompareSemver(candCopy.Version, m.updateAvailableVersion) <= 0 {
+		m.mu.Unlock()
+		return
+	}
+	if m.updateAvailableVersion != candCopy.Version || m.updateState != "available" {
+		logNewVer = candCopy.Version
+	}
+	m.updateAvailableVersion = candCopy.Version
+	m.updateState = "available"
 	m.updateProgressPct = 0
 	m.updateError = ""
 	m.mu.Unlock()
 
-	go m.runSelfUpdate(cand)
+	if logNewVer != "" && m.logs != nil {
+		m.logs.Add("INFO", "Доступно обновление", logNewVer)
+	}
+}
+
+func buildUpdateLaunchArgs(preserve []string, wasRunning bool, mode string, elevated bool) []string {
+	args := make([]string, 0, len(preserve)+3)
+	hasConnect := false
+	hasTray := false
+	hasMode := false
+	for _, raw := range preserve {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || trimmed == "--replace" || trimmed == "-replace" {
+			continue
+		}
+		if trimmed == "--connect" || trimmed == "-connect" {
+			if !hasConnect {
+				hasConnect = true
+				args = append(args, "--connect")
+			}
+			continue
+		}
+		if trimmed == "--tray" || trimmed == "-tray" {
+			if !hasTray {
+				hasTray = true
+				args = append(args, "--tray")
+			}
+			continue
+		}
+		if trimmed == "--mode" || trimmed == "-mode" || strings.HasPrefix(trimmed, "--mode=") || strings.HasPrefix(trimmed, "-mode=") {
+			hasMode = true
+		}
+		args = append(args, raw)
+	}
+	if wasRunning && strings.EqualFold(strings.TrimSpace(mode), "tun") && elevated && !hasMode {
+		args = append(args, "--mode", "tun")
+	}
+	if wasRunning && !hasConnect {
+		args = append(args, "--connect")
+	}
+	return args
 }
 
 func (m *Manager) runSelfUpdate(cand *core.UpdateCandidate) {
@@ -2470,7 +2568,7 @@ func (m *Manager) runSelfUpdate(cand *core.UpdateCandidate) {
 		m.updateError = msg
 		m.mu.Unlock()
 		if m.logs != nil {
-			m.logs.Add("WARN", "Автообновление не удалось", err.Error())
+			m.logs.Add("WARN", "Обновление не удалось", err.Error())
 		}
 	}
 
@@ -2550,8 +2648,14 @@ func (m *Manager) runSelfUpdate(cand *core.UpdateCandidate) {
 		return
 	}
 
+	cfgMode := ""
+	if m.store != nil {
+		cfgMode = m.store.Snapshot().Mode
+	}
+	elevated := m.isElevated()
+
 	m.mu.Lock()
-	extraArgs := append([]string(nil), m.preserveLaunchArgs...)
+	extraArgs := buildUpdateLaunchArgs(m.preserveLaunchArgs, m.running, cfgMode, elevated)
 	quitFn := m.onRequestQuitForUpdate
 	m.mu.Unlock()
 

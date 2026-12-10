@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest"><strong>Download (v4.2.7)</strong></a>
+  <a href="https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest"><strong>Download (v4.2.8)</strong></a>
   &nbsp;&middot;&nbsp;
   <a href="https://keenfolk1-lgtm.github.io/antigravity-unlocker/"><strong>Project Website</strong></a>
   &nbsp;&middot;&nbsp;
@@ -112,6 +112,7 @@ eval "$(pixeltunnel env)"    # export HTTP_PROXY/HTTPS_PROXY/ALL_PROXY and AG_LS
 
 ## What Changed in v4.2
 
+- **1-Click Antigravity 2.0 IDE Restart & Controlled Updates (v4.2.8):** added a «Restart IDE» action (Home, Diagnostics, system tray) with full Antigravity 2.0 support (`resources\bin\language_server.exe`, `AG_LS_PROXY`, `inexigible_tiers`, `--proxy-server`, `--disable-quic`); replaced silent auto-updates with an interactive «Update available …» banner («Update» / «×») that auto-reconnects (`--connect`) after manual upgrade; fixed Antigravity 2.0 `language_server.log` diagnostics (`CAUSE_IDE_LAUNCHED_BEFORE_TUNNEL`) and TUN UAC relaunch (`-replace`).
 - **Dynamic UI Version Badge & Updated Node Pool (v4.2.7):** header version badge and tray tooltip now render `core.AppVersion` (`v4.2.7`) dynamically instead of a hardcoded `v4.2` label, with embedded manifest `embedded_nodes_v3.enc` updated to `v179606023` (`NL`, `AT`, `FI`).
 - **Multi-Row Regions, Anti-Drop PWP-5 Stability & Live Node Adoption (v4.2.6):** lifted the 3-region cap in the UI grid (`AUTO`, `NL`, `AT`, `SE`, `FI`); moved `errPWP5SoftDegradation` to a 10s cadence with ACK-progress guards while keeping the last surviving live session open when no healthy alternative is reachable; filtered DNS aliases resolving to degraded IPs, added 36 KB gating for MBB `PWP5-Mux`, `60s`/`90s` plain-HTTP idle deadlines, and automatic Make-Before-Break adoption of faster newly added servers (`ReevaluateManifestUpdate`).
 - **Signed Auto-Update & PWP-5 Latency Optimization (v4.2.5):** added signed manifest auto-update via `platform_assets["windows_v4_amd64"]` with streaming SHA-256 and `--selftest` verification, instant `--replace` single-instance handoff, and live Ghost-Bar update status; added EWMA Ping/Pong RTT smoothing (20s periodic Ping), fast parallel `AUTO` TCP pre-race (`450 ms`), and `Phantom-TLS` socket/framer tuning (`TCP_NODELAY`, `256 KB` buffers, reusable scratch buffer).
@@ -121,7 +122,7 @@ eval "$(pixeltunnel env)"    # export HTTP_PROXY/HTTPS_PROXY/ALL_PROXY and AG_LS
 - **ClearType & Windows 11 Tray:** switched UI rendering to ClearType + `Segoe UI Semibold`, dropped conflicting `NIF_GUID`, handled `TaskbarCreated` on explorer restarts, and added automatic icon promotion.
 - **Diagnostics 3.0 & `Hydra-16` Stability (v4.2.1–v4.2.2):** 2-probe Ping + `lastRx` watchdog, X-Ray matrix (`CF_ONLY_16KB` vs `FOREIGN_ASN_16KB`), 4-step Wintun driver self-healing, and one-click AutoFix.
 
-[Full version history (v2.1.3 — v4.2.7)](CHANGELOG.md)
+[Full version history (v2.1.3 — v4.2.8)](CHANGELOG.md)
 
 ## Build from Source
 

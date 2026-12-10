@@ -651,3 +651,81 @@ func TestAppAutoFixEndToEndEscapesIPBypassOnCFOnly16KB(t *testing.T) {
 		t.Fatalf("expected FinalReport.RootCauseID=OK_HEALTHY, got %q", out.FinalReport.RootCauseID)
 	}
 }
+
+func TestAppRelaunchAntigravityAndRestartIDEAction(t *testing.T) {
+	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "1")
+
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	rawCfg, _ := json.Marshal(map[string]any{
+		"mode":               "pac",
+		"pac_port":           0,
+		"http_proxy_port":    0,
+		"socks_port":         0,
+		"apply_system_proxy": false,
+	})
+	if err := os.WriteFile(cfgPath, rawCfg, 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	app, err := NewApp(cfgPath)
+	if err != nil {
+		t.Fatalf("NewApp: %v", err)
+	}
+	defer func() { _, _ = app.Disconnect() }()
+
+	var gotPort int
+	var calls int
+	app.relaunchAntigravityHook = func(httpPort int) (core.AntigravityRelaunchResult, error) {
+		calls++
+		gotPort = httpPort
+		return core.AntigravityRelaunchResult{
+			ExePath:  `C:\Users\test\AppData\Local\Programs\antigravity\Antigravity.exe`,
+			ProxyURL: fmt.Sprintf("http://127.0.0.1:%d", httpPort),
+			Patched:  true,
+		}, nil
+	}
+
+	// Disconnected app must auto-start tunnel first, then invoke relaunch hook with active HTTP port.
+	msg, err := app.RelaunchAntigravity()
+	if err != nil {
+		t.Fatalf("RelaunchAntigravity: %v", err)
+	}
+	actualPort, _ := app.manager.ActualPorts()
+	if calls != 1 || gotPort <= 0 || gotPort != actualPort {
+		t.Fatalf("expected hook called once with active port %d, got calls=%d port=%d", actualPort, calls, gotPort)
+	}
+	wantMsg := fmt.Sprintf("Antigravity перезапущен в туннеле :%d", actualPort)
+	if msg != wantMsg {
+		t.Fatalf("msg = %q, want %q", msg, wantMsg)
+	}
+
+	// ExecuteAdviceAction("restart_ide") routes directly to RelaunchAntigravity().
+	msg2, err := app.ExecuteAdviceAction("restart_ide")
+	if err != nil || msg2 != wantMsg || calls != 2 {
+		t.Fatalf("ExecuteAdviceAction(restart_ide): msg=%q err=%v calls=%d", msg2, err, calls)
+	}
+
+	// Hook error propagates cleanly.
+	boom := errors.New("Antigravity.exe не найден")
+	app.relaunchAntigravityHook = func(int) (core.AntigravityRelaunchResult, error) {
+		return core.AntigravityRelaunchResult{}, boom
+	}
+	if _, err := app.ExecuteAdviceAction("restart_ide"); !errors.Is(err, boom) {
+		t.Fatalf("expected hook error to propagate, got %v", err)
+	}
+}
+
+func TestAppManualUpdateMethods(t *testing.T) {
+	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "1")
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	app, err := NewApp(cfgPath)
+	if err != nil {
+		t.Fatalf("NewApp: %v", err)
+	}
+	// StartUpdate without quit hook returns clear error (no panic).
+	if err := app.StartUpdate(); err == nil {
+		t.Fatalf("expected StartUpdate error when quit hook is unset")
+	}
+	// DismissUpdate is safe even when idle.
+	app.DismissUpdate()
+}

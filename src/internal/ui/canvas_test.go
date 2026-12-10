@@ -39,8 +39,13 @@ type stubBackend struct {
 	advicePanic         bool
 	adviceErr           error
 	dismissedID         string
-	triggerUpdateCalls  int
-	triggerUpdateErr    error
+	startUpdateCalls    int
+	startUpdateErr      error
+	dismissUpdateCalls  int
+	relaunchIDECalls    int
+	relaunchIDEMsg      string
+	relaunchIDEErr      error
+	relaunchIDEBlock    chan struct{}
 }
 
 func (s *stubBackend) GetStatus() engine.StatusDTO {
@@ -221,11 +226,37 @@ func (s *stubBackend) DiscoverSiteDeps(target string) (diag.SiteDepsResult, erro
 		AllToAdd:         []string{target, "api." + target},
 	}, nil
 }
-func (s *stubBackend) TriggerUpdate() error {
+func (s *stubBackend) RelaunchAntigravity() (string, error) {
+	s.mu.Lock()
+	blk := s.relaunchIDEBlock
+	s.mu.Unlock()
+	if blk != nil {
+		<-blk
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.triggerUpdateCalls++
-	return s.triggerUpdateErr
+	s.relaunchIDECalls++
+	if s.relaunchIDEErr != nil {
+		return "", s.relaunchIDEErr
+	}
+	if s.relaunchIDEMsg != "" {
+		return s.relaunchIDEMsg, nil
+	}
+	return "Antigravity перезапущен в туннеле :17890", nil
+}
+func (s *stubBackend) StartUpdate() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.startUpdateCalls++
+	return s.startUpdateErr
+}
+func (s *stubBackend) DismissUpdate() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dismissUpdateCalls++
+	s.status.UpdateState = ""
+	s.status.UpdateAvailableVersion = ""
+	s.status.UpdateError = ""
 }
 func (s *stubBackend) Shutdown() {}
 
@@ -403,7 +434,7 @@ func TestV4LogoAndVectorIcons(t *testing.T) {
 		"power", "globe", "diag", "sliders", "telegram",
 		"domains", "heart", "sun", "moon", "chevron", "shield",
 		"back", "close", "check", "plus", "copy", "search", "wrench", "trash",
-		"min", "gear", "arrowRight", "download", "chevronDown", "chevronUp", "exit", "external",
+		"min", "gear", "arrowRight", "download", "chevronDown", "chevronUp", "exit", "external", "refresh",
 	}
 	for _, name := range iconNames {
 		c := NewCanvas(40, 40)
@@ -1839,7 +1870,7 @@ func TestGhostBarUpdateStatesAndSettingsVersion(t *testing.T) {
 			t.Fatal("expected ShouldRunTimer and ShouldPollInBackground true during downloading")
 		}
 		texts := ctrl.RenderLogicalFrame(canvas, 1.0)
-		if !hasTextContaining(texts, "Обновление v4.2.6 • 42%") {
+		if !hasTextContaining(texts, "Загрузка v4.2.6 · 42%") {
 			t.Fatalf("expected downloading progress label, got %v", texts)
 		}
 
@@ -1850,7 +1881,7 @@ func TestGhostBarUpdateStatesAndSettingsVersion(t *testing.T) {
 		if !ctrl.ShouldRunTimer() {
 			t.Fatal("expected ShouldRunTimer true during verifying")
 		}
-		if texts := ctrl.RenderLogicalFrame(canvas, 1.0); !hasTextContaining(texts, "Проверка...") {
+		if texts := ctrl.RenderLogicalFrame(canvas, 1.0); !hasTextContaining(texts, "Проверка подписи…") {
 			t.Fatalf("expected verifying label, got %v", texts)
 		}
 
@@ -1861,50 +1892,61 @@ func TestGhostBarUpdateStatesAndSettingsVersion(t *testing.T) {
 		if !ctrl.ShouldRunTimer() {
 			t.Fatal("expected ShouldRunTimer true during installing")
 		}
-		if texts := ctrl.RenderLogicalFrame(canvas, 1.0); !hasTextContaining(texts, "Перезапуск...") {
+		if texts := ctrl.RenderLogicalFrame(canvas, 1.0); !hasTextContaining(texts, "Установка…") {
 			t.Fatalf("expected installing label, got %v", texts)
 		}
 	})
 
-	t.Run("available manual and error states trigger update on click", func(t *testing.T) {
+	t.Run("available banner click triggers StartUpdate and dismiss hides banner", func(t *testing.T) {
 		b := &stubBackend{
 			status: engine.StatusDTO{
 				State:                  "disconnected",
 				AppVersion:             core.AppVersion,
-				UpdateAvailableVersion: "v4.2.6",
+				UpdateState:            "available",
+				UpdateAvailableVersion: "v4.2.9",
 			},
 			cfg: config.PublicConfigDTO{Mode: "pac", Profile: "auto", Theme: "dark"},
 		}
 		ctrl := NewController(b, &stubHooks{})
+		if ctrl.ShouldRunTimer() || ctrl.ShouldPollInBackground() {
+			t.Fatal("expected available state NOT to spin timers while idle")
+		}
 		texts := ctrl.RenderLogicalFrame(canvas, 1.0)
-		if !hasTextContaining(texts, "Доступно обновление v4.2.6") || !hasTextContaining(texts, "Обновить") {
-			t.Fatalf("expected manual update banner with Обновить button, got %v", texts)
+		if !hasTextContaining(texts, "Доступна версия v4.2.9") || !hasTextContaining(texts, "Обновить") || !hasTextContaining(texts, "×") {
+			t.Fatalf("expected available update banner with Обновить and × buttons, got %v", texts)
 		}
 
-		var updRect rectF
-		found := false
+		var updRect, dismissRect rectF
+		var foundUpd, foundDismiss bool
 		ctrl.mu.Lock()
 		for _, h := range ctrl.hits {
 			if h.ID == "ghost-update" {
 				updRect = h.Rect
-				found = true
-				break
+				foundUpd = true
+			}
+			if h.ID == "ghost-update-dismiss" {
+				dismissRect = h.Rect
+				foundDismiss = true
 			}
 		}
 		ctrl.mu.Unlock()
-		if !found {
-			t.Fatal("expected ghost-update hit target for manual update")
+		if !foundUpd || !foundDismiss {
+			t.Fatalf("expected both ghost-update (%v) and ghost-update-dismiss (%v) hit targets", foundUpd, foundDismiss)
 		}
+		if rectsOverlap(updRect, dismissRect) {
+			t.Fatalf("ghost-update (%+v) and ghost-update-dismiss (%+v) must not overlap", updRect, dismissRect)
+		}
+
 		ctrl.HandleClick(updRect.X+updRect.W/2, updRect.Y+updRect.H/2)
 		ctrl.WaitBackground()
 
 		b.mu.Lock()
-		calls1 := b.triggerUpdateCalls
+		calls1 := b.startUpdateCalls
 		b.status.UpdateState = "error"
 		b.status.UpdateError = "проверка сборки не пройдена"
 		b.mu.Unlock()
 		if calls1 != 1 {
-			t.Fatalf("expected TriggerUpdate called once on Обновить click, got %d", calls1)
+			t.Fatalf("expected StartUpdate called once on Обновить click, got %d", calls1)
 		}
 
 		ctrl.Refresh()
@@ -1913,25 +1955,62 @@ func TestGhostBarUpdateStatesAndSettingsVersion(t *testing.T) {
 			t.Fatalf("expected error Ghost-Bar with Повторить button, got %v", errTexts)
 		}
 		ctrl.mu.Lock()
-		found = false
+		foundUpd, foundDismiss = false, false
 		for _, h := range ctrl.hits {
 			if h.ID == "ghost-update" {
 				updRect = h.Rect
-				found = true
-				break
+				foundUpd = true
+			}
+			if h.ID == "ghost-update-dismiss" {
+				dismissRect = h.Rect
+				foundDismiss = true
 			}
 		}
 		ctrl.mu.Unlock()
-		if !found {
-			t.Fatal("expected ghost-update hit target for retry")
+		if !foundUpd || !foundDismiss {
+			t.Fatalf("expected retry (%v) and dismiss (%v) hit targets on error state", foundUpd, foundDismiss)
 		}
 		ctrl.HandleClick(updRect.X+updRect.W/2, updRect.Y+updRect.H/2)
 		ctrl.WaitBackground()
 		b.mu.Lock()
-		calls2 := b.triggerUpdateCalls
+		calls2 := b.startUpdateCalls
 		b.mu.Unlock()
 		if calls2 != 2 {
-			t.Fatalf("expected TriggerUpdate called again on Повторить click, got %d", calls2)
+			t.Fatalf("expected StartUpdate called again on Повторить click, got %d", calls2)
+		}
+
+		// Dismiss button calls backend.DismissUpdate() and hides the banner
+		ctrl.HandleClick(dismissRect.X+dismissRect.W/2, dismissRect.Y+dismissRect.H/2)
+		ctrl.WaitBackground()
+		b.mu.Lock()
+		dCalls := b.dismissUpdateCalls
+		b.mu.Unlock()
+		if dCalls != 1 {
+			t.Fatalf("expected DismissUpdate called once, got %d", dCalls)
+		}
+		afterTexts := ctrl.RenderLogicalFrame(canvas, 1.0)
+		if hasTextContaining(afterTexts, "Повторить") || hasTextContaining(afterTexts, "Доступна версия") {
+			t.Fatalf("expected update banner hidden after dismiss, got %v", afterTexts)
+		}
+	})
+
+	t.Run("stale UpdateAvailableVersion with empty UpdateState does not leak ghost banner", func(t *testing.T) {
+		b := &stubBackend{
+			status: engine.StatusDTO{
+				State:                  "connected",
+				UpdateState:            "",
+				UpdateAvailableVersion: "v4.2.9",
+				ExternalDesyncTool:     "zapret",
+			},
+			cfg: config.PublicConfigDTO{Mode: "pac", Profile: "auto", Theme: "dark"},
+		}
+		ctrl := NewController(b, &stubHooks{})
+		texts := ctrl.RenderLogicalFrame(canvas, 1.0)
+		if hasTextContaining(texts, "Доступна версия") || hasTextContaining(texts, "Обновить") {
+			t.Fatalf("expected empty UpdateState NOT to render update banner, got %v", texts)
+		}
+		if !hasTextContaining(texts, "Обнаружен zapret") {
+			t.Fatalf("expected fallback env warning when UpdateState is empty, got %v", texts)
 		}
 	})
 
@@ -2096,6 +2175,211 @@ func TestHomeMultiRowRegionsFourAndFiveFitAboveFooter(t *testing.T) {
 		ctrl.mu.Unlock()
 		if !foundDE {
 			t.Fatal("expected active region reg-DE beyond 8th slot to remain visible")
+		}
+	})
+}
+
+func TestRestartIDEHomeDiagBusyAndUpdateBannerDPILayout(t *testing.T) {
+	t.Run("Home Restart IDE click runs async with busy state and guards re-entry", func(t *testing.T) {
+		blk := make(chan struct{})
+		b := &stubBackend{
+			status: engine.StatusDTO{
+				State:      "connected",
+				SOCKS5Addr: "127.0.0.1:17898",
+			},
+			cfg:              config.PublicConfigDTO{Mode: "pac", Profile: "auto", Theme: "dark"},
+			relaunchIDEBlock: blk,
+			relaunchIDEMsg:   "Antigravity перезапущен в туннеле :17890",
+		}
+		ctrl := NewController(b, &stubHooks{})
+		canvas := NewCanvas(BaseWindowWidth, BaseWindowHeight)
+		texts := ctrl.RenderLogicalFrame(canvas, 1.0)
+		if !hasTextContaining(texts, "Antigravity IDE") || !hasTextContaining(texts, "Рестарт IDE") {
+			t.Fatalf("expected Home Antigravity IDE card with Рестарт IDE button, got %v", texts)
+		}
+
+		var ideRect rectF
+		found := false
+		ctrl.mu.Lock()
+		for _, h := range ctrl.hits {
+			if h.ID == "home-restart-ide" {
+				ideRect = h.Rect
+				found = true
+				break
+			}
+		}
+		ctrl.mu.Unlock()
+		if !found {
+			t.Fatal("expected home-restart-ide hit target")
+		}
+
+		// Click starts async relaunch and switches button to busy state
+		ctrl.HandleClick(ideRect.X+ideRect.W/2, ideRect.Y+ideRect.H/2)
+		busyTexts := ctrl.RenderLogicalFrame(canvas, 1.0)
+		if !hasTextContaining(busyTexts, "Перезапуск…") {
+			t.Fatalf("expected busy Перезапуск… label while relaunch is in flight, got %v", busyTexts)
+		}
+
+		// Second click while busy must be ignored
+		ctrl.HandleClick(ideRect.X+ideRect.W/2, ideRect.Y+ideRect.H/2)
+		close(blk)
+		ctrl.WaitBackground()
+
+		b.mu.Lock()
+		calls := b.relaunchIDECalls
+		b.mu.Unlock()
+		if calls != 1 {
+			t.Fatalf("expected RelaunchAntigravity called once with busy guard, got %d", calls)
+		}
+		ctrl.mu.Lock()
+		toast := ctrl.toast
+		tone := ctrl.toastTone
+		ctrl.mu.Unlock()
+		if toast != "Antigravity перезапущен в туннеле :17890" || tone != "ok" {
+			t.Fatalf("expected ok toast with backend message, got %q (%q)", toast, tone)
+		}
+	})
+
+	t.Run("Home IDE card highlights warm amber on ide_leaked incident and handles errors", func(t *testing.T) {
+		b := &stubBackend{
+			status: engine.StatusDTO{
+				State: "connected",
+				ActiveIncident: &engine.IncidentDTO{
+					ID:       "ide_leaked:antigravity.exe",
+					Kind:     "ide_leaked",
+					Severity: "warn",
+					Title:    "Antigravity.exe открыт в обход прокси (2)",
+				},
+			},
+			cfg:            config.PublicConfigDTO{Mode: "pac", Profile: "auto", Theme: "dark"},
+			relaunchIDEErr: errors.New("Antigravity.exe не найден"),
+		}
+		ctrl := NewController(b, &stubHooks{})
+		canvas := NewCanvas(BaseWindowWidth, BaseWindowHeight)
+		texts := ctrl.RenderLogicalFrame(canvas, 1.0)
+		if !hasTextContaining(texts, "Обход прокси · нужен перезапуск") {
+			t.Fatalf("expected warm amber leak warning subtitle on IDE card, got %v", texts)
+		}
+		dark := DarkTheme()
+		if !hasPixelColorNear(canvas, 320, 355, 8, dark.WarnSoft) {
+			t.Fatal("expected IDE card to render with warm amber WarnSoft fill when ide_leaked is active")
+		}
+
+		ctrl.TriggerRestartIDE()
+		ctrl.WaitBackground()
+		ctrl.mu.Lock()
+		toast := ctrl.toast
+		tone := ctrl.toastTone
+		ctrl.mu.Unlock()
+		if tone != "err" || !strings.Contains(toast, "Antigravity.exe не найден") {
+			t.Fatalf("expected error toast on failed relaunch, got %q (%q)", toast, tone)
+		}
+	})
+
+	t.Run("Diagnostics AdviceCard restart_ide calls RelaunchAntigravity and refreshes diagnostics", func(t *testing.T) {
+		b := &stubBackend{
+			status: engine.StatusDTO{State: "connected"},
+			cfg:    config.PublicConfigDTO{Mode: "pac", Profile: "auto", Theme: "light"},
+			report: diag.CausalReport{
+				RootCauseID: "CAUSE_IDE_LAUNCHED_BEFORE_TUNNEL",
+				Severity:    "warn",
+				Headline:    "Antigravity открыт в обход прокси",
+				Explanation: "Перезапустите IDE в туннеле.",
+				Actions: []diag.AdviceCard{
+					{
+						ID:          "restart_ide_card",
+						Severity:    "warn",
+						Title:       "Перезапустить Antigravity",
+						Detail:      "Применит патч и перезапустит IDE с прокси",
+						ButtonLabel: "Рестарт IDE",
+						Action:      "restart_ide",
+					},
+				},
+			},
+		}
+		ctrl := NewController(b, &stubHooks{})
+		ctrl.diagReport = &b.report
+		ctrl.SetPanel("diag")
+
+		canvas := NewCanvas(BaseWindowWidth, BaseWindowHeight)
+		texts := ctrl.RenderLogicalFrame(canvas, 1.0)
+		if !hasTextContaining(texts, "Рестарт IDE") {
+			t.Fatalf("expected Diagnostics AdviceCard Рестарт IDE button, got %v", texts)
+		}
+		var advRect rectF
+		found := false
+		ctrl.mu.Lock()
+		for _, h := range ctrl.hits {
+			if h.ID == "advice-restart_ide_card" {
+				advRect = h.Rect
+				found = true
+				break
+			}
+		}
+		ctrl.mu.Unlock()
+		if !found {
+			t.Fatal("expected advice-restart_ide_card hit target")
+		}
+
+		ctrl.HandleClick(advRect.X+advRect.W/2, advRect.Y+advRect.H/2)
+		ctrl.WaitBackground()
+
+		b.mu.Lock()
+		rCalls := b.relaunchIDECalls
+		dCalls := b.diagCalls
+		b.mu.Unlock()
+		if rCalls != 1 {
+			t.Fatalf("expected RelaunchAntigravity called once from Diagnostics card, got %d", rCalls)
+		}
+		if dCalls < 1 {
+			t.Fatalf("expected Diagnostics to refresh after restart_ide, diagCalls=%d", dCalls)
+		}
+	})
+
+	t.Run("Update Available banner + IDE restart card have zero overlap across DPI and multi-row regions", func(t *testing.T) {
+		for _, scale := range []float64{1.0, 1.25, 1.5, 2.0} {
+			for _, theme := range []string{"dark", "light"} {
+				b := &stubBackend{
+					status: engine.StatusDTO{
+						State:                  "connected",
+						RTTMs:                  52,
+						SOCKS5Addr:             "127.0.0.1:17898",
+						UpdateState:            "available",
+						UpdateAvailableVersion: "v4.2.9",
+						AvailableRegions: []engine.RegionOptionDTO{
+							{Code: "auto", Label: "Авто"},
+							{Code: "NL", Label: "Нидерланды"},
+							{Code: "AT", Label: "Австрия"},
+							{Code: "SE", Label: "Швеция"},
+							{Code: "FI", Label: "Финляндия"},
+						},
+					},
+					cfg: config.PublicConfigDTO{Mode: "pac", Profile: "auto", Theme: theme},
+				}
+				ctrl := NewController(b, &stubHooks{})
+				cw := int(math.Round(float64(BaseWindowWidth) * scale))
+				ch := int(math.Round(float64(BaseWindowHeight) * scale))
+				canvas := NewCanvas(cw, ch)
+				items := ctrl.RenderLogicalFrame(canvas, scale)
+
+				var nonMono []TextItem
+				for _, it := range items {
+					if it.Rect.X < 0 || it.Rect.Y < 0 || it.Rect.X+it.Rect.W > float64(cw)+0.5 || it.Rect.Y+it.Rect.H > float64(ch)+0.5 {
+						t.Fatalf("[%s @ %.2f] text %q out of bounds: %+v", theme, scale, it.Text, it.Rect)
+					}
+					if it.Font != fontMono {
+						nonMono = append(nonMono, it)
+					}
+				}
+				for i := 0; i < len(nonMono); i++ {
+					for j := i + 1; j < len(nonMono); j++ {
+						if rectsOverlap(nonMono[i].Rect, nonMono[j].Rect) {
+							t.Fatalf("[%s @ %.2f] overlapping texts: %q %+v vs %q %+v",
+								theme, scale, nonMono[i].Text, nonMono[i].Rect, nonMono[j].Text, nonMono[j].Rect)
+						}
+					}
+				}
+			}
 		}
 	})
 }

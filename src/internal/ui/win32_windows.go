@@ -239,9 +239,13 @@ const (
 	tpmBottomAl = 0x0020
 	tpmRightAl  = 0x0008
 
-	menuShowID   = 1001
-	menuToggleID = 1002
-	menuExitID   = 1003
+	menuShowID       = 1001
+	menuToggleID     = 1002
+	menuExitID       = 1003
+	menuRestartIDEID = 1004
+
+	elevatedTUNLaunchParams = "-mode=tun -connect -replace"
+	trayRestartIDELabel     = "Перезапустить Antigravity в туннеле"
 
 	dwmUseImmersiveDarkMode   = 20
 	dwmWindowCornerPreference = 33
@@ -865,7 +869,7 @@ func (w *nativeWindow) LaunchElevatedForTUN() error {
 	hwnd := w.hwnd.Load()
 	verb := safeUTF16Ptr("runas")
 	target := safeUTF16Ptr(exePath)
-	params := safeUTF16Ptr("-mode=tun -connect")
+	params := safeUTF16Ptr(elevatedTUNLaunchParams)
 	ret, _, callErr := procShellExecuteW.Call(
 		hwnd,
 		uintptr(unsafe.Pointer(verb)),
@@ -1320,6 +1324,26 @@ func RunNativeWithOptions(b Backend, opts RunOptions) error {
 		w.ctrl.ToggleConnect()
 	}
 
+	stopStartupRefresh := make(chan struct{})
+	defer close(stopStartupRefresh)
+	if os.Getenv("PIXEL_TEST_LOCAL_SANDBOX") != "1" {
+		safeGo("startup_manifest_refresh", func() {
+			for _, delay := range []time.Duration{3 * time.Second, 5 * time.Second} {
+				timer := time.NewTimer(delay)
+				select {
+				case <-stopStartupRefresh:
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+				if w.hwnd.Load() == 0 {
+					return
+				}
+				w.ctrl.RefreshAsync()
+			}
+		})
+	}
+
 	var m msgWin
 	for {
 		ret, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
@@ -1662,14 +1686,17 @@ func (w *nativeWindow) showTrayMenu() {
 
 	s1 := safeUTF16Ptr("Показать окно")
 	s2 := safeUTF16Ptr(toggleLabel)
+	sRestart := safeUTF16Ptr(trayRestartIDELabel)
 	s3 := safeUTF16Ptr("Выход")
 
 	procAppendMenuW.Call(menu, mfString, menuShowID, uintptr(unsafe.Pointer(s1)))
 	procAppendMenuW.Call(menu, mfString, menuToggleID, uintptr(unsafe.Pointer(s2)))
+	procAppendMenuW.Call(menu, mfString, menuRestartIDEID, uintptr(unsafe.Pointer(sRestart)))
 	procAppendMenuW.Call(menu, mfSeparator, 0, 0)
 	procAppendMenuW.Call(menu, mfString, menuExitID, uintptr(unsafe.Pointer(s3)))
 	runtime.KeepAlive(s1)
 	runtime.KeepAlive(s2)
+	runtime.KeepAlive(sRestart)
 	runtime.KeepAlive(s3)
 
 	var pt pointWin
@@ -1678,6 +1705,23 @@ func (w *nativeWindow) showTrayMenu() {
 	procSetForegroundWindow.Call(hwnd)
 	procTrackPopupMenu.Call(menu, tpmBottomAl|tpmRightAl, uintptr(pt.X), uintptr(pt.Y), 0, hwnd, 0)
 	procPostMessageW.Call(hwnd, wmNull, 0, 0)
+}
+
+func (w *nativeWindow) handleTrayCommand(hwnd uintptr, cmdID uintptr) {
+	switch cmdID {
+	case menuShowID:
+		w.restoreFromTray()
+	case menuToggleID:
+		if w.ctrl != nil {
+			w.ctrl.ToggleConnect()
+		}
+	case menuRestartIDEID:
+		if w.ctrl != nil {
+			w.ctrl.TriggerRestartIDE()
+		}
+	case menuExitID:
+		w.beginQuit(hwnd)
+	}
 }
 
 func (w *nativeWindow) restoreFromTray() {
@@ -2186,14 +2230,7 @@ func (w *nativeWindow) wndProc(hwnd uintptr, msg uint32, wp, lp uintptr) (ret ui
 		return 0
 
 	case wmCommand:
-		switch wp & 0xFFFF {
-		case menuShowID:
-			w.restoreFromTray()
-		case menuToggleID:
-			w.ctrl.ToggleConnect()
-		case menuExitID:
-			w.beginQuit(hwnd)
-		}
+		w.handleTrayCommand(hwnd, wp&0xFFFF)
 		return 0
 
 	case wmActivate:

@@ -27,7 +27,7 @@ import (
 
 const (
 	// AppVersion is the canonical PixelTunnel_v4 application semver tag.
-	AppVersion = "v4.2.7"
+	AppVersion = "v4.2.8"
 
 	// PlatformAssetKeyWindowsV4AMD64 is the manifest platform_assets key for PixelTunnel_v4 Windows amd64 builds.
 	PlatformAssetKeyWindowsV4AMD64 = "windows_v4_amd64"
@@ -738,9 +738,18 @@ func moveOrCopyUpdateFile(src, dst string) error {
 func buildReplacementExecCommand(exePath string, extraArgs []string) *exec.Cmd {
 	args := make([]string, 0, len(extraArgs)+1)
 	args = append(args, "--replace")
+	seenBool := map[string]bool{"--replace": true}
 	for _, a := range extraArgs {
 		trimmed := strings.TrimSpace(a)
-		if trimmed == "" || trimmed == "--replace" {
+		if trimmed == "" {
+			continue
+		}
+		if trimmed == "--replace" || trimmed == "--connect" || trimmed == "--tray" {
+			if seenBool[trimmed] {
+				continue
+			}
+			seenBool[trimmed] = true
+			args = append(args, trimmed)
 			continue
 		}
 		args = append(args, a)

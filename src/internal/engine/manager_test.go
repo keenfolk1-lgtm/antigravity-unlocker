@@ -837,62 +837,77 @@ func testUpdateManifestDoc(ver, sha string) *core.ManifestDocument {
 	}
 }
 
-func TestManagerAutoUpdateGuardsAndDeduplication(t *testing.T) {
+func TestManagerUpdateDiscoveryStopsAtAvailableAndDismissWorks(t *testing.T) {
 	sha := strings.Repeat("a", 64)
-	doc := testUpdateManifestDoc("4.2.8", sha)
+	doc429 := testUpdateManifestDoc("4.2.9", sha)
+	doc430 := testUpdateManifestDoc("4.3.0", strings.Repeat("d", 64))
 
-	t.Run("nil quit hook skips automatic update", func(t *testing.T) {
-		t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "")
-		mgr := NewManager(newTestUpdateStore(t))
-		mgr.SetSandboxMode(false)
-		var dlCalls atomic.Int32
-		mgr.downloadUpdateFn = func(context.Context, *core.UpdateCandidate, string, string, func(int64, int64)) error {
-			dlCalls.Add(1)
-			return nil
-		}
-		mgr.checkManifestForAppUpdate(doc)
-		time.Sleep(30 * time.Millisecond)
-		if dlCalls.Load() != 0 {
-			t.Fatalf("expected nil quit hook to skip automatic update, got %d calls", dlCalls.Load())
-		}
-		if st := mgr.Status(); st.UpdateAvailableVersion != "v4.2.8" || st.UpdateState != "" {
-			t.Fatalf("unexpected status with nil quit hook: %+v", st)
-		}
-	})
+	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "")
+	mgr := NewManager(newTestUpdateStore(t))
+	mgr.SetSandboxMode(false)
+	var dlCalls atomic.Int32
+	mgr.downloadUpdateFn = func(context.Context, *core.UpdateCandidate, string, string, func(int64, int64)) error {
+		dlCalls.Add(1)
+		return nil
+	}
+	mgr.SetQuitForUpdateHook(func() {})
 
-	t.Run("PIXEL_TEST_LOCAL_SANDBOX=1 skips automatic update", func(t *testing.T) {
-		t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "1")
-		mgr := NewManager(newTestUpdateStore(t))
-		var dlCalls atomic.Int32
-		mgr.downloadUpdateFn = func(context.Context, *core.UpdateCandidate, string, string, func(int64, int64)) error {
-			dlCalls.Add(1)
-			return nil
-		}
-		mgr.SetQuitForUpdateHook(func() {})
-		mgr.checkManifestForAppUpdate(doc)
-		time.Sleep(30 * time.Millisecond)
-		if dlCalls.Load() != 0 {
-			t.Fatalf("expected sandbox=1 to skip automatic update, got %d calls", dlCalls.Load())
-		}
-	})
+	// Discovery MUST stop at "available" and NEVER auto-download even with quit hook set and sandbox disabled.
+	mgr.checkManifestForAppUpdate(doc429)
+	time.Sleep(30 * time.Millisecond)
+	if dlCalls.Load() != 0 {
+		t.Fatalf("expected discovery to never auto-download, got %d download calls", dlCalls.Load())
+	}
+	st := mgr.Status()
+	if st.UpdateState != "available" || st.UpdateAvailableVersion != "v4.2.9" {
+		t.Fatalf("expected UpdateState=available for v4.2.9, got %+v", st)
+	}
 
-	t.Run("PIXEL_DISABLE_AUTO_UPDATE=1 skips automatic update", func(t *testing.T) {
-		t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "")
-		t.Setenv("PIXEL_DISABLE_AUTO_UPDATE", "1")
-		mgr := NewManager(newTestUpdateStore(t))
-		mgr.SetSandboxMode(false)
-		var dlCalls atomic.Int32
-		mgr.downloadUpdateFn = func(context.Context, *core.UpdateCandidate, string, string, func(int64, int64)) error {
-			dlCalls.Add(1)
-			return nil
-		}
-		mgr.SetQuitForUpdateHook(func() {})
-		mgr.checkManifestForAppUpdate(doc)
-		time.Sleep(30 * time.Millisecond)
-		if dlCalls.Load() != 0 {
-			t.Fatalf("expected PIXEL_DISABLE_AUTO_UPDATE=1 to skip automatic update, got %d calls", dlCalls.Load())
-		}
-	})
+	// DismissUpdate hides banner and suppresses identical version on subsequent manifest checks.
+	mgr.DismissUpdate()
+	st = mgr.Status()
+	if st.UpdateState != "" || st.UpdateAvailableVersion != "" {
+		t.Fatalf("expected dismissed banner to be hidden, got state=%q ver=%q", st.UpdateState, st.UpdateAvailableVersion)
+	}
+	mgr.checkManifestForAppUpdate(doc429)
+	st = mgr.Status()
+	if st.UpdateState != "" || st.UpdateAvailableVersion != "" {
+		t.Fatalf("expected same version v4.2.9 to stay suppressed after dismiss, got state=%q ver=%q", st.UpdateState, st.UpdateAvailableVersion)
+	}
+
+	// Strictly newer version v4.3.0 MUST supersede dismiss and re-show "available" without auto-downloading.
+	mgr.checkManifestForAppUpdate(doc430)
+	time.Sleep(30 * time.Millisecond)
+	if dlCalls.Load() != 0 {
+		t.Fatalf("expected newer version discovery to still never auto-download, got %d calls", dlCalls.Load())
+	}
+	st = mgr.Status()
+	if st.UpdateState != "available" || st.UpdateAvailableVersion != "v4.3.0" {
+		t.Fatalf("expected newer v4.3.0 to re-show available banner, got state=%q ver=%q", st.UpdateState, st.UpdateAvailableVersion)
+	}
+}
+
+func TestBuildUpdateLaunchArgs(t *testing.T) {
+	// Connected GUI launch (empty preserve) adds --connect.
+	if got := strings.Join(buildUpdateLaunchArgs(nil, true, "pac", false), " "); got != "--connect" {
+		t.Fatalf("connected PAC args = %q, want --connect", got)
+	}
+	// Connected tray launch preserves --tray and adds --connect once.
+	if got := strings.Join(buildUpdateLaunchArgs([]string{"--tray", "--tray", "--replace"}, true, "pac", false), " "); got != "--tray --connect" {
+		t.Fatalf("connected tray args = %q, want --tray --connect", got)
+	}
+	// Connected elevated TUN adds --mode tun and --connect.
+	if got := strings.Join(buildUpdateLaunchArgs([]string{"--tray"}, true, "tun", true), " "); got != "--tray --mode tun --connect" {
+		t.Fatalf("connected elevated TUN args = %q, want --tray --mode tun --connect", got)
+	}
+	// Disconnected GUI launch does not force --connect.
+	if got := strings.Join(buildUpdateLaunchArgs([]string{"--tray"}, false, "pac", false), " "); got != "--tray" {
+		t.Fatalf("disconnected tray args = %q, want --tray", got)
+	}
+	// Existing --mode and --connect are preserved without duplication.
+	if got := strings.Join(buildUpdateLaunchArgs([]string{"--mode", "tun", "--connect"}, true, "tun", true), " "); got != "--mode tun --connect" {
+		t.Fatalf("preserved mode+connect args = %q, want --mode tun --connect", got)
+	}
 }
 
 func TestManagerSelfUpdateLifecycleTransitionsAndLaunch(t *testing.T) {
@@ -903,7 +918,7 @@ func TestManagerSelfUpdateLifecycleTransitionsAndLaunch(t *testing.T) {
 	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "")
 
 	sha := strings.Repeat("b", 64)
-	doc := testUpdateManifestDoc("4.2.8", sha)
+	doc := testUpdateManifestDoc("4.2.9", sha)
 
 	var (
 		mu           sync.Mutex
@@ -915,7 +930,10 @@ func TestManagerSelfUpdateLifecycleTransitionsAndLaunch(t *testing.T) {
 		doneCh       = make(chan struct{})
 	)
 
-	mgr.SetPreserveLaunchArgs([]string{"--mode", "tun", "--connect"})
+	mgr.SetPreserveLaunchArgs([]string{"--tray"})
+	mgr.mu.Lock()
+	mgr.running = true
+	mgr.mu.Unlock()
 	mgr.currentExeFn = func() (string, error) {
 		return filepath.Join(filepath.Dir(store.Path()), "PixelTunnel_v4.exe"), nil
 	}
@@ -957,12 +975,21 @@ func TestManagerSelfUpdateLifecycleTransitionsAndLaunch(t *testing.T) {
 		close(doneCh)
 	})
 
+	// Discovery stops at "available".
 	mgr.checkManifestForAppUpdate(doc)
+	if st := mgr.Status(); st.UpdateState != "available" || st.UpdateAvailableVersion != "v4.2.9" {
+		t.Fatalf("expected UpdateState=available before manual trigger, got %+v", st)
+	}
+
+	// User clicks "Обновить" -> TriggerManualUpdate runs full pipeline and appends --connect because tunnel is running.
+	if err := mgr.TriggerManualUpdate(); err != nil {
+		t.Fatalf("TriggerManualUpdate: %v", err)
+	}
 
 	select {
 	case <-doneCh:
 	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for self-update quit hook")
+		t.Fatal("timed out waiting for manual update quit hook")
 	}
 
 	mu.Lock()
@@ -976,8 +1003,8 @@ func TestManagerSelfUpdateLifecycleTransitionsAndLaunch(t *testing.T) {
 	if !strings.HasSuffix(launchedPath, "PixelTunnel_v4.exe") {
 		t.Fatalf("unexpected launchPath %q", launchedPath)
 	}
-	if strings.Join(launchedArgs, " ") != "--mode tun --connect" {
-		t.Fatalf("unexpected preserved launch args: %v", launchedArgs)
+	if strings.Join(launchedArgs, " ") != "--tray --connect" {
+		t.Fatalf("unexpected launch args (expected --tray --connect when running): %v", launchedArgs)
 	}
 	if !quitCalled.Load() {
 		t.Fatal("expected quit hook to be invoked")
@@ -992,7 +1019,7 @@ func TestManagerSelfUpdateFailureAndManualRetry(t *testing.T) {
 	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "")
 
 	sha := strings.Repeat("c", 64)
-	doc := testUpdateManifestDoc("4.2.8", sha)
+	doc := testUpdateManifestDoc("4.2.9", sha)
 
 	var (
 		dlAttempts atomic.Int32
@@ -1035,6 +1062,9 @@ func TestManagerSelfUpdateFailureAndManualRetry(t *testing.T) {
 	mgr.mu.Unlock()
 
 	mgr.checkManifestForAppUpdate(doc)
+	if err := mgr.TriggerManualUpdate(); err != nil {
+		t.Fatalf("first TriggerManualUpdate: %v", err)
+	}
 
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
@@ -1053,22 +1083,22 @@ func TestManagerSelfUpdateFailureAndManualRetry(t *testing.T) {
 		t.Fatal("quit hook must NOT be called when selftest fails")
 	}
 
-	// Automatic re-check with identical candidate must deduplicate (no infinite loop).
+	// Re-checking identical manifest must keep error state and must not auto-retry.
 	mgr.checkManifestForAppUpdate(doc)
 	time.Sleep(30 * time.Millisecond)
-	if dlAttempts.Load() != 1 {
-		t.Fatalf("expected automatic check to deduplicate failed candidate, got %d download attempts", dlAttempts.Load())
+	if dlAttempts.Load() != 1 || mgr.Status().UpdateState != "error" {
+		t.Fatalf("expected error state preserved without auto-retry, attempts=%d state=%q", dlAttempts.Load(), mgr.Status().UpdateState)
 	}
 
-	// Manual TriggerSelfUpdate() resets the guard and retries cleanly.
+	// Manual TriggerManualUpdate() retries cleanly.
 	failVerify.Store(false)
-	if err := mgr.TriggerSelfUpdate(); err != nil {
-		t.Fatalf("TriggerSelfUpdate: %v", err)
+	if err := mgr.TriggerManualUpdate(); err != nil {
+		t.Fatalf("TriggerManualUpdate retry: %v", err)
 	}
 	select {
 	case <-doneCh:
 	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for TriggerSelfUpdate retry completion")
+		t.Fatal("timed out waiting for TriggerManualUpdate retry completion")
 	}
 	if dlAttempts.Load() != 2 || !quitCalled.Load() {
 		t.Fatalf("expected retry attempt=2 and quitCalled=true, got attempts=%d quit=%v", dlAttempts.Load(), quitCalled.Load())

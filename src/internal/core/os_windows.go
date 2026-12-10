@@ -728,16 +728,6 @@ func ShouldAutoPatchAntigravity() bool {
 	return false
 }
 
-// DiscoverAntigravityLanguageServerBinaries is a no-op on Windows unless explicit paths are passed.
-func DiscoverAntigravityLanguageServerBinaries() []string {
-	return nil
-}
-
-// StopLanguageServerProcessesForPath is non-disruptive on Windows.
-func StopLanguageServerProcessesForPath(binPath string) {
-	_ = binPath
-}
-
 // ResignPatchedBinary is a no-op on Windows.
 func ResignPatchedBinary(tmpPath string) error {
 	_ = tmpPath
