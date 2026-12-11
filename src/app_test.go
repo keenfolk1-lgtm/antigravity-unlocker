@@ -729,3 +729,80 @@ func TestAppManualUpdateMethods(t *testing.T) {
 	// DismissUpdate is safe even when idle.
 	app.DismissUpdate()
 }
+
+func TestResolveStartupModeAndSmartTUNTransitions(t *testing.T) {
+	cases := []struct {
+		name        string
+		startupMode string
+		fullFlag    bool
+		fullSet     bool
+		cfgFull     bool
+		wantMode    string
+		wantFull    bool
+		wantOK      bool
+	}{
+		{"tun defaults to Smart TUN when cfgFull false", "tun", false, false, false, "tun", false, true},
+		{"tun preserves cfgFull true when -full-tun omitted", "tun", false, false, true, "tun", true, true},
+		{"tun -full-tun=false overrides cfgFull true", "tun", false, true, true, "tun", false, true},
+		{"tun -full-tun enables Full TUN", "tun", true, true, false, "tun", true, true},
+		{"smart-tun forces Smart TUN", "smart-tun", true, true, true, "tun", false, true},
+		{"full-tun forces Full TUN", "full-tun", false, false, false, "tun", true, true},
+		{"pac resets to pac", "pac", true, true, true, "pac", false, true},
+		{"empty returns ok=false", "", false, false, false, "", false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mode, full, ok := resolveStartupMode(tc.startupMode, tc.fullFlag, tc.fullSet, tc.cfgFull)
+			if mode != tc.wantMode || full != tc.wantFull || ok != tc.wantOK {
+				t.Fatalf("got (%q, %v, %v), want (%q, %v, %v)", mode, full, ok, tc.wantMode, tc.wantFull, tc.wantOK)
+			}
+		})
+	}
+
+	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "1")
+	app, err := NewApp(filepath.Join(t.TempDir(), "config.json"))
+	if err != nil {
+		t.Fatalf("NewApp: %v", err)
+	}
+	defer func() { _, _ = app.Disconnect() }()
+
+	if _, err := app.Connect(); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	if _, err := app.SetMode("tun", false); err != nil {
+		t.Fatalf("SetMode(tun, false): %v", err)
+	}
+	if cfg := app.GetConfig(); cfg.Mode != "tun" || cfg.FullTUN {
+		t.Fatalf("expected Smart TUN config, got %+v", cfg)
+	}
+	passportSmart := app.BuildSupportPassport(diag.CausalReport{
+		RootCauseID: "CAUSE_IDLE",
+		Severity:    "ok",
+		SystemInfo:  map[string]string{"mode": "tun", "tun_active": "true", "tun_direct_ip": "sandbox"},
+	}, nil)
+	if !strings.Contains(passportSmart, "scope=smart") {
+		t.Fatalf("expected scope=smart in Smart TUN passport:\n%s", passportSmart)
+	}
+
+	if _, err := app.SetMode("tun", true); err != nil {
+		t.Fatalf("SetMode(tun, true): %v", err)
+	}
+	if cfg := app.GetConfig(); cfg.Mode != "tun" || !cfg.FullTUN {
+		t.Fatalf("expected Full TUN config, got %+v", cfg)
+	}
+	passportFull := app.BuildSupportPassport(diag.CausalReport{
+		RootCauseID: "CAUSE_IDLE",
+		Severity:    "ok",
+		SystemInfo:  map[string]string{"mode": "tun", "tun_active": "true", "tun_direct_ip": "sandbox"},
+	}, nil)
+	if !strings.Contains(passportFull, "scope=full") {
+		t.Fatalf("expected scope=full in Full TUN passport:\n%s", passportFull)
+	}
+
+	if msg, err := app.ExecuteAdviceAction("switch_smart_tun"); err != nil || msg == "" {
+		t.Fatalf("ExecuteAdviceAction(switch_smart_tun): msg=%q err=%v", msg, err)
+	}
+	if cfg := app.GetConfig(); cfg.Mode != "tun" || cfg.FullTUN {
+		t.Fatalf("expected Smart TUN after switch_smart_tun advice, got %+v", cfg)
+	}
+}

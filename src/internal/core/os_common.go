@@ -12,23 +12,34 @@ import (
 )
 
 var (
-	sockTableCacheMu sync.Mutex
-	tcpTableCached   []SocketProcessInfo
-	tcpTableAt       time.Time
-	udpTableCached   []SocketProcessInfo
-	udpTableAt       time.Time
+	sockTableCacheMu   sync.Mutex
+	tcpTableCached     []SocketProcessInfo
+	tcpTableAt         time.Time
+	udpTableCached     []SocketProcessInfo
+	udpTableAt         time.Time
+	listTCPSocketsFn   = ListActiveTCPSockets
+	listUDPSocketsFn   = ListActiveUDPSockets
 )
 
 func listActiveTCPSocketsCached() []SocketProcessInfo {
+	socks, _ := listActiveTCPSocketsCachedState()
+	return socks
+}
+
+func listActiveTCPSocketsCachedState() ([]SocketProcessInfo, bool) {
 	sockTableCacheMu.Lock()
 	if time.Since(tcpTableAt) < 250*time.Millisecond && tcpTableCached != nil {
 		out := tcpTableCached
 		sockTableCacheMu.Unlock()
-		return out
+		return out, true
 	}
 	sockTableCacheMu.Unlock()
 
-	fresh := ListActiveTCPSockets()
+	return refreshActiveTCPSockets(), false
+}
+
+func refreshActiveTCPSockets() []SocketProcessInfo {
+	fresh := listTCPSocketsFn()
 	sockTableCacheMu.Lock()
 	tcpTableCached = fresh
 	tcpTableAt = time.Now()
@@ -37,15 +48,24 @@ func listActiveTCPSocketsCached() []SocketProcessInfo {
 }
 
 func listActiveUDPSocketsCached() []SocketProcessInfo {
+	socks, _ := listActiveUDPSocketsCachedState()
+	return socks
+}
+
+func listActiveUDPSocketsCachedState() ([]SocketProcessInfo, bool) {
 	sockTableCacheMu.Lock()
 	if time.Since(udpTableAt) < 250*time.Millisecond && udpTableCached != nil {
 		out := udpTableCached
 		sockTableCacheMu.Unlock()
-		return out
+		return out, true
 	}
 	sockTableCacheMu.Unlock()
 
-	fresh := ListActiveUDPSockets()
+	return refreshActiveUDPSockets(), false
+}
+
+func refreshActiveUDPSockets() []SocketProcessInfo {
+	fresh := listUDPSocketsFn()
 	sockTableCacheMu.Lock()
 	udpTableCached = fresh
 	udpTableAt = time.Now()
@@ -75,6 +95,7 @@ var aiProcessKeywords = []string{
 	"antigravity",
 	"language_server",
 	"cursor",
+	"windsurf",
 	"claude",
 	"codex",
 	"gemini",
@@ -128,6 +149,46 @@ func ResolveAIProcessAncestor(pid int, leafName string, tree map[int]ProcessTree
 	return false, ""
 }
 
+func matchUDPSockets(socks []SocketProcessInfo, srcStr string, srcPort int) (int, string) {
+	var bestPID int
+	var bestProc string
+	for _, s := range socks {
+		if s.LocalPort == srcPort && (srcStr == "" || s.LocalAddr == srcStr || s.LocalAddr == "0.0.0.0") {
+			bestPID, bestProc = s.PID, s.Process
+			if s.LocalAddr == srcStr {
+				break
+			}
+		}
+	}
+	return bestPID, bestProc
+}
+
+func matchTCPSockets(socks []SocketProcessInfo, srcStr string, srcPort int, dstStr string, dstPort int) (int, string) {
+	// Pass 1: exact 5-tuple match (catches both ESTABLISHED and SYN_SENT sockets).
+	for _, s := range socks {
+		if s.LocalPort == srcPort && (dstPort <= 0 || s.RemotePort == dstPort) &&
+			(dstStr == "" || s.RemoteIP == dstStr) &&
+			(srcStr == "" || s.LocalAddr == srcStr) {
+			return s.PID, s.Process
+		}
+	}
+	// Pass 2: (srcPort, dstPort) match.
+	if dstPort > 0 {
+		for _, s := range socks {
+			if s.LocalPort == srcPort && s.RemotePort == dstPort {
+				return s.PID, s.Process
+			}
+		}
+	}
+	// Pass 3: srcPort match.
+	for _, s := range socks {
+		if s.LocalPort == srcPort {
+			return s.PID, s.Process
+		}
+	}
+	return 0, ""
+}
+
 // LookupProcessByTuple resolves a pre-NAT 5-tuple (proto, srcIP, srcPort, dstIP, dstPort) to
 // its owning PID, executable name, and AI IDE ancestor inheritance BEFORE TUN NAT rewrite.
 func LookupProcessByTuple(proto string, srcIP net.IP, srcPort int, dstIP net.IP, dstPort int) (pid int, proc string, isAI bool, rootIDE string) {
@@ -154,43 +215,16 @@ func LookupProcessByTuple(proto string, srcIP net.IP, srcPort int, dstIP net.IP,
 	var bestPID int
 	var bestProc string
 	if strings.EqualFold(proto, "udp") {
-		socks := listActiveUDPSocketsCached()
-		for _, s := range socks {
-			if s.LocalPort == srcPort && (srcStr == "" || s.LocalAddr == srcStr || s.LocalAddr == "0.0.0.0") {
-				bestPID, bestProc = s.PID, s.Process
-				if s.LocalAddr == srcStr {
-					break
-				}
-			}
+		socks, fromCache := listActiveUDPSocketsCachedState()
+		bestPID, bestProc = matchUDPSockets(socks, srcStr, srcPort)
+		if bestPID == 0 && fromCache {
+			bestPID, bestProc = matchUDPSockets(refreshActiveUDPSockets(), srcStr, srcPort)
 		}
 	} else {
-		socks := listActiveTCPSocketsCached()
-		// Pass 1: exact 5-tuple match (catches both ESTABLISHED and SYN_SENT sockets).
-		for _, s := range socks {
-			if s.LocalPort == srcPort && (dstPort <= 0 || s.RemotePort == dstPort) &&
-				(dstStr == "" || s.RemoteIP == dstStr) &&
-				(srcStr == "" || s.LocalAddr == srcStr) {
-				bestPID, bestProc = s.PID, s.Process
-				break
-			}
-		}
-		// Pass 2: (srcPort, dstPort) match.
-		if bestPID == 0 && dstPort > 0 {
-			for _, s := range socks {
-				if s.LocalPort == srcPort && s.RemotePort == dstPort {
-					bestPID, bestProc = s.PID, s.Process
-					break
-				}
-			}
-		}
-		// Pass 3: srcPort match.
-		if bestPID == 0 {
-			for _, s := range socks {
-				if s.LocalPort == srcPort {
-					bestPID, bestProc = s.PID, s.Process
-					break
-				}
-			}
+		socks, fromCache := listActiveTCPSocketsCachedState()
+		bestPID, bestProc = matchTCPSockets(socks, srcStr, srcPort, dstStr, dstPort)
+		if bestPID == 0 && fromCache {
+			bestPID, bestProc = matchTCPSockets(refreshActiveTCPSockets(), srcStr, srcPort, dstStr, dstPort)
 		}
 	}
 	if bestPID == 0 {
@@ -250,24 +284,32 @@ func isIPIn17216Range(ip net.IP) bool {
 	return v4[0] == 172 && v4[1] >= 16 && v4[1] <= 31
 }
 
+func matchConnectionSocket(socks []SocketProcessInfo, localPort, targetHTTPPort, targetSOCKSPort int) (int, string) {
+	for _, s := range socks {
+		if s.LocalPort == localPort && (s.RemotePort == targetHTTPPort || s.RemotePort == targetSOCKSPort || s.RemotePort == 0) {
+			return s.PID, s.Process
+		}
+	}
+	for _, s := range socks {
+		if s.LocalPort == localPort {
+			return s.PID, s.Process
+		}
+	}
+	return 0, ""
+}
+
 // LookupProcessForConnection matches a local TCP client address (e.g. 127.0.0.1:54321) to its owning PID/process.
 func LookupProcessForConnection(localAddr net.Addr, targetHTTPPort, targetSOCKSPort int) (int, string) {
 	tcpAddr, ok := localAddr.(*net.TCPAddr)
 	if !ok || tcpAddr == nil || tcpAddr.Port <= 0 {
 		return 0, ""
 	}
-	socks := listActiveTCPSocketsCached()
-	for _, s := range socks {
-		if s.LocalPort == tcpAddr.Port && (s.RemotePort == targetHTTPPort || s.RemotePort == targetSOCKSPort || s.RemotePort == 0) {
-			return s.PID, s.Process
-		}
+	socks, fromCache := listActiveTCPSocketsCachedState()
+	pid, proc := matchConnectionSocket(socks, tcpAddr.Port, targetHTTPPort, targetSOCKSPort)
+	if pid == 0 && fromCache {
+		pid, proc = matchConnectionSocket(refreshActiveTCPSockets(), tcpAddr.Port, targetHTTPPort, targetSOCKSPort)
 	}
-	for _, s := range socks {
-		if s.LocalPort == tcpAddr.Port {
-			return s.PID, s.Process
-		}
-	}
-	return 0, ""
+	return pid, proc
 }
 
 var (

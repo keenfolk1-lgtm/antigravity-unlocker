@@ -244,8 +244,10 @@ const (
 	menuExitID       = 1003
 	menuRestartIDEID = 1004
 
-	elevatedTUNLaunchParams = "-mode=tun -connect -replace"
-	trayRestartIDELabel     = "Перезапустить Antigravity в туннеле"
+	elevatedTUNLaunchParams      = "-mode=tun -connect -replace"
+	elevatedSmartTUNLaunchParams = "-mode=smart-tun -connect -replace"
+	elevatedFullTUNLaunchParams  = "-mode=full-tun -connect -replace"
+	trayRestartIDELabel          = "Перезапустить Antigravity в туннеле"
 
 	dwmUseImmersiveDarkMode   = 20
 	dwmWindowCornerPreference = 33
@@ -848,7 +850,14 @@ func (w *nativeWindow) OpenExternalURL(url string) {
 	})
 }
 
-func (w *nativeWindow) LaunchElevatedForTUN() error {
+func elevatedTUNParams(fullTUN bool) string {
+	if fullTUN {
+		return elevatedFullTUNLaunchParams
+	}
+	return elevatedSmartTUNLaunchParams
+}
+
+func (w *nativeWindow) LaunchElevatedForTUN(fullTUN bool) error {
 	exePath, err := os.Executable()
 	if err != nil || strings.TrimSpace(exePath) == "" {
 		return fmt.Errorf("не найден путь к PixelTunnel_v4.exe: %w", err)
@@ -869,7 +878,7 @@ func (w *nativeWindow) LaunchElevatedForTUN() error {
 	hwnd := w.hwnd.Load()
 	verb := safeUTF16Ptr("runas")
 	target := safeUTF16Ptr(exePath)
-	params := safeUTF16Ptr(elevatedTUNLaunchParams)
+	params := safeUTF16Ptr(elevatedTUNParams(fullTUN))
 	ret, _, callErr := procShellExecuteW.Call(
 		hwnd,
 		uintptr(unsafe.Pointer(verb)),

@@ -20,11 +20,19 @@ import (
 func main() {
 	selftest := flag.Bool("selftest", false, "Run isolated headless self-test and exit without opening UI")
 	probeLive := flag.Bool("probe-live", false, "Run isolated non-disruptive live PWP-5 upstream probe without mutating Windows proxy")
-	modeFlag := flag.String("mode", "", "Startup routing mode override (pac or tun)")
+	modeFlag := flag.String("mode", "", "Startup routing mode override (pac, tun, smart-tun, or full-tun)")
+	fullTUNFlag := flag.Bool("full-tun", false, "Route all non-RU traffic through TUN (full VPN mode)")
 	connectFlag := flag.Bool("connect", false, "Automatically connect tunnel on startup")
 	trayFlag := flag.Bool("tray", false, "Start minimized in the Windows system tray")
 	replaceFlag := flag.Bool("replace", false, "Replace any running PixelTunnel instance during startup/self-update")
 	flag.Parse()
+
+	fullTUNSet := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "full-tun" {
+			fullTUNSet = true
+		}
+	})
 
 	if *probeLive {
 		os.Exit(runLiveProbe())
@@ -94,17 +102,14 @@ func main() {
 		StartInTray:   *trayFlag,
 		OnPowerResume: func() { app.OnSystemResume("power_resume") },
 	}
-	switch startupMode {
-	case "tun":
-		if _, setErr := app.SetMode("tun", true); setErr != nil {
-			ui.LogFatalError("startup SetMode(tun)", setErr)
-			opts.StartupToast = "TUN не активирован: " + setErr.Error()
-			opts.StartupTone = "err"
-			opts.AutoConnect = false
-		}
-	case "pac":
-		if _, setErr := app.SetMode("pac", false); setErr != nil {
-			ui.LogFatalError("startup SetMode(pac)", setErr)
+	if targetMode, wantFullTUN, ok := resolveStartupMode(startupMode, *fullTUNFlag, fullTUNSet, app.GetConfig().FullTUN); ok {
+		if _, setErr := app.SetMode(targetMode, wantFullTUN); setErr != nil {
+			ui.LogFatalError(fmt.Sprintf("startup SetMode(%s)", targetMode), setErr)
+			if targetMode == "tun" {
+				opts.StartupToast = "TUN не активирован: " + setErr.Error()
+				opts.StartupTone = "err"
+				opts.AutoConnect = false
+			}
 		}
 	}
 
@@ -161,11 +166,29 @@ func runSelfTest(app *App) int {
 	return 0
 }
 
+func resolveStartupMode(startupMode string, fullTUNFlag, fullTUNSet, cfgFullTUN bool) (string, bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(startupMode)) {
+	case "tun":
+		if fullTUNSet {
+			return "tun", fullTUNFlag, true
+		}
+		return "tun", cfgFullTUN, true
+	case "smart-tun":
+		return "tun", false, true
+	case "full-tun":
+		return "tun", true, true
+	case "pac":
+		return "pac", false, true
+	default:
+		return "", false, false
+	}
+}
+
 func extractPreserveLaunchArgs() []string {
 	var args []string
 	flag.Visit(func(f *flag.Flag) {
 		switch f.Name {
-		case "connect", "tray":
+		case "connect", "tray", "full-tun":
 			if f.Value.String() == "true" {
 				args = append(args, "--"+f.Name)
 			}

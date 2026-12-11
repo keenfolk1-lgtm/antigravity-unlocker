@@ -777,3 +777,94 @@ func TestEvaluateCausalityHydra16ProfileSuggestsAuto(t *testing.T) {
 		})
 	}
 }
+
+func TestEvaluateCausalityCLINeedsTUNAndPassportScope(t *testing.T) {
+	for _, proc := range []string{"codex.exe", "claude.exe", "Gemini.exe", "Cursor.exe", "windsurf.exe"} {
+		t.Run("CLI leak "+proc, func(t *testing.T) {
+			rep := EvaluateCausality(SignalSnapshot{
+				Symptom:           "full",
+				InternetReachable: true,
+				PACReachable:      true,
+				PACPort:           17900,
+				EngineState:       "connected",
+				Mode:              "pac",
+				TUNActive:         false,
+				IDELeakedCount:    2,
+				IDELeakedProc:     proc,
+			})
+			if rep.RootCauseID != "CAUSE_CLI_NEEDS_TUN" || rep.Severity != "warn" {
+				t.Fatalf("got root=%q severity=%q, want CAUSE_CLI_NEEDS_TUN/warn (causes=%+v)", rep.RootCauseID, rep.Severity, rep.RootCauses)
+			}
+			for _, rc := range rep.RootCauses {
+				if rc.ID == "CAUSE_IDE_LAUNCHED_BEFORE_TUNNEL" {
+					t.Fatalf("unexpected CAUSE_IDE_LAUNCHED_BEFORE_TUNNEL for CLI process %q", proc)
+				}
+			}
+			if len(rep.Actions) == 0 || rep.Actions[0].Action != "switch_smart_tun" || rep.Actions[0].ButtonLabel != "Точечный TUN" {
+				t.Fatalf("expected switch_smart_tun AdviceCard, got %+v", rep.Actions)
+			}
+			if rep.Nodes[3].ID != "hygiene" || rep.Nodes[3].Summary != "CLI без TUN" || rep.Nodes[3].State != "warn" {
+				t.Fatalf("unexpected hygiene node: %+v", rep.Nodes[3])
+			}
+		})
+	}
+
+	t.Run("CLI leak ignored when TUNActive is true", func(t *testing.T) {
+		rep := EvaluateCausality(SignalSnapshot{
+			InternetReachable: true,
+			EngineState:       "connected",
+			Mode:              "tun",
+			TUNActive:         true,
+			TUNProbeRan:       true,
+			TUNAdapterUp:      true,
+			AIReachable:       true,
+			IDELeakedCount:    2,
+			IDELeakedProc:     "codex.exe",
+		})
+		if rep.RootCauseID == "CAUSE_CLI_NEEDS_TUN" {
+			t.Fatalf("did not expect CAUSE_CLI_NEEDS_TUN when TUNActive is true")
+		}
+	})
+
+	t.Run("Antigravity and language_server still emit CAUSE_IDE_LAUNCHED_BEFORE_TUNNEL", func(t *testing.T) {
+		for _, proc := range []string{"Antigravity.exe", "language_server.exe"} {
+			rep := EvaluateCausality(SignalSnapshot{
+				Symptom:           "antigravity",
+				InternetReachable: true,
+				PACReachable:      true,
+				PACPort:           17900,
+				EngineState:       "connected",
+				Mode:              "pac",
+				IDELeakedCount:    3,
+				IDELeakedProc:     proc,
+			})
+			if rep.RootCauseID != "CAUSE_IDE_LAUNCHED_BEFORE_TUNNEL" {
+				t.Fatalf("proc %q: RootCauseID = %q, want CAUSE_IDE_LAUNCHED_BEFORE_TUNNEL", proc, rep.RootCauseID)
+			}
+			if rep.Nodes[3].Summary != "IDE без прокси" {
+				t.Fatalf("proc %q: hygiene summary = %q, want IDE без прокси", proc, rep.Nodes[3].Summary)
+			}
+		}
+	})
+
+	t.Run("BuildSupportPassport includes scope=smart or scope=full", func(t *testing.T) {
+		rep := CausalReport{
+			RootCauseID: "OK_HEALTHY",
+			Severity:    "ok",
+			SystemInfo: map[string]string{
+				"mode":           "tun",
+				"tun_active":     "true",
+				"tun_adapter_up": "true",
+				"tun_direct_ip":  "95.165.42.19",
+			},
+		}
+		smartTxt := BuildSupportPassport(rep, nil, PassportEnv{Mode: "tun", FullTUN: false})
+		if !strings.Contains(smartTxt, "TUN: active=true | up=true | direct_ip=95.165.*.* | last_err=none | scope=smart") {
+			t.Fatalf("expected scope=smart in passport:\n%s", smartTxt)
+		}
+		fullTxt := BuildSupportPassport(rep, nil, PassportEnv{Mode: "tun", FullTUN: true})
+		if !strings.Contains(fullTxt, "TUN: active=true | up=true | direct_ip=95.165.*.* | last_err=none | scope=full") {
+			t.Fatalf("expected scope=full in passport:\n%s", fullTxt)
+		}
+	})
+}

@@ -839,7 +839,7 @@ func testUpdateManifestDoc(ver, sha string) *core.ManifestDocument {
 
 func TestManagerUpdateDiscoveryStopsAtAvailableAndDismissWorks(t *testing.T) {
 	sha := strings.Repeat("a", 64)
-	doc429 := testUpdateManifestDoc("4.2.9", sha)
+	doc4210 := testUpdateManifestDoc("4.2.10", sha)
 	doc430 := testUpdateManifestDoc("4.3.0", strings.Repeat("d", 64))
 
 	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "")
@@ -853,14 +853,14 @@ func TestManagerUpdateDiscoveryStopsAtAvailableAndDismissWorks(t *testing.T) {
 	mgr.SetQuitForUpdateHook(func() {})
 
 	// Discovery MUST stop at "available" and NEVER auto-download even with quit hook set and sandbox disabled.
-	mgr.checkManifestForAppUpdate(doc429)
+	mgr.checkManifestForAppUpdate(doc4210)
 	time.Sleep(30 * time.Millisecond)
 	if dlCalls.Load() != 0 {
 		t.Fatalf("expected discovery to never auto-download, got %d download calls", dlCalls.Load())
 	}
 	st := mgr.Status()
-	if st.UpdateState != "available" || st.UpdateAvailableVersion != "v4.2.9" {
-		t.Fatalf("expected UpdateState=available for v4.2.9, got %+v", st)
+	if st.UpdateState != "available" || st.UpdateAvailableVersion != "v4.2.10" {
+		t.Fatalf("expected UpdateState=available for v4.2.10, got %+v", st)
 	}
 
 	// DismissUpdate hides banner and suppresses identical version on subsequent manifest checks.
@@ -869,10 +869,10 @@ func TestManagerUpdateDiscoveryStopsAtAvailableAndDismissWorks(t *testing.T) {
 	if st.UpdateState != "" || st.UpdateAvailableVersion != "" {
 		t.Fatalf("expected dismissed banner to be hidden, got state=%q ver=%q", st.UpdateState, st.UpdateAvailableVersion)
 	}
-	mgr.checkManifestForAppUpdate(doc429)
+	mgr.checkManifestForAppUpdate(doc4210)
 	st = mgr.Status()
 	if st.UpdateState != "" || st.UpdateAvailableVersion != "" {
-		t.Fatalf("expected same version v4.2.9 to stay suppressed after dismiss, got state=%q ver=%q", st.UpdateState, st.UpdateAvailableVersion)
+		t.Fatalf("expected same version v4.2.10 to stay suppressed after dismiss, got state=%q ver=%q", st.UpdateState, st.UpdateAvailableVersion)
 	}
 
 	// Strictly newer version v4.3.0 MUST supersede dismiss and re-show "available" without auto-downloading.
@@ -889,23 +889,27 @@ func TestManagerUpdateDiscoveryStopsAtAvailableAndDismissWorks(t *testing.T) {
 
 func TestBuildUpdateLaunchArgs(t *testing.T) {
 	// Connected GUI launch (empty preserve) adds --connect.
-	if got := strings.Join(buildUpdateLaunchArgs(nil, true, "pac", false), " "); got != "--connect" {
+	if got := strings.Join(buildUpdateLaunchArgs(nil, true, "pac", false, false), " "); got != "--connect" {
 		t.Fatalf("connected PAC args = %q, want --connect", got)
 	}
 	// Connected tray launch preserves --tray and adds --connect once.
-	if got := strings.Join(buildUpdateLaunchArgs([]string{"--tray", "--tray", "--replace"}, true, "pac", false), " "); got != "--tray --connect" {
+	if got := strings.Join(buildUpdateLaunchArgs([]string{"--tray", "--tray", "--replace"}, true, "pac", false, false), " "); got != "--tray --connect" {
 		t.Fatalf("connected tray args = %q, want --tray --connect", got)
 	}
-	// Connected elevated TUN adds --mode tun and --connect.
-	if got := strings.Join(buildUpdateLaunchArgs([]string{"--tray"}, true, "tun", true), " "); got != "--tray --mode tun --connect" {
-		t.Fatalf("connected elevated TUN args = %q, want --tray --mode tun --connect", got)
+	// Connected elevated Smart TUN adds --mode tun (without --full-tun) and --connect.
+	if got := strings.Join(buildUpdateLaunchArgs([]string{"--tray"}, true, "tun", false, true), " "); got != "--tray --mode tun --connect" {
+		t.Fatalf("connected elevated Smart TUN args = %q, want --tray --mode tun --connect", got)
+	}
+	// Connected elevated Full TUN adds --mode tun --full-tun and --connect.
+	if got := strings.Join(buildUpdateLaunchArgs([]string{"--tray"}, true, "tun", true, true), " "); got != "--tray --mode tun --full-tun --connect" {
+		t.Fatalf("connected elevated Full TUN args = %q, want --tray --mode tun --full-tun --connect", got)
 	}
 	// Disconnected GUI launch does not force --connect.
-	if got := strings.Join(buildUpdateLaunchArgs([]string{"--tray"}, false, "pac", false), " "); got != "--tray" {
+	if got := strings.Join(buildUpdateLaunchArgs([]string{"--tray"}, false, "pac", false, false), " "); got != "--tray" {
 		t.Fatalf("disconnected tray args = %q, want --tray", got)
 	}
 	// Existing --mode and --connect are preserved without duplication.
-	if got := strings.Join(buildUpdateLaunchArgs([]string{"--mode", "tun", "--connect"}, true, "tun", true), " "); got != "--mode tun --connect" {
+	if got := strings.Join(buildUpdateLaunchArgs([]string{"--mode", "tun", "--connect"}, true, "tun", false, true), " "); got != "--mode tun --connect" {
 		t.Fatalf("preserved mode+connect args = %q, want --mode tun --connect", got)
 	}
 }
@@ -918,7 +922,7 @@ func TestManagerSelfUpdateLifecycleTransitionsAndLaunch(t *testing.T) {
 	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "")
 
 	sha := strings.Repeat("b", 64)
-	doc := testUpdateManifestDoc("4.2.9", sha)
+	doc := testUpdateManifestDoc("4.2.10", sha)
 
 	var (
 		mu           sync.Mutex
@@ -977,7 +981,7 @@ func TestManagerSelfUpdateLifecycleTransitionsAndLaunch(t *testing.T) {
 
 	// Discovery stops at "available".
 	mgr.checkManifestForAppUpdate(doc)
-	if st := mgr.Status(); st.UpdateState != "available" || st.UpdateAvailableVersion != "v4.2.9" {
+	if st := mgr.Status(); st.UpdateState != "available" || st.UpdateAvailableVersion != "v4.2.10" {
 		t.Fatalf("expected UpdateState=available before manual trigger, got %+v", st)
 	}
 
@@ -1019,7 +1023,7 @@ func TestManagerSelfUpdateFailureAndManualRetry(t *testing.T) {
 	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "")
 
 	sha := strings.Repeat("c", 64)
-	doc := testUpdateManifestDoc("4.2.9", sha)
+	doc := testUpdateManifestDoc("4.2.10", sha)
 
 	var (
 		dlAttempts atomic.Int32

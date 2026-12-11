@@ -1,5 +1,13 @@
 # История версий PixelTunnel
 
+## v4.2.9
+
+- **Точечный TUN по умолчанию и переключатель «Весь ПК (VPN)» (`internal/ui/`, `internal/engine/`, `main.go`):** при включении режима TUN теперь по умолчанию активируется **«Точечный (TUN)»** (`FullTUN=false`) — через туннель идут только AI/CLI-инструменты и списочные домены без перенаправления остального трафика ПК; на карточке TUN добавлен переключатель `«Весь ПК (VPN): Выкл / Вкл»`, поддержаны флаги `--mode=smart-tun` / `--mode=full-tun` / `--full-tun` (с сохранением при UAC и перезапуске после обновления), а также различимые статусы в панели настроек и трее.
+- **Исправление SNI для `process_ai_tree` (`internal/core/tun_windows.go`, `os_common.go`):** при подключении `codex.exe`, `claude.exe`, `gemini`, `cursor`, `windsurf` по сырому IP сохранённый `peekedSNI` подставляется в `OpenStreamWithPayload` вместо голого IP (без обхода ECH cover-доменов); явные правила прямого доступа (`private_ip`, `self_bypass`, `custom_direct`, `direct_tld`, `direct_builtin`, `ru_cidr`) больше не переопределяются на `PROXY`; добавлено принудительное обновление кэша сокетов при промахе `SYN_SENT`.
+- **Живой сброс DNS-кэша при переключении режима TUN (`internal/core/os_windows.go`, `local_proxy.go`):** переключение между `Точечный (TUN)` и `Весь ПК (TUN)` применяется на лету без перезапуска Wintun-адаптера и вызывает `DnsFlushResolverCache` для мгновенного сброса устаревших IP; синхронизирован `cfg.V2.ProxyAll` при перезагрузке правил.
+- **Диагностика `CAUSE_CLI_NEEDS_TUN` (`internal/diag/causality.go`, `passport.go`):** добавлено распознавание CLI-утилит (`codex`, `claude`, `gemini`, `cursor`, `windsurf`), игнорирующих Smart PAC, с карточкой совета `«Включить Точечный (TUN)»` (`switch_smart_tun`) и отображением `scope=smart|full` в диагностическом паспорте `TUN:`.
+- **Манифесты:** встроенный офлайн-манифест `embedded_nodes_v3.enc` обновлён до `v179606026` (`latest_version: "v4.2.9"`), опубликованный `manifest/nodes_v3.enc` — до `v179606027` (`latest_version: "v4.2.9"`, `NL`/`AT`/`FI`) с `platform_assets["windows_v4_amd64"]`.
+
 ## v4.2.8
 
 - **Кнопка «Рестарт IDE» и полная поддержка Antigravity 2.0 (`internal/core/antigravity_windows.go`, `internal/ui/`):** добавлен перезапуск IDE в 1 клик с главного экрана, из диагностики и из системного трея с поддержкой `resources\bin\language_server.exe`, патчингом `AG_LS_PROXY` и `inexigible_tiers`, а также флагами `--proxy-server` и `--disable-quic`.

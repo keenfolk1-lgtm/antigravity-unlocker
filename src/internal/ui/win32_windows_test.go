@@ -135,6 +135,12 @@ func TestWindowMessageConstants(t *testing.T) {
 	if elevatedTUNLaunchParams != "-mode=tun -connect -replace" {
 		t.Fatalf("expected elevatedTUNLaunchParams to include -replace, got %q", elevatedTUNLaunchParams)
 	}
+	if got := elevatedTUNParams(false); got != "-mode=smart-tun -connect -replace" {
+		t.Fatalf("expected elevatedTUNParams(false) to use -mode=smart-tun, got %q", got)
+	}
+	if got := elevatedTUNParams(true); got != "-mode=full-tun -connect -replace" {
+		t.Fatalf("expected elevatedTUNParams(true) to use -mode=full-tun, got %q", got)
+	}
 	if trayRestartIDELabel != "Перезапустить Antigravity в туннеле" {
 		t.Fatalf("unexpected trayRestartIDELabel: %q", trayRestartIDELabel)
 	}

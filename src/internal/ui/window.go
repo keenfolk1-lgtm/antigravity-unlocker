@@ -205,7 +205,7 @@ type HostHooks interface {
 	SyncDomainInput(visible bool, r rectF, dark bool)
 	ReadDomainInput() string
 	ClearDomainInput()
-	LaunchElevatedForTUN() error
+	LaunchElevatedForTUN(fullTUN bool) error
 	OpenWindowsSettings(uri string)
 	RevealPath(path string)
 	MinimizeWindow()
@@ -462,10 +462,14 @@ func (c *Controller) TrayTooltip() string {
 	switch c.status.State {
 	case "connected":
 		if c.status.TUNActive {
-			if c.status.RTTMs > 0 {
-				return fmt.Sprintf("PixelTunnel %s — TUN (%d мс)%s", core.AppVersion, c.status.RTTMs, suffix)
+			tunLbl := "Точечный TUN"
+			if c.status.FullTUN {
+				tunLbl = "Весь ПК TUN"
 			}
-			return fmt.Sprintf("PixelTunnel %s — Подключено (TUN)%s", core.AppVersion, suffix)
+			if c.status.RTTMs > 0 {
+				return fmt.Sprintf("PixelTunnel %s — %s (%d мс)%s", core.AppVersion, tunLbl, c.status.RTTMs, suffix)
+			}
+			return fmt.Sprintf("PixelTunnel %s — Подключено (%s)%s", core.AppVersion, tunLbl, suffix)
 		}
 		if c.status.RTTMs > 0 {
 			return fmt.Sprintf("PixelTunnel %s — Подключено (%d мс)%s", core.AppVersion, c.status.RTTMs, suffix)
@@ -743,7 +747,7 @@ func (c *Controller) SetProfile(profile string) {
 	})
 }
 
-// SetMode switches between Smart PAC ("pac", false) and system Wintun TUN ("tun", true).
+// SetMode switches between Smart PAC ("pac", false), Smart TUN ("tun", false), and Full TUN ("tun", true).
 // When switching to TUN without Administrator rights, it requests UAC elevation via HostHooks.
 func (c *Controller) SetMode(mode string, fullTUN bool) {
 	c.mu.Lock()
@@ -769,7 +773,7 @@ func (c *Controller) SetMode(mode string, fullTUN bool) {
 				c.setToast("Для TUN запустите PixelTunnel от имени Администратора", "err")
 				return
 			}
-			if err := c.hooks.LaunchElevatedForTUN(); err != nil {
+			if err := c.hooks.LaunchElevatedForTUN(fullTUN); err != nil {
 				c.setToast("UAC: "+err.Error(), "err")
 			}
 		})
@@ -778,7 +782,11 @@ func (c *Controller) SetMode(mode string, fullTUN bool) {
 
 	label := "Smart PAC"
 	if strings.EqualFold(mode, "tun") {
-		label = "Весь ПК (TUN)"
+		if fullTUN {
+			label = "Весь ПК (TUN)"
+		} else {
+			label = "Точечный (TUN)"
+		}
 	}
 	c.setToast("Режим: "+label+"…", "info")
 	c.goRun("SetMode", func() {
@@ -798,9 +806,9 @@ func (c *Controller) SetMode(mode string, fullTUN bool) {
 			c.setToast("Ошибка режима: "+err.Error(), "err")
 		} else if strings.EqualFold(mode, "tun") {
 			if newSt.TUNActive {
-				c.setToast("Активен режим: Весь ПК (TUN)", "ok")
+				c.setToast("Активен режим: "+label, "ok")
 			} else if newSt.State == "disconnected" {
-				c.setToast("Выбран режим TUN — запустите туннель", "info")
+				c.setToast("Выбран режим "+label+" — запустите туннель", "info")
 			} else if strings.TrimSpace(newSt.TUNLastError) != "" {
 				c.setToast("TUN не запущен: "+strings.TrimSpace(newSt.TUNLastError), "err")
 			} else {
@@ -1015,8 +1023,11 @@ func (c *Controller) TriggerAdviceAction(action string) {
 	case "restart_ide":
 		c.TriggerRestartIDE()
 		return
+	case "switch_smart_tun":
+		c.SetMode("tun", false)
+		return
 	case "elevate_tun":
-		c.SetMode("tun", true)
+		c.SetMode("tun", false)
 		return
 	case "open_domains":
 		c.SetPanel("domains")
@@ -1821,15 +1832,21 @@ func (c *Controller) drawPrismChamberContent(
 	if strings.EqualFold(cfg.Mode, "tun") {
 		if !st.IsElevated {
 			badgeTxt = "TUN · нужен UAC"
+		} else if cfg.FullTUN {
+			badgeTxt = "Готов · Весь ПК TUN"
 		} else {
-			badgeTxt = "Готов · TUN"
+			badgeTxt = "Готов · Точечный TUN"
 		}
 	}
 	if st.State == "connected" {
 		if st.OAuthActive && st.OAuthRemainingSec > 0 {
 			badgeTxt = fmt.Sprintf("%s · OAuth %d:%02d", regCode, st.OAuthRemainingSec/60, st.OAuthRemainingSec%60)
 		} else if st.TUNActive {
-			badgeTxt = regCode + " · TUN"
+			if st.FullTUN {
+				badgeTxt = regCode + " · Весь ПК TUN"
+			} else {
+				badgeTxt = regCode + " · Точечный TUN"
+			}
 		} else {
 			badgeTxt = regCode + " · " + profTxt
 		}
@@ -2007,7 +2024,11 @@ func (c *Controller) renderHomePanel(
 		subTxt = "Подключаем защищённый канал…"
 	} else if isConnected {
 		if isTUNActive {
-			subTxt = "Весь трафик Windows (TUN)"
+			if st.FullTUN {
+				subTxt = "Весь трафик Windows (TUN)"
+			} else {
+				subTxt = "Точечный обход · AI и CLI (TUN)"
+			}
 			subInk = th.Ok
 		} else if isTUNMode && strings.TrimSpace(st.TUNLastError) != "" {
 			subTxt = "Smart PAC (TUN не запущен)"
@@ -2056,7 +2077,11 @@ func (c *Controller) renderHomePanel(
 	modeVal := "Точечный (PAC)"
 	modeInk := th.Ink
 	if isTUNActive {
-		modeVal = "Весь ПК (TUN)"
+		if st.FullTUN {
+			modeVal = "Весь ПК (TUN)"
+		} else {
+			modeVal = "Точечный (TUN)"
+		}
 		modeInk = th.Ok
 	} else if isTUNMode {
 		if !st.IsElevated {
@@ -2065,8 +2090,10 @@ func (c *Controller) renderHomePanel(
 		} else if strings.TrimSpace(st.TUNLastError) != "" {
 			modeVal = "Сбой TUN"
 			modeInk = th.Err
-		} else {
+		} else if cfg.FullTUN {
 			modeVal = "Весь ПК (TUN)"
+		} else {
+			modeVal = "Точечный (TUN)"
 		}
 	}
 	regVal := conciseRegionLabel(st.ActiveRegion, cfg.StickyRegion, isConnected)
@@ -2139,7 +2166,7 @@ func (c *Controller) renderHomePanel(
 	canvas.DrawCard(px(domLinkR.X), px(domLinkR.Y), px(domLinkR.W), px(domLinkR.H), px(6), px(1), domFill, th.Border)
 	domLinkTxt := fmt.Sprintf("Свои домены (%d) →", len(doms.CustomDomains))
 	domLinkCol := th.Ink
-	if isTUNActive {
+	if isTUNActive && st.FullTUN {
 		domLinkTxt = fmt.Sprintf("Список доменов (%d) →", len(doms.CustomDomains))
 		domLinkCol = th.Muted
 	}
@@ -2147,6 +2174,7 @@ func (c *Controller) renderHomePanel(
 	addHit("home-domains", domLinkR, func() { c.SetPanel("domains") })
 	addHit("mode-pac", pacCard, func() { c.SetMode("pac", false) })
 
+	isFullTUN := (isTUNActive && st.FullTUN) || (!isTUNActive && isTUNMode && cfg.FullTUN)
 	tunErrTxt := strings.TrimSpace(st.TUNLastError)
 	tunFill, tunBrd := th.Surface, th.Border
 	if isTUNActive {
@@ -2161,24 +2189,47 @@ func (c *Controller) renderHomePanel(
 		tunFill, tunBrd = th.SurfaceHover, th.BorderStrong
 	}
 	canvas.DrawCard(px(tunCard.X), px(tunCard.Y), px(tunCard.W), px(tunCard.H), px(10), px(1), tunFill, tunBrd)
-	addText("Весь ПК (TUN)", rectF{tunCard.X + 12, tunCard.Y + 10, 152, 20}, th.Ink, fontBodyBold, alignLeft, true)
+	tunTitle := "Точечный (TUN)"
+	tunSub := "AI, Codex, Claude, IDE · не VPN"
+	if isFullTUN {
+		tunTitle = "Весь ПК (TUN)"
+		tunSub = "Весь трафик (VPN) · кроме РФ"
+	}
+	addText(tunTitle, rectF{tunCard.X + 12, tunCard.Y + 10, 152, 20}, th.Ink, fontBodyBold, alignLeft, true)
 	if isTUNActive {
 		canvas.FillCircle(px(tunCard.X+tunCard.W-16), px(tunCard.Y+18), px(3.8), th.Ok)
 	}
-	addText("IPv4 TCP/DNS · кроме РФ/LAN", rectF{tunCard.X + 12, tunCard.Y + 32, tunCard.W - 24, 18}, th.Muted, fontSmall, alignLeft, true)
-	tunLiveTxt, tunLiveCol := "Готов · драйвер wintun", th.Faint
-	if isTUNActive {
-		tunLiveTxt = fmt.Sprintf("wintun UP · TCP:%d · IP:%d", st.TUNTCPFlows, st.TUNFakeIPs)
-		tunLiveCol = th.Ok
-	} else if tunErrTxt != "" {
-		tunLiveTxt = formatShortTUNError(tunErrTxt)
-		tunLiveCol = th.Err
-	} else if !st.IsElevated {
-		tunLiveTxt = "Нужны права Админа (UAC)"
-		tunLiveCol = th.Warn
+	addText(tunSub, rectF{tunCard.X + 12, tunCard.Y + 32, tunCard.W - 24, 18}, th.Muted, fontSmall, alignLeft, true)
+	if tunErrTxt != "" {
+		addText(formatShortTUNError(tunErrTxt), rectF{tunCard.X + 12, tunCard.Y + 56, tunCard.W - 24, 18}, th.Err, fontSmall, alignLeft, true)
+	} else if !st.IsElevated && !isTUNActive {
+		addText("Нужны права Админа (UAC)", rectF{tunCard.X + 12, tunCard.Y + 56, tunCard.W - 24, 18}, th.Warn, fontSmall, alignLeft, true)
+	} else {
+		tunScopeR := rectF{tunCard.X + 10, tunCard.Y + 54, tunCard.W - 20, 22}
+		scopeFill, scopeBrd := th.StatusCardBg, th.Border
+		scopeTxt, scopeCol := "Весь ПК (VPN): Выкл", th.Muted
+		if isFullTUN {
+			scopeFill, scopeBrd = th.Well, th.Ok
+			scopeTxt, scopeCol = "Весь ПК (VPN): Вкл", th.Ok
+		}
+		if hoverID == "mode-tun-scope" {
+			scopeFill = th.SurfaceHover
+		}
+		canvas.DrawCard(px(tunScopeR.X), px(tunScopeR.Y), px(tunScopeR.W), px(tunScopeR.H), px(6), px(1), scopeFill, scopeBrd)
+		addText(scopeTxt, rectF{tunScopeR.X + 8, tunScopeR.Y + 2, tunScopeR.W - 16, 18}, scopeCol, fontSmall, alignCenter, true)
+		nextFull := !cfg.FullTUN
+		addHit("mode-tun-scope", tunScopeR, func() { c.SetMode("tun", nextFull) })
 	}
-	addText(tunLiveTxt, rectF{tunCard.X + 12, tunCard.Y + 56, tunCard.W - 24, 18}, tunLiveCol, fontSmall, alignLeft, true)
-	addHit("mode-tun", tunCard, func() { c.SetMode("tun", true) })
+	addHit("mode-tun", tunCard, func() {
+		if isTUNActive {
+			return
+		}
+		targetFull := false
+		if isTUNMode {
+			targetFull = cfg.FullTUN
+		}
+		c.SetMode("tun", targetFull)
+	})
 
 	// 2. Exit Country Chips (y=178..248)
 	addText("Страна выхода", rectF{rightX + 2, 178, 200, 16}, th.Faint, fontBadge, alignLeft, true)

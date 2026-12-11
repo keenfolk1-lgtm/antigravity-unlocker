@@ -40,6 +40,8 @@ var (
 	procInternetSetOptionW     = modWininet.NewProc("InternetSetOptionW")
 	modUser32                  = syscall.NewLazyDLL("user32.dll")
 	procSendMessageTimeoutW    = modUser32.NewProc("SendMessageTimeoutW")
+	modDnsapi                  = syscall.NewLazyDLL("dnsapi.dll")
+	procDnsFlushResolverCache  = modDnsapi.NewProc("DnsFlushResolverCache")
 )
 
 const (
@@ -737,6 +739,19 @@ func ResignPatchedBinary(tmpPath string) error {
 // IsProcessElevated reports whether the current Windows process token has Administrator elevation.
 func IsProcessElevated() bool {
 	return windows.GetCurrentProcessToken().IsElevated()
+}
+
+// FlushWindowsDNSCache flushes the Windows DNS resolver cache on a best-effort basis
+// so live Smart TUN <-> Full TUN switches drop stale cached FakeIP or real IPs immediately.
+func FlushWindowsDNSCache() bool {
+	if os.Getenv("PIXEL_TEST_LOCAL_SANDBOX") == "1" {
+		return false
+	}
+	if err := procDnsFlushResolverCache.Find(); err != nil {
+		return false
+	}
+	r1, _, _ := procDnsFlushResolverCache.Call()
+	return r1 != 0
 }
 
 // SetWindowsAutostart registers or removes PixelTunnel_v4 in HKCU\...\Run.

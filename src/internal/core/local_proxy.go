@@ -25,6 +25,8 @@ import (
 	"time"
 )
 
+var flushDNSCacheFn = FlushWindowsDNSCache
+
 // LocalProxyServer serves HTTP/CONNECT proxy, SOCKS5h TCP+UDP proxy, optional WSL2 bridge,
 // Zero-DNS PAC endpoint, /__pixelcore/telemetry, strict Host/Token/CSRF-protected v4 API, and Web-UI.
 type LocalProxyServer struct {
@@ -2239,6 +2241,7 @@ func (s *LocalProxyServer) handleReloadRules(w http.ResponseWriter, r *http.Requ
 		}
 		if body.ProxyAll != nil {
 			cfg.ProxyAll = *body.ProxyAll
+			cfg.V2.ProxyAll = *body.ProxyAll
 		}
 		if body.TunMode != nil {
 			cfg.V2.TunMode = *body.TunMode
@@ -3223,10 +3226,12 @@ func (s *LocalProxyServer) SetTUNEnabled(enable bool, fullTUN bool) error {
 	}
 
 	var (
-		updatedCfg *EngineConfig
-		newRev     uint64
-		cb         func(*EngineConfig, uint64)
-		opErr      error
+		updatedCfg     *EngineConfig
+		newRev         uint64
+		cb             func(*EngineConfig, uint64)
+		opErr          error
+		prevTUNEnabled bool
+		prevFullTUN    bool
 	)
 
 	func() {
@@ -3243,6 +3248,8 @@ func (s *LocalProxyServer) SetTUNEnabled(enable bool, fullTUN bool) error {
 		}
 
 		s.mu.Lock()
+		prevTUNEnabled = s.cfg != nil && s.cfg.V2.TunMode
+		prevFullTUN = s.cfg != nil && (s.cfg.ProxyAll || s.cfg.V2.ProxyAll)
 		cfg := s.cfg.Clone()
 		cfg.V2.TunMode = enable
 		cfg.ProxyAll = enable && fullTUN
@@ -3257,7 +3264,7 @@ func (s *LocalProxyServer) SetTUNEnabled(enable bool, fullTUN bool) error {
 		if enable {
 			if s.tunStartHook != nil {
 				opErr = s.tunStartHook()
-			} else if s.tun != nil {
+			} else if s.tun != nil && !s.tun.Status().Active {
 				opErr = s.tun.Start()
 			}
 			if opErr != nil {
@@ -3282,6 +3289,9 @@ func (s *LocalProxyServer) SetTUNEnabled(enable bool, fullTUN bool) error {
 			}
 		}
 
+		if (prevTUNEnabled != enable || (enable && prevFullTUN != fullTUN)) && flushDNSCacheFn != nil {
+			_ = flushDNSCacheFn()
+		}
 		if s.resolver != nil {
 			s.resolver.CloseIdleConnections()
 		}

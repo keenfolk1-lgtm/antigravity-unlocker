@@ -571,16 +571,23 @@ func (c *Controller) renderSettingsPanel(
 		addHit(sw.id, r, act)
 	}
 
+	isFullTUN := (st.TUNActive && st.FullTUN) || (!st.TUNActive && strings.EqualFold(cfg.Mode, "tun") && cfg.FullTUN)
 	modeTxt := "Точечный (Smart PAC)"
 	if st.TUNActive {
-		modeTxt = fmt.Sprintf("Весь ПК (TUN · TCP:%d)", st.TUNTCPFlows)
+		if st.FullTUN {
+			modeTxt = fmt.Sprintf("Весь ПК (TUN · TCP:%d)", st.TUNTCPFlows)
+		} else {
+			modeTxt = fmt.Sprintf("Точечный (TUN · TCP:%d)", st.TUNTCPFlows)
+		}
 	} else if strings.EqualFold(cfg.Mode, "tun") {
 		if !st.IsElevated {
 			modeTxt = "TUN (нужны права Админа)"
 		} else if strings.TrimSpace(st.TUNLastError) != "" {
 			modeTxt = "TUN (ошибка запуска)"
-		} else {
+		} else if isFullTUN {
 			modeTxt = "Весь ПК (TUN · не запущен)"
+		} else {
+			modeTxt = "Точечный (TUN · не запущен)"
 		}
 	}
 	noteCard := rectF{pad, 366, leftW, 80}
@@ -634,7 +641,11 @@ func (c *Controller) renderSettingsPanel(
 	addText(fmt.Sprintf("Версия %s · PTM3 v%d · Win32 Go", appVer, st.ManifestVersion), rectF{rightX + 14, 226, rightW - 28, 16}, th.Faint, fontSmall, alignLeft, true)
 	tunLine, tunLineCol := "Права: пользователь (UAC для TUN)", th.Faint
 	if st.TUNActive {
-		tunLine, tunLineCol = fmt.Sprintf("TUN UP · TCP:%d · IP:%d", st.TUNTCPFlows, st.TUNFakeIPs), th.Ok
+		scopeName := "Точечный TUN"
+		if st.FullTUN {
+			scopeName = "Весь ПК TUN"
+		}
+		tunLine, tunLineCol = fmt.Sprintf("%s UP · TCP:%d · IP:%d", scopeName, st.TUNTCPFlows, st.TUNFakeIPs), th.Ok
 	} else if strings.TrimSpace(st.TUNLastError) != "" {
 		tunLine, tunLineCol = "TUN: "+strings.TrimSpace(st.TUNLastError), th.Err
 	} else if st.IsElevated {

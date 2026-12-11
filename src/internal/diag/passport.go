@@ -22,6 +22,7 @@ type PassportEnv struct {
 	Profile           string
 	EffectiveProfile  string
 	Mode              string
+	FullTUN           bool
 	ManifestVersion   int64
 	UptimeSec         int64
 	RadarTotal        int
@@ -112,10 +113,29 @@ func BuildSupportPassport(rep CausalReport, fix *AutoFixOutcome, env PassportEnv
 		rep.SystemInfo["clamped_16kb"], nonEmptyStr(env.DiagSnap.Carrier, "none"),
 		rep.SystemInfo["ipv6_leak"], nonEmptyStr(rep.SystemInfo["ide_leaked_sockets"], "0"), rep.SystemInfo["ineligible_tiers"]))
 
+	tunScope := strings.TrimSpace(rep.SystemInfo["tun_scope"])
+	if tunScope == "" {
+		modeEff := strings.TrimSpace(nonEmptyStr(env.Mode, rep.SystemInfo["mode"]))
+		if env.FullTUN {
+			tunScope = "full"
+		} else if strings.EqualFold(modeEff, "tun") || rep.SystemInfo["tun_active"] == "true" {
+			tunScope = "smart"
+		}
+	}
 	if rawIP, ok := rep.SystemInfo["tun_direct_ip"]; ok && rawIP != "" {
-		b.WriteString(fmt.Sprintf("TUN: active=%s | up=%s | direct_ip=%s | last_err=%s\n",
-			rep.SystemInfo["tun_active"], nonEmptyStr(rep.SystemInfo["tun_adapter_up"], "n/a"),
-			MaskPublicIPv4(rawIP), nonEmptyStr(rep.SystemInfo["tun_last_error"], "none")))
+		if tunScope != "" {
+			b.WriteString(fmt.Sprintf("TUN: active=%s | up=%s | direct_ip=%s | last_err=%s | scope=%s\n",
+				rep.SystemInfo["tun_active"], nonEmptyStr(rep.SystemInfo["tun_adapter_up"], "n/a"),
+				MaskPublicIPv4(rawIP), nonEmptyStr(rep.SystemInfo["tun_last_error"], "none"), tunScope))
+		} else {
+			b.WriteString(fmt.Sprintf("TUN: active=%s | up=%s | direct_ip=%s | last_err=%s\n",
+				rep.SystemInfo["tun_active"], nonEmptyStr(rep.SystemInfo["tun_adapter_up"], "n/a"),
+				MaskPublicIPv4(rawIP), nonEmptyStr(rep.SystemInfo["tun_last_error"], "none")))
+		}
+	} else if tunScope != "" || rep.SystemInfo["tun_last_error"] != "" {
+		b.WriteString(fmt.Sprintf("TUN: active=%s | up=%s | direct_ip=%s | last_err=%s | scope=%s\n",
+			nonEmptyStr(rep.SystemInfo["tun_active"], "false"), nonEmptyStr(rep.SystemInfo["tun_adapter_up"], "n/a"),
+			"n/a", nonEmptyStr(rep.SystemInfo["tun_last_error"], "none"), nonEmptyStr(tunScope, "smart")))
 	}
 	if av := rep.SystemInfo["av_mitm"]; av != "" {
 		b.WriteString(fmt.Sprintf("AV_SSL_MITM: %s\n", av))

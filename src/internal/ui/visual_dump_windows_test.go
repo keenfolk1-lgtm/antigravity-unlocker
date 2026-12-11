@@ -238,4 +238,42 @@ func TestDumpVisualScreenshots(t *testing.T) {
 	cDiagRestart.diagReport = &bDiagRestart.report
 	cDiagRestart.SetPanel("diag")
 	renderAndSave("v42_diag_dark_restart_ide.png", cDiagRestart, 1.0)
+
+	// 6. v4.2.9 Home Smart TUN (dark & light) and Full TUN (dark & light)
+	for _, tc := range []struct {
+		file    string
+		theme   string
+		fullTUN bool
+	}{
+		{"v429_home_dark_smart_tun.png", "dark", false},
+		{"v429_home_light_smart_tun.png", "light", false},
+		{"v429_home_dark_full_tun.png", "dark", true},
+		{"v429_home_light_full_tun.png", "light", true},
+	} {
+		stTUN := bHome.status
+		stTUN.Mode = "tun"
+		stTUN.FullTUN = tc.fullTUN
+		stTUN.TUNActive = true
+		stTUN.TUNState = "active"
+		stTUN.TUNAdapterName = "PixelTunnelV4"
+		stTUN.TUNTCPFlows = 8
+		stTUN.TUNFakeIPs = 24
+		bTUN := &stubBackend{
+			status: stTUN,
+			cfg: config.PublicConfigDTO{
+				Mode:         "tun",
+				FullTUN:      tc.fullTUN,
+				Profile:      "auto",
+				StickyRegion: "auto",
+				AlwaysTray:   true,
+				Theme:        tc.theme,
+			},
+			doms: bHome.doms,
+		}
+		cTUN := NewController(bTUN, &stubHooks{})
+		cTUN.rxBps = 2400
+		cTUN.txBps = 4800
+		cTUN.sparkSamples = []float64{800, 1900, 1400, 2600, 2100, 1600, 2800, 2400, 1900, 2200, 2000}
+		renderAndSave(tc.file, cTUN, 1.0)
+	}
 }

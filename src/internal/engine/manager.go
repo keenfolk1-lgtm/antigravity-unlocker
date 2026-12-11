@@ -1141,7 +1141,11 @@ func (m *Manager) applyModeLocked(mode string, fullTUN bool) error {
 	m.tunLastState = ""
 	m.mu.Unlock()
 	if enable {
-		m.logs.Add("INFO", "Системный TUN активен", fmt.Sprintf("wintun.dll запущен (%s)", core.TUNAdapterName))
+		if fullTUN {
+			m.logs.Add("INFO", "Переключено на Весь ПК (TUN)", fmt.Sprintf("wintun.dll запущен (%s)", core.TUNAdapterName))
+		} else {
+			m.logs.Add("INFO", "Переключено на Точечный TUN", fmt.Sprintf("wintun.dll запущен (%s)", core.TUNAdapterName))
+		}
 	} else {
 		m.logs.Add("INFO", "Переключено на Smart PAC", "")
 	}
@@ -2516,11 +2520,12 @@ func (m *Manager) checkManifestForAppUpdate(doc *core.ManifestDocument) {
 	}
 }
 
-func buildUpdateLaunchArgs(preserve []string, wasRunning bool, mode string, elevated bool) []string {
-	args := make([]string, 0, len(preserve)+3)
+func buildUpdateLaunchArgs(preserve []string, wasRunning bool, mode string, fullTUN bool, elevated bool) []string {
+	args := make([]string, 0, len(preserve)+4)
 	hasConnect := false
 	hasTray := false
 	hasMode := false
+	hasFullTUN := false
 	for _, raw := range preserve {
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" || trimmed == "--replace" || trimmed == "-replace" {
@@ -2543,10 +2548,16 @@ func buildUpdateLaunchArgs(preserve []string, wasRunning bool, mode string, elev
 		if trimmed == "--mode" || trimmed == "-mode" || strings.HasPrefix(trimmed, "--mode=") || strings.HasPrefix(trimmed, "-mode=") {
 			hasMode = true
 		}
+		if trimmed == "--full-tun" || trimmed == "-full-tun" || strings.HasPrefix(trimmed, "--full-tun=") || strings.HasPrefix(trimmed, "-full-tun=") {
+			hasFullTUN = true
+		}
 		args = append(args, raw)
 	}
 	if wasRunning && strings.EqualFold(strings.TrimSpace(mode), "tun") && elevated && !hasMode {
 		args = append(args, "--mode", "tun")
+		if fullTUN && !hasFullTUN {
+			args = append(args, "--full-tun")
+		}
 	}
 	if wasRunning && !hasConnect {
 		args = append(args, "--connect")
@@ -2649,13 +2660,16 @@ func (m *Manager) runSelfUpdate(cand *core.UpdateCandidate) {
 	}
 
 	cfgMode := ""
+	cfgFullTUN := false
 	if m.store != nil {
-		cfgMode = m.store.Snapshot().Mode
+		snap := m.store.Snapshot()
+		cfgMode = snap.Mode
+		cfgFullTUN = snap.Mode == "tun" && snap.FullTUN
 	}
 	elevated := m.isElevated()
 
 	m.mu.Lock()
-	extraArgs := buildUpdateLaunchArgs(m.preserveLaunchArgs, m.running, cfgMode, elevated)
+	extraArgs := buildUpdateLaunchArgs(m.preserveLaunchArgs, m.running, cfgMode, cfgFullTUN, elevated)
 	quitFn := m.onRequestQuitForUpdate
 	m.mu.Unlock()
 

@@ -479,6 +479,11 @@ func (a *App) ExecuteAdviceAction(actionID string) (string, error) {
 			return "", err
 		}
 		return "Переключено на Smart PAC", nil
+	case act == "switch_smart_tun":
+		if _, err := a.SetMode("tun", false); err != nil {
+			return "", err
+		}
+		return "Включён Точечный (TUN)", nil
 	case act == "set_stealth":
 		p := "stealth"
 		if _, err := a.UpdateSettings(config.SettingsPatch{Profile: &p}); err != nil {
@@ -576,6 +581,7 @@ func (a *App) BuildSupportPassport(rep diag.CausalReport, fix *diag.AutoFixOutco
 		Profile:           cfg.Profile,
 		EffectiveProfile:  a.manager.EffectiveProfileLabel(cfg.Profile, st.ActiveTransport),
 		Mode:              st.Mode,
+		FullTUN:           st.FullTUN,
 		ManifestVersion:   st.ManifestVersion,
 		UptimeSec:         st.UptimeSec,
 		RadarTotal:        total,

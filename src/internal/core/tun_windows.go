@@ -104,9 +104,11 @@ type TUNController struct {
 
 	ctx       context.Context
 	cancel    context.CancelFunc
-	rxWG      *sync.WaitGroup
-	relayWG   *sync.WaitGroup
-	oauthGate oauthNotifyGate
+	rxWG           *sync.WaitGroup
+	relayWG        *sync.WaitGroup
+	oauthGate      oauthNotifyGate
+	openStreamHook func(ctx context.Context, role, host string, port int, initialData []byte) (net.Conn, string, error)
+	dialDirectHook func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 // NewTUNController constructs a TUNController in disabled/stopped state.
@@ -606,6 +608,21 @@ func (c *TUNController) handleRelayTCPConn(ctx context.Context, pktProc *TUNPack
 		return
 	}
 	prePID, preProc, preIsAI, preRoot := pktProc.NAT.LookupProcessForAddr(tcpAddr.IP, tcpAddr.Port)
+	pid, proc := prePID, preProc
+	if pid == 0 {
+		pid, proc = LookupProcessForConnection(clientConn.RemoteAddr(), 0, 0)
+		if pid > 0 && !preIsAI {
+			if IsAIProcessName(proc) {
+				preIsAI = true
+				preRoot = proc
+			} else {
+				preIsAI, preRoot = ResolveAIProcessAncestor(pid, proc, SnapshotProcessTree())
+			}
+		}
+	}
+	if proc == "" && preRoot != "" {
+		proc = preRoot
+	}
 
 	decision := RuleAction{Action: "PROXY", Rule: "default", Role: "ai"}
 	if c.opts.ClassifyFn != nil {
@@ -619,25 +636,31 @@ func (c *TUNController) handleRelayTCPConn(ctx context.Context, pktProc *TUNPack
 		}
 	}
 	radarDomain := host
+	peekedSNI := ""
 	if !isFakeIP && !isDirectIP && !strings.EqualFold(decision.Action, "PROXY") &&
+		!isProtectedDirectRule(decision.Rule) &&
 		(port == 443 || port == 8443 || port == 2053 || port == 2083 || port == 2087 || port == 2096) &&
 		c.opts.ClassifyFn != nil {
 		sni, wrappedConn := PeekConnTLSClientHelloSNI(clientConn, 250*time.Millisecond)
 		clientConn = wrappedConn
+		peekedSNI = sni
 		if sni != "" && !IsECHCoverDomain(sni) {
 			radarDomain = sni
 			sniDecision := c.opts.ClassifyFn(sni)
+			decision = sniDecision
 			if strings.EqualFold(sniDecision.Action, "PROXY") {
-				decision = sniDecision
 				host = sni
 			}
 		}
 	}
-	if preIsAI && !isDirectIP && !strings.EqualFold(decision.Action, "BLOCK") {
+	if preIsAI && !isDirectIP && !strings.EqualFold(decision.Action, "BLOCK") && !isProtectedDirectRule(decision.Rule) {
 		if !strings.EqualFold(decision.Action, "PROXY") {
 			decision.Action = "PROXY"
 			decision.Role = "ai"
 			decision.Rule = "process_ai_tree"
+			if !isFakeIP && peekedSNI != "" && !IsECHCoverDomain(peekedSNI) {
+				host = peekedSNI
+			}
 		} else if !IsMediaOnlyDomain(host) {
 			decision.Role = "ai"
 		}
@@ -646,13 +669,6 @@ func (c *TUNController) handleRelayTCPConn(ctx context.Context, pktProc *TUNPack
 	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
-	pid, proc := prePID, preProc
-	if pid == 0 {
-		pid, proc = LookupProcessForConnection(clientConn.RemoteAddr(), 0, 0)
-	}
-	if proc == "" && preRoot != "" {
-		proc = preRoot
-	}
 	if c.opts.OnOAuthHostSeen != nil && IsOAuthTriggerHost(host) && c.oauthGate.allow(host) {
 		fn := c.opts.OnOAuthHostSeen
 		hCopy, pCopy := host, proc
@@ -662,14 +678,18 @@ func (c *TUNController) handleRelayTCPConn(ctx context.Context, pktProc *TUNPack
 	var upstream net.Conn
 	var nodeUsed string
 	var err error
-	if strings.EqualFold(decision.Action, "PROXY") && c.opts.Mux != nil {
+	if strings.EqualFold(decision.Action, "PROXY") && (c.opts.Mux != nil || c.openStreamHook != nil) {
 		var initialData []byte
-		if c.opts.Mux.SupportsPWP5ZeroRTT() &&
+		if c.opts.Mux != nil && c.opts.Mux.SupportsPWP5ZeroRTT() &&
 			((IsPWP5AIDomain(host) && (port == 443 || port == 8443)) ||
 				(IsPWP5TelegramTarget(host) && (port == 443 || port == 80 || port == 5222))) {
 			initialData, clientConn = peek0RTTPayload(clientConn, 4096, 8*time.Millisecond)
 		}
-		upstream, nodeUsed, err = c.opts.Mux.OpenStreamWithPayload(dialCtx, decision.Role, host, port, initialData)
+		if c.openStreamHook != nil {
+			upstream, nodeUsed, err = c.openStreamHook(dialCtx, decision.Role, host, port, initialData)
+		} else {
+			upstream, nodeUsed, err = c.opts.Mux.OpenStreamWithPayload(dialCtx, decision.Role, host, port, initialData)
+		}
 	} else {
 		nodeUsed = "DIRECT"
 		dialHost := host
@@ -738,12 +758,16 @@ func (c *TUNController) handleRelayTCPConn(ctx context.Context, pktProc *TUNPack
 			}
 			dialHost = chosen.String()
 		}
-		d := &net.Dialer{
-			Timeout:   6 * time.Second,
-			KeepAlive: 30 * time.Second,
-			Control:   c.PhysicalDialControl(),
+		if c.dialDirectHook != nil {
+			upstream, err = c.dialDirectHook(dialCtx, "tcp4", net.JoinHostPort(dialHost, strconv.Itoa(port)))
+		} else {
+			d := &net.Dialer{
+				Timeout:   6 * time.Second,
+				KeepAlive: 30 * time.Second,
+				Control:   c.PhysicalDialControl(),
+			}
+			upstream, err = d.DialContext(dialCtx, "tcp4", net.JoinHostPort(dialHost, strconv.Itoa(port)))
 		}
-		upstream, err = d.DialContext(dialCtx, "tcp4", net.JoinHostPort(dialHost, strconv.Itoa(port)))
 	}
 	latMs := time.Since(t0).Milliseconds()
 	if latMs <= 0 && strings.EqualFold(decision.Action, "PROXY") && c.opts.Mux != nil {
@@ -1314,4 +1338,13 @@ func addIPv4Route(luid uint64, ifIdx uint32, dst net.IP, prefixLen uint8, nextHo
 		return row, fmt.Errorf("CreateIpForwardEntry2(%s/%d): %w", dst4.String(), prefixLen, syscall.Errno(r1))
 	}
 	return row, nil
+}
+
+func isProtectedDirectRule(rule string) bool {
+	switch strings.ToLower(strings.TrimSpace(rule)) {
+	case "private_ip", "self_bypass", "custom_direct", "direct_tld", "direct_builtin", "ru_cidr":
+		return true
+	default:
+		return false
+	}
 }

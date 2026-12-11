@@ -461,7 +461,23 @@ func EvaluateCausality(s SignalSnapshot) CausalReport {
 				External:    false,
 			})
 	}
-	if shouldFlagIDELeak(s) {
+	if shouldFlagCLILeak(s) {
+		procLbl := strings.TrimSpace(s.IDELeakedProc)
+		if procLbl == "" {
+			procLbl = "AI CLI"
+		}
+		addCause("CAUSE_CLI_NEEDS_TUN", "warn",
+			fmt.Sprintf("%s не поддерживает Smart PAC (%d сок.)", procLbl, s.IDELeakedCount),
+			"Приложение игнорирует PAC-файл Windows и ходит в сеть напрямую с РФ IP. Включите «Точечный (TUN)» — через туннель пойдут только AI и выбранные домены, а обычный трафик останется напрямую.",
+			&AdviceCard{
+				ID:          "switch_smart_tun",
+				Severity:    "warn",
+				Title:       "Включить Точечный (TUN)",
+				Detail:      "Перехватит трафик Codex, Claude и других CLI/IDE без перенаправления остального трафика ПК.",
+				ButtonLabel: "Точечный TUN",
+				Action:      "switch_smart_tun",
+			})
+	} else if shouldFlagIDELeak(s) {
 		procLbl := s.IDELeakedProc
 		if procLbl == "" {
 			procLbl = "Antigravity IDE"
@@ -853,8 +869,25 @@ func buildPACNode(s SignalSnapshot) NodeStatus {
 	return NodeStatus{ID: "pac", Label: "Маршрут", State: "fail", Summary: "Не отвечает"}
 }
 
+func isNonPACCLIProcess(proc string) bool {
+	p := strings.ToLower(strings.TrimSpace(proc))
+	if p == "" {
+		return false
+	}
+	for _, kw := range []string{"codex", "claude", "gemini", "cursor", "windsurf"} {
+		if strings.Contains(p, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func shouldFlagCLILeak(s SignalSnapshot) bool {
+	return s.IDELeakedCount > 0 && !s.TUNActive && isNonPACCLIProcess(s.IDELeakedProc)
+}
+
 func shouldFlagIDELeak(s SignalSnapshot) bool {
-	if s.IDELeakedCount <= 0 {
+	if s.IDELeakedCount <= 0 || shouldFlagCLILeak(s) {
 		return false
 	}
 	proc := strings.ToLower(strings.TrimSpace(s.IDELeakedProc))
@@ -871,6 +904,9 @@ func buildAccountHygieneNode(s SignalSnapshot) NodeStatus {
 	}
 	if s.IneligibleTiers > 0 {
 		return NodeStatus{ID: "hygiene", Label: "Система", State: "warn", Summary: fmt.Sprintf("tiers:%d", s.IneligibleTiers)}
+	}
+	if shouldFlagCLILeak(s) {
+		return NodeStatus{ID: "hygiene", Label: "Система", State: "warn", Summary: "CLI без TUN"}
 	}
 	if shouldFlagIDELeak(s) {
 		return NodeStatus{ID: "hygiene", Label: "Система", State: "warn", Summary: "IDE без прокси"}

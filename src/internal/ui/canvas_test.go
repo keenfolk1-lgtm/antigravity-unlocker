@@ -271,6 +271,7 @@ type stubHooks struct {
 	syncEditCalls     int
 	quitCalled        bool
 	elevateCalls      int
+	lastElevateFull   bool
 	elevateErr        error
 	elevateBlock      chan struct{}
 	openedWinSettings string
@@ -316,7 +317,7 @@ func (h *stubHooks) ClearDomainInput() {
 	defer h.mu.Unlock()
 	h.editVal = ""
 }
-func (h *stubHooks) LaunchElevatedForTUN() error {
+func (h *stubHooks) LaunchElevatedForTUN(fullTUN bool) error {
 	h.mu.Lock()
 	blk := h.elevateBlock
 	h.mu.Unlock()
@@ -326,6 +327,7 @@ func (h *stubHooks) LaunchElevatedForTUN() error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.elevateCalls++
+	h.lastElevateFull = fullTUN
 	return h.elevateErr
 }
 func (h *stubHooks) OpenWindowsSettings(uri string) {
@@ -660,11 +662,12 @@ func TestHonestTUNRendering(t *testing.T) {
 			cfg: config.PublicConfigDTO{Mode: "tun", FullTUN: true, Theme: "dark"},
 			wantSubstrings: []string{
 				"Нужны права Админа (UAC)",
-				"IPv4 TCP/DNS · кроме РФ/LAN",
+				"Весь трафик (VPN) · кроме РФ",
 			},
 			forbidSubstrings: []string{
 				"Весь трафик Windows (TUN)",
-				"wintun UP",
+				"Точечный обход · AI и CLI (TUN)",
+				"Весь ПК (VPN): Вкл",
 			},
 			wantTUNDot: false,
 		},
@@ -684,15 +687,16 @@ func TestHonestTUNRendering(t *testing.T) {
 			},
 			forbidSubstrings: []string{
 				"Весь трафик Windows (TUN)",
-				"wintun UP",
+				"Точечный обход · AI и CLI (TUN)",
 			},
 			wantTUNDot: false,
 		},
 		{
-			name: "active wintun renders green dot and live flow counters",
+			name: "active full wintun renders green dot and full VPN scope pill",
 			status: engine.StatusDTO{
 				State:          "connected",
 				Mode:           "tun",
+				FullTUN:        true,
 				IsElevated:     true,
 				TUNActive:      true,
 				TUNState:       "active",
@@ -703,12 +707,47 @@ func TestHonestTUNRendering(t *testing.T) {
 			cfg: config.PublicConfigDTO{Mode: "tun", FullTUN: true, Theme: "dark"},
 			wantSubstrings: []string{
 				"Весь трафик Windows (TUN)",
-				"wintun UP · TCP:7 · IP:19",
+				"Весь ПК (TUN)",
+				"Весь трафик (VPN) · кроме РФ",
+				"Весь ПК (VPN): Вкл",
+				"Список доменов (0) →",
+			},
+			forbidSubstrings: []string{
+				"Точечный обход · AI и CLI (TUN)",
+				"Весь ПК (VPN): Выкл",
 			},
 			wantTUNDot: true,
 		},
 		{
-			name: "elevated idle PAC shows ready wintun hint",
+			name: "active smart wintun keeps custom domains active and shows VPN off pill",
+			status: engine.StatusDTO{
+				State:          "connected",
+				Mode:           "tun",
+				FullTUN:        false,
+				IsElevated:     true,
+				TUNActive:      true,
+				TUNState:       "active",
+				TUNAdapterName: "PixelTunnelV4",
+				TUNTCPFlows:    5,
+				TUNFakeIPs:     11,
+			},
+			cfg: config.PublicConfigDTO{Mode: "tun", FullTUN: false, Theme: "dark"},
+			wantSubstrings: []string{
+				"Точечный обход · AI и CLI (TUN)",
+				"Точечный (TUN)",
+				"AI, Codex, Claude, IDE · не VPN",
+				"Весь ПК (VPN): Выкл",
+				"Свои домены (0) →",
+			},
+			forbidSubstrings: []string{
+				"Весь трафик Windows (TUN)",
+				"Весь ПК (VPN): Вкл",
+				"Список доменов",
+			},
+			wantTUNDot: true,
+		},
+		{
+			name: "elevated idle PAC shows Smart TUN card and VPN off pill",
 			status: engine.StatusDTO{
 				State:               "disconnected",
 				Mode:                "pac",
@@ -720,11 +759,15 @@ func TestHonestTUNRendering(t *testing.T) {
 			},
 			cfg: config.PublicConfigDTO{Mode: "pac", Theme: "dark"},
 			wantSubstrings: []string{
-				"Готов · драйвер wintun",
+				"Точечный (PAC)",
+				"Точечный (TUN)",
+				"AI, Codex, Claude, IDE · не VPN",
+				"Весь ПК (VPN): Выкл",
 				"zapret",
 			},
 			forbidSubstrings: []string{
 				"Весь трафик Windows (TUN)",
+				"Точечный обход · AI и CLI (TUN)",
 			},
 			wantTUNDot: false,
 		},
@@ -2376,6 +2419,247 @@ func TestRestartIDEHomeDiagBusyAndUpdateBannerDPILayout(t *testing.T) {
 						if rectsOverlap(nonMono[i].Rect, nonMono[j].Rect) {
 							t.Fatalf("[%s @ %.2f] overlapping texts: %q %+v vs %q %+v",
 								theme, scale, nonMono[i].Text, nonMono[i].Rect, nonMono[j].Text, nonMono[j].Rect)
+						}
+					}
+				}
+			}
+		}
+	})
+}
+
+func TestSmartTUNAndFullVPNControlsAndDPI(t *testing.T) {
+	t.Run("clicking mode-tun from PAC enters Smart TUN and non-elevated preserves UAC", func(t *testing.T) {
+		b := &stubBackend{
+			status: engine.StatusDTO{State: "connected", Mode: "pac", IsElevated: true},
+			cfg:    config.PublicConfigDTO{Mode: "pac", FullTUN: false, Theme: "dark"},
+		}
+		hooks := &stubHooks{}
+		ctrl := NewController(b, hooks)
+		canvas := NewCanvas(BaseWindowWidth, BaseWindowHeight)
+		_ = ctrl.RenderLogicalFrame(canvas, 1.0)
+
+		// Click top part of tunCard (mode-tun, outside mode-tun-scope pill)
+		ctrl.HandleClick(540, 100)
+		ctrl.WaitBackground()
+
+		b.mu.Lock()
+		calls, mode, full := b.setModeCalls, b.lastSetMode, b.lastSetFull
+		b.mu.Unlock()
+		if calls != 1 || mode != "tun" || full {
+			t.Fatalf("expected SetMode(tun, false) from PAC card click, got calls=%d mode=%q full=%v", calls, mode, full)
+		}
+
+		// Non-elevated click on mode-tun from PAC requests Smart TUN UAC
+		b2 := &stubBackend{
+			status: engine.StatusDTO{State: "connected", Mode: "pac", IsElevated: false},
+			cfg:    config.PublicConfigDTO{Mode: "pac", FullTUN: false, Theme: "dark"},
+		}
+		hooks2 := &stubHooks{}
+		ctrl2 := NewController(b2, hooks2)
+		_ = ctrl2.RenderLogicalFrame(canvas, 1.0)
+		ctrl2.HandleClick(540, 120)
+		ctrl2.WaitBackground()
+		if hooks2.elevateCalls != 1 || hooks2.lastElevateFull {
+			t.Fatalf("expected LaunchElevatedForTUN(false), got calls=%d full=%v", hooks2.elevateCalls, hooks2.lastElevateFull)
+		}
+
+		// Non-elevated click when config already had FullTUN=true preserves FullTUN UAC
+		b3 := &stubBackend{
+			status: engine.StatusDTO{State: "connected", Mode: "tun", IsElevated: false},
+			cfg:    config.PublicConfigDTO{Mode: "tun", FullTUN: true, Theme: "dark"},
+		}
+		hooks3 := &stubHooks{}
+		ctrl3 := NewController(b3, hooks3)
+		_ = ctrl3.RenderLogicalFrame(canvas, 1.0)
+		ctrl3.HandleClick(540, 120)
+		ctrl3.WaitBackground()
+		if hooks3.elevateCalls != 1 || !hooks3.lastElevateFull {
+			t.Fatalf("expected LaunchElevatedForTUN(true) when cfg.FullTUN=true, got calls=%d full=%v", hooks3.elevateCalls, hooks3.lastElevateFull)
+		}
+	})
+
+	t.Run("mode-tun-scope registered before mode-tun and toggles Full VPN cleanly", func(t *testing.T) {
+		b := &stubBackend{
+			status: engine.StatusDTO{State: "connected", Mode: "tun", FullTUN: false, IsElevated: true, TUNActive: true, TUNTCPFlows: 5, TUNFakeIPs: 11},
+			cfg:    config.PublicConfigDTO{Mode: "tun", FullTUN: false, Theme: "dark"},
+			doms:   config.DomainsDTO{CustomDomains: []string{"codex.openai.com", "claude.ai"}},
+		}
+		ctrl := NewController(b, &stubHooks{})
+		canvas := NewCanvas(BaseWindowWidth, BaseWindowHeight)
+		_ = ctrl.RenderLogicalFrame(canvas, 1.0)
+
+		ctrl.mu.Lock()
+		hits := append([]hitAction(nil), ctrl.hits...)
+		ctrl.mu.Unlock()
+
+		scopeIdx, tunIdx := -1, -1
+		var scopeRect, tunRect rectF
+		for i, h := range hits {
+			switch h.ID {
+			case "mode-tun-scope":
+				scopeIdx, scopeRect = i, h.Rect
+			case "mode-tun":
+				tunIdx, tunRect = i, h.Rect
+			}
+		}
+		if scopeIdx < 0 || tunIdx < 0 {
+			t.Fatalf("expected both mode-tun-scope and mode-tun hitboxes, got scope=%d tun=%d", scopeIdx, tunIdx)
+		}
+		if scopeIdx > tunIdx {
+			t.Fatalf("expected mode-tun-scope (idx %d) registered BEFORE mode-tun (idx %d)", scopeIdx, tunIdx)
+		}
+
+		// Clicking tunCard outside scope pill while TUNActive is a no-op
+		ctrl.HandleClick(tunRect.X+20, tunRect.Y+16)
+		ctrl.WaitBackground()
+		b.mu.Lock()
+		if b.setModeCalls != 0 {
+			b.mu.Unlock()
+			t.Fatalf("expected no-op clicking active mode-tun card outside scope pill, got %d calls", b.setModeCalls)
+		}
+		b.mu.Unlock()
+
+		// Clicking mode-tun-scope toggles FullTUN on
+		ctrl.HandleClick(scopeRect.X+scopeRect.W/2, scopeRect.Y+scopeRect.H/2)
+		ctrl.WaitBackground()
+		b.mu.Lock()
+		calls, mode, full := b.setModeCalls, b.lastSetMode, b.lastSetFull
+		b.mu.Unlock()
+		if calls != 1 || mode != "tun" || !full {
+			t.Fatalf("expected SetMode(tun, true) from mode-tun-scope click, got calls=%d mode=%q full=%v", calls, mode, full)
+		}
+
+		// Flip back off when FullTUN is active
+		b.mu.Lock()
+		b.status.FullTUN = true
+		b.mu.Unlock()
+		ctrl.Refresh()
+		_ = ctrl.RenderLogicalFrame(canvas, 1.0)
+		ctrl.HandleClick(scopeRect.X+scopeRect.W/2, scopeRect.Y+scopeRect.H/2)
+		ctrl.WaitBackground()
+		b.mu.Lock()
+		calls, mode, full = b.setModeCalls, b.lastSetMode, b.lastSetFull
+		b.mu.Unlock()
+		if calls != 2 || mode != "tun" || full {
+			t.Fatalf("expected SetMode(tun, false) from second mode-tun-scope click, got calls=%d mode=%q full=%v", calls, mode, full)
+		}
+	})
+
+	t.Run("TriggerAdviceAction switch_smart_tun and elevate_tun switch to Smart TUN", func(t *testing.T) {
+		for _, act := range []string{"switch_smart_tun", "elevate_tun"} {
+			b := &stubBackend{
+				status: engine.StatusDTO{State: "connected", Mode: "pac", IsElevated: true},
+				cfg:    config.PublicConfigDTO{Mode: "pac", FullTUN: true, Theme: "dark"},
+			}
+			ctrl := NewController(b, &stubHooks{})
+			ctrl.TriggerAdviceAction(act)
+			ctrl.WaitBackground()
+			b.mu.Lock()
+			calls, mode, full := b.setModeCalls, b.lastSetMode, b.lastSetFull
+			b.mu.Unlock()
+			if calls != 1 || mode != "tun" || full {
+				t.Fatalf("action %q: expected SetMode(tun, false), got calls=%d mode=%q full=%v", act, calls, mode, full)
+			}
+		}
+	})
+
+	t.Run("TrayTooltip and Settings panel distinguish Smart TUN vs Full TUN", func(t *testing.T) {
+		for _, full := range []bool{false, true} {
+			b := &stubBackend{
+				status: engine.StatusDTO{
+					State:       "connected",
+					Mode:        "tun",
+					FullTUN:     full,
+					IsElevated:  true,
+					TUNActive:   true,
+					RTTMs:       45,
+					TUNTCPFlows: 5,
+					TUNFakeIPs:  11,
+				},
+				cfg: config.PublicConfigDTO{Mode: "tun", FullTUN: full, Theme: "dark"},
+			}
+			ctrl := NewController(b, &stubHooks{})
+			tip := ctrl.TrayTooltip()
+			ctrl.SetPanel("settings")
+			canvas := NewCanvas(BaseWindowWidth, BaseWindowHeight)
+			texts := ctrl.RenderLogicalFrame(canvas, 1.0)
+			if full {
+				if !strings.Contains(tip, "Весь ПК TUN") {
+					t.Fatalf("expected TrayTooltip for Full TUN to contain Весь ПК TUN, got %q", tip)
+				}
+				if !hasTextContaining(texts, "Весь ПК (TUN · TCP:5)") || !hasTextContaining(texts, "Весь ПК TUN UP · TCP:5 · IP:11") {
+					t.Fatalf("expected Settings panel to show Full TUN labels")
+				}
+			} else {
+				if !strings.Contains(tip, "Точечный TUN") {
+					t.Fatalf("expected TrayTooltip for Smart TUN to contain Точечный TUN, got %q", tip)
+				}
+				if !hasTextContaining(texts, "Точечный (TUN · TCP:5)") || !hasTextContaining(texts, "Точечный TUN UP · TCP:5 · IP:11") {
+					t.Fatalf("expected Settings panel to show Smart TUN labels")
+				}
+			}
+		}
+	})
+
+	t.Run("no overlap or out-of-bounds clipping across 100-200% DPI for PAC SmartTUN FullTUN and UAC", func(t *testing.T) {
+		states := []struct {
+			name   string
+			status engine.StatusDTO
+			cfg    config.PublicConfigDTO
+		}{
+			{
+				name:   "pac",
+				status: engine.StatusDTO{State: "connected", Mode: "pac", IsElevated: true, RTTMs: 42, ActiveRegion: "NL"},
+				cfg:    config.PublicConfigDTO{Mode: "pac", StickyRegion: "NL", Theme: "dark"},
+			},
+			{
+				name:   "smart_tun",
+				status: engine.StatusDTO{State: "connected", Mode: "tun", FullTUN: false, IsElevated: true, TUNActive: true, TUNTCPFlows: 99, TUNFakeIPs: 250, RTTMs: 42, ActiveRegion: "NL"},
+				cfg:    config.PublicConfigDTO{Mode: "tun", FullTUN: false, StickyRegion: "NL", Theme: "dark"},
+			},
+			{
+				name:   "full_tun",
+				status: engine.StatusDTO{State: "connected", Mode: "tun", FullTUN: true, IsElevated: true, TUNActive: true, TUNTCPFlows: 99, TUNFakeIPs: 250, RTTMs: 42, ActiveRegion: "NL"},
+				cfg:    config.PublicConfigDTO{Mode: "tun", FullTUN: true, StickyRegion: "NL", Theme: "light"},
+			},
+			{
+				name:   "tun_uac",
+				status: engine.StatusDTO{State: "connected", Mode: "tun", IsElevated: false, TUNActive: false, RTTMs: 42, ActiveRegion: "NL"},
+				cfg:    config.PublicConfigDTO{Mode: "tun", FullTUN: false, StickyRegion: "NL", Theme: "dark"},
+			},
+		}
+		for _, stCase := range states {
+			for _, scale := range []float64{1.0, 1.25, 1.5, 2.0} {
+				b := &stubBackend{
+					status: stCase.status,
+					cfg:    stCase.cfg,
+					doms:   config.DomainsDTO{CustomDomains: []string{"codex.openai.com", "claude.ai", "cursor.com"}},
+				}
+				ctrl := NewController(b, &stubHooks{})
+				cw := int(math.Round(float64(BaseWindowWidth) * scale))
+				ch := int(math.Round(float64(BaseWindowHeight) * scale))
+				canvas := NewCanvas(cw, ch)
+				for _, panel := range []string{"home", "settings"} {
+					ctrl.SetPanel(panel)
+					items := ctrl.RenderLogicalFrame(canvas, scale)
+					var nonMono []TextItem
+					for _, it := range items {
+						if it.Rect.X < 0 || it.Rect.Y < 0 || it.Rect.X+it.Rect.W > float64(cw)+0.5 || it.Rect.Y+it.Rect.H > float64(ch)+0.5 {
+							t.Fatalf("[%s/%s @ %.2f] out of bounds %q: %+v", stCase.name, panel, scale, it.Text, it.Rect)
+						}
+						if panel == "settings" && it.Rect.Y+it.Rect.H > 448.0*scale+0.5 {
+							t.Fatalf("[%s/%s @ %.2f] settings text %q intrudes into toast zone: %+v", stCase.name, panel, scale, it.Text, it.Rect)
+						}
+						if it.Font != fontMono {
+							nonMono = append(nonMono, it)
+						}
+					}
+					for i := 0; i < len(nonMono); i++ {
+						for j := i + 1; j < len(nonMono); j++ {
+							if rectsOverlap(nonMono[i].Rect, nonMono[j].Rect) {
+								t.Fatalf("[%s/%s @ %.2f] overlapping texts %q %+v vs %q %+v",
+									stCase.name, panel, scale, nonMono[i].Text, nonMono[i].Rect, nonMono[j].Text, nonMono[j].Rect)
+							}
 						}
 					}
 				}
