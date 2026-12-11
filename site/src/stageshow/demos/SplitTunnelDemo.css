@@ -1,0 +1,287 @@
+/* SplitTunnelDemo — Smart PAC Zero-DNS Split Tunneling */
+
+.pt-split-demo .ss-stage {
+  background: transparent;
+}
+
+.pt-split-demo .pt-split-win {
+  position: absolute;
+  left: 14px;
+  top: 14px;
+  width: 492px;
+  height: 336px;
+  box-shadow: var(--ss-shadow-hero);
+  z-index: 1;
+}
+
+.pt-split-demo .pt-split-pill {
+  font-family: var(--ss-mono);
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--ss-text-faint);
+  background: var(--ss-well);
+  border: 1px solid var(--ss-line);
+  padding: 2px 6px;
+  border-radius: 4px;
+}
+
+.pt-split-demo .pt-split-body {
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  flex: 1;
+}
+
+/* Route lane card */
+.pt-split-demo .pt-lane {
+  display: grid;
+  grid-template-columns: 162px 1fr auto;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 12px;
+  border-radius: var(--ss-radius-lg);
+  background: var(--ss-chrome);
+  border: 1px solid var(--ss-line);
+  transition: border-color 260ms ease, background-color 260ms ease;
+}
+
+.pt-split-demo .pt-lane[data-kind='direct'][data-active='true'] {
+  border-color: var(--ss-success-border);
+  background: var(--ss-surface);
+}
+
+.pt-split-demo .pt-lane[data-kind='proxy'][data-active='true'] {
+  border-color: var(--ss-accent-border);
+  background: var(--ss-surface);
+}
+
+.pt-split-demo .pt-lane__domains {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.pt-split-demo .pt-domain {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--ss-mono);
+  font-size: 11px;
+  font-weight: 550;
+  color: var(--ss-text);
+  white-space: nowrap;
+  transition: color 220ms ease;
+}
+
+.pt-split-demo .pt-lane[data-active='true'] .pt-domain {
+  color: var(--ss-text-strong);
+}
+
+.pt-split-demo .pt-domain__dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--ss-ink-4);
+  flex: none;
+  transition: background-color 220ms ease;
+}
+
+.pt-split-demo .pt-lane[data-kind='direct'][data-active='true'] .pt-domain__dot {
+  background: var(--ss-success);
+}
+
+.pt-split-demo .pt-lane[data-kind='proxy'][data-active='true'] .pt-domain__dot {
+  background: var(--ss-accent);
+}
+
+/* Animated SVG flow conduit */
+.pt-split-demo .pt-conduit {
+  width: 100%;
+  height: 22px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: visible;
+}
+
+.pt-split-demo .pt-conduit__svg {
+  width: 100%;
+  height: 18px;
+  overflow: visible;
+}
+
+.pt-split-demo .pt-conduit__track {
+  stroke: var(--ss-line);
+  stroke-width: 1.5;
+  fill: none;
+}
+
+.pt-split-demo .pt-conduit__flow {
+  fill: none;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-dasharray: 4 8;
+  opacity: 0;
+  transition: opacity 260ms ease;
+}
+
+.pt-split-demo .pt-conduit__flow[data-kind='direct'] {
+  stroke: var(--ss-success);
+}
+
+.pt-split-demo .pt-conduit__flow[data-kind='proxy'] {
+  stroke: var(--ss-accent);
+}
+
+.pt-split-demo .pt-conduit__flow[data-live='true'] {
+  opacity: 1;
+  animation: ss-flow-dots 0.9s linear infinite;
+}
+
+.pt-split-demo .pt-conduit__arrow {
+  fill: var(--ss-icon-faint);
+  transition: fill 240ms ease;
+}
+
+.pt-split-demo .pt-lane[data-kind='direct'][data-active='true'] .pt-conduit__arrow {
+  fill: var(--ss-success);
+}
+
+.pt-split-demo .pt-lane[data-kind='proxy'][data-active='true'] .pt-conduit__arrow {
+  fill: var(--ss-accent);
+}
+
+.pt-split-demo .pt-lane__dest {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  flex: none;
+}
+
+.pt-split-demo .pt-lane__meta {
+  font-family: var(--ss-mono);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ss-text-faint);
+}
+
+.pt-split-demo .pt-split-filler {
+  margin-top: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  max-width: 196px;
+  padding-left: 2px;
+}
+
+/* Overlapping Zero-DNS PAC Satellite Card */
+.pt-split-demo .pt-pac-sat {
+  position: absolute;
+  right: 14px;
+  bottom: 14px;
+  width: 248px;
+  padding: 11px 12px;
+  border-radius: var(--ss-radius-lg);
+  background: var(--ss-raised);
+  box-shadow: var(--ss-shadow-satellite);
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.pt-split-demo .pt-pac-sat__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: nowrap;
+}
+
+.pt-split-demo .pt-pac-sat__title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 650;
+  color: var(--ss-text-strong);
+  white-space: nowrap;
+  flex: none;
+}
+
+.pt-split-demo .pt-pac-sat__dns {
+  font-family: var(--ss-mono);
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--ss-success-text);
+  background: var(--ss-success-soft);
+  border: 1px solid var(--ss-success-border);
+  padding: 2px 6px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.pt-split-demo .pt-pac-sat__rule {
+  padding: 6px 8px;
+  border-radius: var(--ss-radius-sm);
+  background: var(--ss-well);
+  border: 1px solid var(--ss-line-faint);
+  font-family: var(--ss-mono);
+  font-size: 10.5px;
+  color: var(--ss-text);
+}
+
+/* Respect prefers-reduced-motion: show crisp static flow without dot drift */
+@media (prefers-reduced-motion: reduce) {
+  .pt-split-demo .pt-conduit__flow[data-live='true'] {
+    animation: none;
+  }
+}
+
+/* Compact 358px mobile layout — stacked lanes, zero overlap collisions */
+.pt-split-demo .ss-stage[data-layout='compact'] .pt-split-win {
+  left: 10px;
+  top: 10px;
+  width: 338px;
+  height: 304px;
+}
+
+.pt-split-demo .ss-stage[data-layout='compact'] .pt-split-body {
+  padding: 10px 11px;
+  gap: 9px;
+}
+
+.pt-split-demo .ss-stage[data-layout='compact'] .pt-lane {
+  grid-template-columns: 1fr auto;
+  gap: 8px;
+  padding: 9px 10px;
+}
+
+.pt-split-demo .ss-stage[data-layout='compact'] .ss-badge {
+  font-size: 10.5px;
+  padding: 0 7px;
+  height: 22px;
+}
+
+.pt-split-demo .ss-stage[data-layout='compact'] .pt-conduit {
+  display: none;
+}
+
+.pt-split-demo .ss-stage[data-layout='compact'] .pt-domain {
+  font-size: 10.5px;
+}
+
+.pt-split-demo .ss-stage[data-layout='compact'] .pt-split-filler {
+  display: none;
+}
+
+.pt-split-demo .ss-stage[data-layout='compact'] .pt-pac-sat {
+  left: 18px;
+  right: 18px;
+  bottom: 12px;
+  width: auto;
+  padding: 9px 11px;
+}

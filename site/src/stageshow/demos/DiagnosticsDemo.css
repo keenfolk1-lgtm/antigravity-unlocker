@@ -1,0 +1,236 @@
+/* DiagnosticsDemo — PixelTunnel Diagnostics 3.0 (X-Ray & AutoFix) */
+
+.pt-diag-demo .ss-stage {
+  background: transparent;
+}
+
+.pt-diag-demo .pt-diag-win {
+  position: absolute;
+  left: 14px;
+  top: 14px;
+  width: 492px;
+  height: 334px;
+  box-shadow: var(--ss-shadow-hero);
+}
+
+.pt-diag-demo .pt-diag-tag {
+  font-family: var(--ss-mono);
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--ss-accent-text);
+  background: var(--ss-accent-soft);
+  border: 1px solid var(--ss-accent-border);
+  padding: 2px 6px;
+  border-radius: 4px;
+}
+
+.pt-diag-demo .pt-diag-body {
+  padding: 12px 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  flex: 1;
+}
+
+/* 4-node health strip matching real ui-diag.png */
+.pt-diag-demo .pt-nodes {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  padding: 7px 10px;
+  border-radius: var(--ss-radius-md);
+  background: var(--ss-chrome);
+  border: 1px solid var(--ss-line);
+}
+
+.pt-diag-demo .pt-node {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 550;
+  color: var(--ss-text);
+  min-width: 0;
+}
+
+.pt-diag-demo .pt-node__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex: none;
+  background: var(--ss-success);
+  transition: background-color 240ms ease;
+}
+
+.pt-diag-demo .pt-node__dot[data-state='danger'] {
+  background: var(--ss-danger);
+}
+
+.pt-diag-demo .pt-node__dot[data-state='warning'] {
+  background: var(--ss-warning);
+}
+
+/* Focal X-Ray Fault / AutoFix Card */
+.pt-diag-demo .pt-xray {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 13px;
+  border-radius: var(--ss-radius-lg);
+  background: var(--ss-well);
+  border: 1px solid var(--ss-danger-border);
+  transition: border-color 280ms ease, background-color 280ms ease;
+}
+
+.pt-diag-demo .pt-xray[data-state='patching'] {
+  border-color: var(--ss-accent-border);
+}
+
+.pt-diag-demo .pt-xray[data-state='fixed'] {
+  border-color: var(--ss-success-border);
+}
+
+.pt-diag-demo .pt-xray__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pt-diag-demo .pt-xray__metrics {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: var(--ss-radius-sm);
+  background: var(--ss-surface);
+  border: 1px solid var(--ss-line-faint);
+}
+
+.pt-diag-demo .pt-xray__kv {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.pt-diag-demo .pt-xray__label {
+  font-size: 11px;
+  color: var(--ss-text-faint);
+  flex: none;
+}
+
+.pt-diag-demo .pt-xray__val {
+  font-family: var(--ss-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ss-text-strong);
+  font-variant-numeric: tabular-nums;
+}
+
+.pt-diag-demo .pt-xray__val[data-tone='accent'] {
+  color: var(--ss-accent-text);
+}
+
+.pt-diag-demo .pt-xray__val[data-tone='success'] {
+  color: var(--ss-success-text);
+}
+
+.pt-diag-demo .pt-xray__val[data-tone='danger'] {
+  color: var(--ss-danger-text);
+}
+
+.pt-diag-demo .pt-xray__actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.pt-diag-demo .pt-xray__hint {
+  font-size: 11px;
+  color: var(--ss-text-faint);
+  min-width: 0;
+}
+
+/* Service checks list below focal card */
+.pt-diag-demo .pt-checks {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pt-diag-demo .pt-check-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: var(--ss-radius-sm);
+  background: var(--ss-chrome);
+  border: 1px solid var(--ss-line-faint);
+}
+
+.pt-diag-demo .pt-check-name {
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--ss-text-strong);
+}
+
+.pt-diag-demo .pt-check-val {
+  font-family: var(--ss-mono);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--ss-danger-text);
+  transition: color 240ms ease;
+}
+
+.pt-diag-demo .pt-check-val[data-ok='true'] {
+  color: var(--ss-success-text);
+}
+
+/* Compact 358px mobile layout */
+.pt-diag-demo .ss-stage[data-layout='compact'] .pt-diag-win {
+  left: 10px;
+  top: 10px;
+  width: 338px;
+  height: 330px;
+}
+
+.pt-diag-demo .ss-stage[data-layout='compact'] .pt-diag-body {
+  padding: 10px 11px;
+  gap: 8px;
+}
+
+.pt-diag-demo .ss-stage[data-layout='compact'] .pt-nodes {
+  padding: 6px 8px;
+  gap: 4px;
+}
+
+.pt-diag-demo .ss-stage[data-layout='compact'] .pt-node {
+  font-size: 10.5px;
+  gap: 4px;
+}
+
+.pt-diag-demo .ss-stage[data-layout='compact'] .pt-xray {
+  padding: 10px 10px;
+  gap: 8px;
+}
+
+.pt-diag-demo .ss-stage[data-layout='compact'] .pt-xray__metrics {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  padding: 7px 9px;
+}
+
+.pt-diag-demo .ss-stage[data-layout='compact'] .pt-xray__actions {
+  justify-content: flex-end;
+}
+
+.pt-diag-demo .ss-stage[data-layout='compact'] .pt-xray__hint {
+  display: none;
+}

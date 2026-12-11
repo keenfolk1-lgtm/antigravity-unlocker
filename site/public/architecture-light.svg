@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 400" width="1120" height="400" role="img" aria-label="Схема маршрутизации PixelTunnel v4.2: Smart PAC, Wintun TUN и прямое подключение">
+  <defs>
+    <marker id="arrow-muted" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#575753" />
+    </marker>
+    <marker id="arrow-ok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#047857" />
+    </marker>
+    <marker id="arrow-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#1D4ED8" />
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="1120" height="400" fill="#F7F7F5" />
+  <rect x="0.5" y="0.5" width="1119" height="399" fill="none" stroke="#E3E3DD" />
+
+  <!-- Header -->
+  <text x="36" y="42" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="22" font-weight="700" fill="#141413">Маршрутизация PixelTunnel v4.2</text>
+  <text x="36" y="66" font-family="'JetBrains Mono', 'Cascadia Mono', Consolas, monospace" font-size="12.5" fill="#575753">Zero-DNS Smart PAC (:17890) · SOCKS5 (:17891) · Optional Wintun TUN · PWP-5</text>
+
+  <!-- Left column: Clients (0px frames) -->
+  <g>
+    <rect x="36" y="96" width="286" height="78" fill="#FFFFFF" stroke="#E3E3DD" />
+    <text x="54" y="125" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="15.5" font-weight="600" fill="#141413">Antigravity 2.0 и IDE</text>
+    <text x="54" y="150" font-family="'JetBrains Mono', 'Cascadia Mono', Consolas, monospace" font-size="12" fill="#575753">language_server · AG_LS_PROXY</text>
+
+    <rect x="36" y="190" width="286" height="78" fill="#FFFFFF" stroke="#E3E3DD" />
+    <text x="54" y="219" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="15.5" font-weight="600" fill="#141413">Cursor, браузер и CLI</text>
+    <text x="54" y="244" font-family="'JetBrains Mono', 'Cascadia Mono', Consolas, monospace" font-size="12" fill="#575753">WinINet Smart PAC :17890 · ENV</text>
+
+    <rect x="36" y="284" width="286" height="78" fill="#FFFFFF" stroke="#E3E3DD" />
+    <text x="54" y="313" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="15.5" font-weight="600" fill="#141413">Telegram и WSL2</text>
+    <text x="54" y="338" font-family="'JetBrains Mono', 'Cascadia Mono', Consolas, monospace" font-size="12" fill="#575753">SOCKS5 :17891 · vEthernet WSL</text>
+  </g>
+
+  <!-- Connectors Left -> Center (flush against x=410) -->
+  <path d="M 322 135 C 366 135, 366 198, 410 198" fill="none" stroke="#1D4ED8" stroke-width="1.75" marker-end="url(#arrow-accent)" />
+  <path d="M 322 229 L 410 229" fill="none" stroke="#1D4ED8" stroke-width="1.75" marker-end="url(#arrow-accent)" />
+  <path d="M 322 323 C 366 323, 366 260, 410 260" fill="none" stroke="#1D4ED8" stroke-width="1.75" marker-end="url(#arrow-accent)" />
+
+  <!-- Center Core (Stepped neutral surface + accent stripe) -->
+  <rect x="410" y="128" width="298" height="202" fill="#FFFFFF" stroke="#C4C4BC" />
+  <rect x="410" y="128" width="3" height="202" fill="#1D4ED8" />
+  <text x="559" y="162" text-anchor="middle" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="17" font-weight="700" fill="#141413">PixelTunnel Core (Go)</text>
+  <line x1="434" y1="178" x2="684" y2="178" stroke="#E3E3DD" stroke-width="1" />
+  <text x="559" y="205" text-anchor="middle" font-family="'JetBrains Mono', 'Cascadia Mono', Consolas, monospace" font-size="12.5" fill="#141413">Zero-DNS PAC + Wintun TUN</text>
+  <text x="559" y="232" text-anchor="middle" font-family="'JetBrains Mono', 'Cascadia Mono', Consolas, monospace" font-size="12.5" fill="#575753">PWP-5: Phantom-TLS / Hydra-16</text>
+  <text x="559" y="259" text-anchor="middle" font-family="'JetBrains Mono', 'Cascadia Mono', Consolas, monospace" font-size="12.5" fill="#575753">No-Split при WinDivert / Zapret</text>
+  <rect x="444" y="280" width="230" height="30" fill="#EFEFEC" stroke="#E3E3DD" />
+  <text x="559" y="299" text-anchor="middle" font-family="'JetBrains Mono', 'Cascadia Mono', Consolas, monospace" font-size="11.5" font-weight="600" fill="#1D4ED8">PTM3 ECDSA P-256 манифест</text>
+
+  <!-- Connectors Center -> Right (flush against x=798, badges separated cleanly) -->
+  <path d="M 708 186 C 750 186, 756 158, 798 158" fill="none" stroke="#047857" stroke-width="2" marker-end="url(#arrow-ok)" />
+  <rect x="722" y="124" width="62" height="22" fill="#FFFFFF" stroke="#C4C4BC" />
+  <text x="753" y="139" text-anchor="middle" font-family="'JetBrains Mono', 'Cascadia Mono', Consolas, monospace" font-size="11" font-weight="600" fill="#047857">PROXY</text>
+
+  <path d="M 708 272 C 750 272, 756 300, 798 300" fill="none" stroke="#575753" stroke-width="1.75" marker-end="url(#arrow-muted)" />
+  <rect x="719" y="314" width="68" height="22" fill="#EFEFEC" stroke="#C4C4BC" />
+  <text x="753" y="329" text-anchor="middle" font-family="'JetBrains Mono', 'Cascadia Mono', Consolas, monospace" font-size="11" font-weight="600" fill="#575753">DIRECT</text>
+
+  <!-- Right column: Outputs (Neutral stepped surfaces + 3px status rule) -->
+  <rect x="798" y="96" width="286" height="122" fill="#FFFFFF" stroke="#C4C4BC" />
+  <rect x="798" y="96" width="3" height="122" fill="#047857" />
+  <text x="820" y="128" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="16" font-weight="700" fill="#141413">AI API, OAuth2 и Telegram</text>
+  <text x="820" y="156" font-family="'JetBrains Mono', 'Cascadia Mono', Consolas, monospace" font-size="12" fill="#047857">googleapis.com · anthropic.com</text>
+  <text x="820" y="176" font-family="'JetBrains Mono', 'Cascadia Mono', Consolas, monospace" font-size="12" fill="#575753">cursor.sh · openai.com · SOCKS5</text>
+  <text x="820" y="198" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" fill="#575753">Через Chrome uTLS шлюз (NL / AT / …)</text>
+
+  <rect x="798" y="240" width="286" height="122" fill="#FFFFFF" stroke="#E3E3DD" />
+  <text x="820" y="272" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="16" font-weight="700" fill="#141413">РФ-сервисы и локалка</text>
+  <text x="820" y="300" font-family="'JetBrains Mono', 'Cascadia Mono', Consolas, monospace" font-size="12" fill="#141413">*.ru · *.рф · банки · госсайты</text>
+  <text x="820" y="320" font-family="'JetBrains Mono', 'Cascadia Mono', Consolas, monospace" font-size="12" fill="#575753">youtube.com · discord.com · LAN</text>
+  <text x="820" y="342" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" fill="#575753">Напрямую без прокси (совместимо с Zapret)</text>
+</svg>

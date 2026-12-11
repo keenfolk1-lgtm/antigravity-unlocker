@@ -11,3 +11,5 @@ saved_key.txt
 *.new_verified
 __pycache__/
 *.pyc
+site/node_modules/
+site/dist/

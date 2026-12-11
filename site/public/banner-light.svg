@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="PixelTunnel v4.2.6 — Open-source split-tunnel proxy and region unlocker">
+  <rect x="0" y="0" width="1200" height="320" fill="#F7F7F5" />
+  <rect x="0.5" y="0.5" width="1199" height="319" fill="none" stroke="#E3E3DD" />
+
+  <!-- Architectural divider -->
+  <line x1="716" y1="24" x2="716" y2="296" stroke="#E3E3DD" stroke-width="1" />
+
+  <!-- Left column: identity, headline, specs -->
+  <text x="48" y="56" font-family="'JetBrains Mono', 'Cascadia Mono', Consolas, monospace" font-size="12" font-weight="600" letter-spacing="1.2" fill="#575753">GO 1.26 · WIN32 GDI · NO LICENSE KEY · OPEN SOURCE</text>
+
+  <text x="48" y="114" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="48" font-weight="700" letter-spacing="-0.8" fill="#141413">PixelTunnel</text>
+  <rect x="318" y="80" width="78" height="32" fill="#EFEFEC" stroke="#C4C4BC" />
+  <text x="357" y="101" text-anchor="middle" font-family="'JetBrains Mono', 'Cascadia Mono', Consolas, monospace" font-size="14" font-weight="600" fill="#141413">v4.2.8</text>
+
+  <text x="48" y="152" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="18.5" font-weight="500" fill="#575753">Точечный прокси и region unlocker для Antigravity IDE,</text>
+  <text x="48" y="178" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="18.5" font-weight="500" fill="#575753">Cursor, Claude Code, Gemini CLI, AI Studio и Telegram</text>
+
+  <!-- Spec cells row (0px architectural frames) -->
+  <g font-family="'JetBrains Mono', 'Cascadia Mono', Consolas, monospace" font-size="12" font-weight="500">
+    <rect x="48" y="216" width="148" height="34" fill="#FFFFFF" stroke="#E3E3DD" />
+    <text x="122" y="237" text-anchor="middle" fill="#141413">Win32 ~12.5 MB</text>
+
+    <rect x="206" y="216" width="172" height="34" fill="#FFFFFF" stroke="#E3E3DD" />
+    <text x="292" y="237" text-anchor="middle" fill="#141413">Zero-DNS Smart PAC</text>
+
+    <rect x="388" y="216" width="152" height="34" fill="#FFFFFF" stroke="#E3E3DD" />
+    <text x="464" y="237" text-anchor="middle" fill="#141413">PWP-5 / Hydra-16</text>
+
+    <rect x="550" y="216" width="134" height="34" fill="#FFFFFF" stroke="#E3E3DD" />
+    <text x="617" y="237" text-anchor="middle" fill="#141413">Wintun + SOCKS5</text>
+  </g>
+
+  <text x="48" y="282" font-family="'JetBrains Mono', 'Cascadia Mono', Consolas, monospace" font-size="12" fill="#5C5C56">Windows x64 (Single EXE) · macOS (ARM64/Intel) · Linux (x64/ARM64)</text>
+
+  <!-- Right column: PixelTunnel Instrument Bench (neutral bezel) -->
+  <rect x="748" y="24" width="404" height="272" fill="#FFFFFF" stroke="#C4C4BC" />
+
+  <!-- Top bar inside status card -->
+  <circle cx="770" cy="46" r="4" fill="#047857" />
+  <text x="783" y="50" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="13.5" font-weight="600" fill="#141413">Подключён</text>
+  <rect x="1018" y="34" width="118" height="22" fill="#EFEFEC" stroke="#E3E3DD" />
+  <text x="1077" y="49" text-anchor="middle" font-family="'JetBrains Mono', 'Cascadia Mono', Consolas, monospace" font-size="11" font-weight="600" fill="#047857">PWP-5 · ACTIVE</text>
+
+  <!-- Prism Chamber (0px) -->
+  <rect x="764" y="64" width="372" height="178" fill="#F0F0EC" stroke="#E3E3DD" />
+  <g font-family="'JetBrains Mono', 'Cascadia Mono', Consolas, monospace" font-size="12.5" font-weight="700" text-anchor="middle" dominant-baseline="central">
+    <text x="913.7" y="81.5" fill="#047A6C">~</text>
+    <text x="921.4" y="81.5" fill="#037B73">v</text>
+    <text x="929.0" y="81.5" fill="#037C7A">b</text>
+    <text x="936.6" y="81.5" fill="#037C79">r</text>
+    <text x="944.3" y="81.5" fill="#047B73">;</text>
+    <text x="906.1" y="93.4" fill="#037C78">~</text>
+    <text x="913.7" y="93.4" fill="#037B73">b</text>
+    <text x="921.4" y="93.4" fill="#037B75">p</text>
+    <text x="929.0" y="93.4" fill="#037B77">p</text>
+    <text x="936.6" y="93.4" fill="#037B74">q</text>
+    <text x="944.3" y="93.4" fill="#047A68">q</text>
+    <text x="951.9" y="93.4" fill="#04795C">;</text>
+    <text x="906.1" y="105.3" fill="#037D87">z</text>
+    <text x="913.7" y="105.3" fill="#037C80">q</text>
+    <text x="921.4" y="105.3" fill="#037C7C">q</text>
+    <text x="929.0" y="105.3" fill="#037C78">w</text>
+    <text x="936.6" y="105.3" fill="#047B71">w</text>
+    <text x="944.3" y="105.3" fill="#047960">w</text>
+    <text x="951.9" y="105.3" fill="#2B7848">z</text>
+    <text x="898.4" y="117.2" fill="#037D83">;</text>
+    <text x="906.1" y="117.2" fill="#037C7B">q</text>
+    <text x="913.7" y="117.2" fill="#047B72">q</text>
+    <text x="921.4" y="117.2" fill="#047A6B">w</text>
+    <text x="929.0" y="117.2" fill="#047A65">w</text>
+    <text x="936.6" y="117.2" fill="#04795D">w</text>
+    <text x="944.3" y="117.2" fill="#1C784E">w</text>
+    <text x="951.9" y="117.2" fill="#597837">p</text>
+    <text x="959.6" y="117.2" fill="#9A771E">;</text>
+    <text x="898.4" y="129.1" fill="#047A69">z</text>
+    <text x="906.1" y="129.1" fill="#04795D">q</text>
+    <text x="913.7" y="129.1" fill="#127852">q</text>
+    <text x="921.4" y="129.1" fill="#327845">p</text>
+    <text x="929.0" y="129.1" fill="#537839">p</text>
+    <text x="936.6" y="129.1" fill="#6E782F">b</text>
+    <text x="944.3" y="129.1" fill="#877725">b</text>
+    <text x="951.9" y="129.1" fill="#A67719">b</text>
+    <text x="959.6" y="129.1" fill="#C7770D">u</text>
+    <text x="890.8" y="141.0" fill="#047964">;</text>
+    <text x="898.4" y="141.0" fill="#147851">p</text>
+    <text x="906.1" y="141.0" fill="#317846">p</text>
+    <text x="913.7" y="141.0" fill="#567838">r</text>
+    <text x="944.3" y="141.0" fill="#D96B0B">~</text>
+    <text x="951.9" y="141.0" fill="#D96B0B">0</text>
+    <text x="959.6" y="141.0" fill="#D96D0A">d</text>
+    <text x="967.2" y="141.0" fill="#D96B0B">;</text>
+    <text x="890.8" y="152.9" fill="#117852">x</text>
+    <text x="898.4" y="152.9" fill="#3C7842">p</text>
+    <text x="906.1" y="152.9" fill="#5B7836">;</text>
+    <text x="951.9" y="152.9" fill="#DA5A11">~</text>
+    <text x="959.6" y="152.9" fill="#DA5D10">d</text>
+    <text x="967.2" y="152.9" fill="#DA5C11">n</text>
+    <text x="883.1" y="164.8" fill="#0A7855">x</text>
+    <text x="890.8" y="164.8" fill="#317846">w</text>
+    <text x="898.4" y="164.8" fill="#567838">;</text>
+    <text x="959.6" y="164.8" fill="#DB4C17">~</text>
+    <text x="967.2" y="164.8" fill="#DB431B">d</text>
+    <text x="974.9" y="164.8" fill="#DB3D1D">u</text>
+    <text x="875.5" y="176.7" fill="#167850">*</text>
+    <text x="883.1" y="176.7" fill="#317846">x</text>
+    <text x="890.8" y="176.7" fill="#50783A">;</text>
+    <text x="967.2" y="176.7" fill="#DC2925">-</text>
+    <text x="974.9" y="176.7" fill="#DA2628">x</text>
+    <text x="982.5" y="176.7" fill="#DC2F22">c</text>
+  </g>
+
+  <!-- Chamber labels -->
+  <text x="776" y="82" font-family="'JetBrains Mono', 'Cascadia Mono', Consolas, monospace" font-size="11" fill="#5C5C56">45×13 · 2×2 AA</text>
+  <rect x="776" y="208" width="136" height="24" fill="#FFFFFF" stroke="#E3E3DD" />
+  <text x="844" y="224" text-anchor="middle" font-family="'JetBrains Mono', 'Cascadia Mono', Consolas, monospace" font-size="11.5" font-weight="500" fill="#575753">NL · Phantom-TLS</text>
+
+  <!-- Bottom telemetry strip inside card -->
+  <text x="764" y="268" font-family="'JetBrains Mono', 'Cascadia Mono', Consolas, monospace" font-size="11.5" fill="#575753">PAC :17890</text>
+  <text x="858" y="268" font-family="'JetBrains Mono', 'Cascadia Mono', Consolas, monospace" font-size="11.5" fill="#047857">SOCKS5 :17891</text>
+  <text x="1136" y="268" text-anchor="end" font-family="'JetBrains Mono', 'Cascadia Mono', Consolas, monospace" font-size="11.5" fill="#5C5C56">AG_LS_PROXY sync</text>
+</svg>

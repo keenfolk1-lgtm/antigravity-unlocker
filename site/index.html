@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="ru" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="dark light" />
+  <script>
+    try {
+      var saved = localStorage.getItem('pt-theme') || localStorage.getItem('color-scheme');
+      var resolved = (saved === 'dark' || saved === 'light') ? saved : 'dark';
+      document.documentElement.dataset.theme = resolved;
+      var metaCs = document.querySelector('meta[name="color-scheme"]');
+      if (metaCs) metaCs.setAttribute('content', resolved);
+      var savedLang = localStorage.getItem('pt-lang');
+      if (savedLang === 'en' || savedLang === 'ru') {
+        document.documentElement.lang = savedLang;
+      }
+    } catch (e) {}
+  </script>
+  <title>PixelTunnel — Open-Source прокси для Antigravity IDE, Cursor и AI-сервисов</title>
+  <meta name="description" content="Бесплатный open-source split-tunnel прокси на чистом Go для Antigravity IDE, Cursor, Claude Code, Gemini CLI, AI Studio и Telegram. Один EXE для Windows, CLI и веб-панель на macOS и Linux." />
+  <link rel="canonical" href="https://keenfolk1-lgtm.github.io/antigravity-unlocker/" />
+  <link rel="alternate" hreflang="ru" href="https://keenfolk1-lgtm.github.io/antigravity-unlocker/" />
+  <link rel="alternate" hreflang="en" href="https://keenfolk1-lgtm.github.io/antigravity-unlocker/" />
+  <link rel="alternate" hreflang="x-default" href="https://keenfolk1-lgtm.github.io/antigravity-unlocker/" />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://keenfolk1-lgtm.github.io/antigravity-unlocker/" />
+  <meta property="og:title" content="PixelTunnel — Open-Source прокси для Antigravity IDE и AI-инструментов" />
+  <meta property="og:description" content="Точечная маршрутизация Zero-DNS Smart PAC, адаптивный транспорт PWP-5 / Hydra-16 против 16 КБ блокировок и встроенный SOCKS5 для Telegram." />
+  <meta property="og:image" content="https://keenfolk1-lgtm.github.io/antigravity-unlocker/og-preview.png" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="PixelTunnel — Open-Source прокси для Antigravity IDE и AI-инструментов" />
+  <meta name="twitter:description" content="Бесплатный split-tunnel прокси на чистом Go для Antigravity IDE, Cursor, Claude Code, Gemini CLI и Telegram." />
+  <meta name="twitter:image" content="https://keenfolk1-lgtm.github.io/antigravity-unlocker/og-preview.png" />
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <link rel="icon" type="image/png" href="./avatar.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Golos+Text:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@graph": [
+        {
+          "@type": "SoftwareApplication",
+          "name": "PixelTunnel (Antigravity Unlocker)",
+          "applicationCategory": "DeveloperApplication",
+          "operatingSystem": "Windows 10, Windows 11, macOS, Linux",
+          "softwareVersion": "4.2.8",
+          "url": "https://keenfolk1-lgtm.github.io/antigravity-unlocker/",
+          "downloadUrl": "https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest/download/PixelTunnel_v4.exe",
+          "image": "https://keenfolk1-lgtm.github.io/antigravity-unlocker/og-preview.png",
+          "codeRepository": "https://github.com/keenfolk1-lgtm/antigravity-unlocker",
+          "isAccessibleForFree": true,
+          "offers": {
+            "@type": "Offer",
+            "price": "0",
+            "priceCurrency": "USD"
+          },
+          "description": "Free open-source pure-Go split-tunnel proxy and region unlocker for Antigravity IDE, Cursor, Claude Code, Gemini CLI, AI Studio, and Telegram."
+        },
+        {
+          "@type": "FAQPage",
+          "mainEntity": [
+            {
+              "@type": "Question",
+              "name": "Нужен ли ключ или подписка для работы?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "Нет. Выдача новых платных ключей закрыта, а бесплатные серверы работают без ограничений по времени сразу после запуска. Действующие PRO-ключи от v3.1.0 переносятся автоматически."
+              }
+            },
+            {
+              "@type": "Question",
+              "name": "Конфликтует ли PixelTunnel с Zapret или GoodbyeDPI?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "Нет. В режиме Smart PAC домены YouTube и Discord идут напрямую (DIRECT). При старте клиент определяет наличие winws.exe или драйвера WinDivert и переводит собственный TLS в режим No-Split."
+              }
+            },
+            {
+              "@type": "Question",
+              "name": "Почему Windows Defender или SmartScreen предупреждают при первом запуске?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "Исполняемый файл не подписан коммерческим EV-сертификатом, поэтому SmartScreen показывает стандартное предупреждение для неизвестного .exe. Сверьте хэш файла с SHA256SUMS.txt в релизе или соберите бинарник из папки src/."
+              }
+            }
+          ]
+        }
+      ]
+    }
+  </script>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="module" src="/src/main.tsx"></script>
+</body>
+</html>
