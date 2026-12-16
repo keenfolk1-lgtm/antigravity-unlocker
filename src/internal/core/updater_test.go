@@ -44,8 +44,8 @@ func sha256HexBytes(b []byte) string {
 }
 
 func TestCompareSemver(t *testing.T) {
-	if AppVersion != "v4.2.9" {
-		t.Fatalf("AppVersion = %q, want v4.2.9", AppVersion)
+	if AppVersion != "v4.2.10" {
+		t.Fatalf("AppVersion = %q, want v4.2.10", AppVersion)
 	}
 
 	cases := []struct {
@@ -205,6 +205,93 @@ func TestResolveUpdateCandidate(t *testing.T) {
 			t.Fatalf("expected nil doc to be rejected")
 		}
 	})
+
+	t.Run("linux amd64 prefers linux_v4_amd64 and falls back to linux-amd64", func(t *testing.T) {
+		linuxURL := "https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/download/v4.2.10/pixeltunnel-linux-amd64"
+		docFallback := &ManifestDocument{
+			LatestVersion: "v4.2.10",
+			PlatformAssets: map[string]PlatformAsset{
+				PlatformAssetKeyLinuxAMD64: {URL: linuxURL, SHA256: validSHALower},
+			},
+		}
+		cand, ok := resolveUpdateCandidateForOSArch(docFallback, "v4.2.9", "linux", "amd64")
+		if !ok || cand == nil || cand.Source != PlatformAssetKeyLinuxAMD64 || cand.URL != linuxURL {
+			t.Fatalf("expected linux-amd64 fallback candidate, got ok=%v cand=%+v", ok, cand)
+		}
+
+		v4URL := "https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/download/v4.2.10/pixeltunnel_v4-linux-amd64"
+		docFallback.PlatformAssets[PlatformAssetKeyLinuxV4AMD64] = PlatformAsset{URL: v4URL, SHA256: validSHALower}
+		candV4, ok := resolveUpdateCandidateForOSArch(docFallback, "v4.2.9", "linux", "amd64")
+		if !ok || candV4 == nil || candV4.Source != PlatformAssetKeyLinuxV4AMD64 || candV4.URL != v4URL {
+			t.Fatalf("expected linux_v4_amd64 primary candidate, got ok=%v cand=%+v", ok, candV4)
+		}
+	})
+
+	t.Run("linux arm64 prefers linux_v4_arm64 and falls back to linux-arm64", func(t *testing.T) {
+		armURL := "https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/download/v4.2.10/pixeltunnel-linux-arm64"
+		doc := &ManifestDocument{
+			LatestVersion: "v4.2.10",
+			PlatformAssets: map[string]PlatformAsset{
+				PlatformAssetKeyLinuxARM64: {URL: armURL, SHA256: validSHALower},
+			},
+		}
+		cand, ok := resolveUpdateCandidateForOSArch(doc, "v4.2.9", "linux", "arm64")
+		if !ok || cand == nil || cand.Source != PlatformAssetKeyLinuxARM64 {
+			t.Fatalf("expected linux-arm64 fallback candidate, got ok=%v cand=%+v", ok, cand)
+		}
+
+		v4ArmURL := "https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/download/v4.2.10/pixeltunnel_v4-linux-arm64"
+		doc.PlatformAssets[PlatformAssetKeyLinuxV4ARM64] = PlatformAsset{URL: v4ArmURL, SHA256: validSHALower}
+		candV4, ok := resolveUpdateCandidateForOSArch(doc, "v4.2.9", "linux", "arm64")
+		if !ok || candV4 == nil || candV4.Source != PlatformAssetKeyLinuxV4ARM64 {
+			t.Fatalf("expected linux_v4_arm64 primary candidate, got ok=%v cand=%+v", ok, candV4)
+		}
+	})
+}
+
+func makeTestELFBytes(size int) []byte {
+	if size < 64 {
+		size = 64
+	}
+	buf := make([]byte, size)
+	copy(buf[:4], "\x7fELF")
+	buf[4] = 2 // 64-bit
+	buf[5] = 1 // little-endian
+	buf[6] = 1 // ELF version
+	return buf
+}
+
+func TestValidateUpdateBinaryForOS(t *testing.T) {
+	dir := t.TempDir()
+	pePath := filepath.Join(dir, "app.exe")
+	elfPath := filepath.Join(dir, "app-linux")
+	badPath := filepath.Join(dir, "bad.bin")
+
+	if err := os.WriteFile(pePath, makeTestPEBytes(512), 0o755); err != nil {
+		t.Fatalf("write pe: %v", err)
+	}
+	if err := os.WriteFile(elfPath, makeTestELFBytes(512), 0o755); err != nil {
+		t.Fatalf("write elf: %v", err)
+	}
+	if err := os.WriteFile(badPath, []byte("not-a-binary"), 0o644); err != nil {
+		t.Fatalf("write bad: %v", err)
+	}
+
+	if err := validateUpdateBinaryForOS(pePath, "windows"); err != nil {
+		t.Fatalf("expected valid PE on windows: %v", err)
+	}
+	if err := validateUpdateBinaryForOS(elfPath, "windows"); err == nil {
+		t.Fatalf("expected ELF to fail windows PE check")
+	}
+	if err := validateUpdateBinaryForOS(elfPath, "linux"); err != nil {
+		t.Fatalf("expected valid ELF on linux: %v", err)
+	}
+	if err := validateUpdateBinaryForOS(pePath, "linux"); err == nil {
+		t.Fatalf("expected PE to fail linux ELF check")
+	}
+	if err := validateUpdateBinaryForOS(badPath, "linux"); err == nil {
+		t.Fatalf("expected short non-ELF to fail linux check")
+	}
 }
 
 func TestDownloadVerifiedUpdate(t *testing.T) {

@@ -173,6 +173,7 @@ type Manager struct {
 	oauthManualStopUntil time.Time
 	cleanBrowserNote     string
 	systemProxyApplied   bool
+	noSystemProxySession bool
 	liveProfile          string
 	liveRegion           string
 	usingLegacyKey       bool
@@ -394,6 +395,17 @@ func (m *Manager) isElevated() bool {
 	return m.elevatedFlag
 }
 
+// SetNoSystemProxySession suppresses OS/desktop system-proxy writes for this process
+// without modifying persisted config.json settings (used by CLI --headless/--no-system-proxy).
+func (m *Manager) SetNoSystemProxySession(disable bool) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.noSystemProxySession = disable
+	m.mu.Unlock()
+}
+
 func (m *Manager) configureSystemProxyGuarded(expectedGen uint64, pacURL string, port int) (bool, error) {
 	m.proxySyncMu.Lock()
 	defer m.proxySyncMu.Unlock()
@@ -403,8 +415,9 @@ func (m *Manager) configureSystemProxyGuarded(expectedGen uint64, pacURL string,
 	m.mu.Lock()
 	running := m.running
 	sandbox := m.sandboxMode
+	noSys := m.noSystemProxySession
 	m.mu.Unlock()
-	if sandbox || !running {
+	if sandbox || !running || noSys {
 		return false, nil
 	}
 	cfgFn := m.configureSysProxyFn
@@ -459,6 +472,7 @@ func (m *Manager) startLocked(ctx context.Context) (StatusDTO, error) {
 		return m.Status(), nil
 	}
 	sandbox := m.sandboxMode
+	noSysSession := m.noSystemProxySession
 	resolver := m.resolver
 	optsOverride := m.manifestOptsOverride
 	existingDoc := m.manifestDoc
@@ -538,7 +552,7 @@ func (m *Manager) startLocked(ctx context.Context) (StatusDTO, error) {
 		OnOAuthHostSeen: m.AutoArmOAuthWindow,
 		OnRulesReloaded: func(updated *core.EngineConfig, rev uint64) {
 			m.mu.Lock()
-			applySys := !m.sandboxMode && m.systemProxyApplied && m.running
+			applySys := !m.sandboxMode && !m.noSystemProxySession && m.systemProxyApplied && m.running
 			srv := m.proxySrv
 			m.mu.Unlock()
 			if applySys && srv != nil {
@@ -559,7 +573,7 @@ func (m *Manager) startLocked(ctx context.Context) (StatusDTO, error) {
 
 	httpPort := proxySrv.HTTPPort()
 	sysApplied := false
-	if cfg.ApplySystemProxy && !sandbox {
+	if cfg.ApplySystemProxy && !sandbox && !noSysSession {
 		pacURL := fmt.Sprintf("http://127.0.0.1:%d/proxy.pac?r=%d", httpPort, proxySrv.PACRev())
 		cfgFn := m.configureSysProxyFn
 		if cfgFn == nil {
@@ -903,6 +917,7 @@ func (m *Manager) applyLiveSettingsInternal() {
 	srv := m.proxySrv
 	running := m.running
 	sandbox := m.sandboxMode
+	noSys := m.noSystemProxySession
 	wasSys := m.systemProxyApplied
 	liveProf := m.liveProfile
 	liveReg := m.liveRegion
@@ -942,7 +957,7 @@ func (m *Manager) applyLiveSettingsInternal() {
 	})
 
 	if !sandbox {
-		if cfg.ApplySystemProxy && !wasSys {
+		if cfg.ApplySystemProxy && !wasSys && !noSys {
 			port := srv.HTTPPort()
 			pacURL := fmt.Sprintf("http://127.0.0.1:%d/proxy.pac?r=%d", port, rev)
 			if applied, err := m.configureSystemProxyGuarded(gen, pacURL, port); err == nil && applied {
@@ -966,10 +981,11 @@ func (m *Manager) ForceReapplySystemProxy() error {
 	m.mu.Lock()
 	running := m.running
 	sandbox := m.sandboxMode
+	noSys := m.noSystemProxySession
 	srv := m.proxySrv
 	gen := m.lifecycleGen.Load()
 	m.mu.Unlock()
-	if !running || srv == nil || sandbox {
+	if !running || srv == nil || sandbox || noSys {
 		return nil
 	}
 	port := srv.HTTPPort()
@@ -1324,8 +1340,40 @@ func (m *Manager) BypassHosts() []string {
 	return bypassHostsFromSnapshot(hasSnap, snap)
 }
 
+// LocalToken returns the loopback API auth token of the active local proxy, if running.
+func (m *Manager) LocalToken() string {
+	if m == nil {
+		return ""
+	}
+	m.mu.Lock()
+	srv := m.proxySrv
+	m.mu.Unlock()
+	if srv != nil {
+		return srv.LocalToken()
+	}
+	return ""
+}
+
+// IsHostDirectBypass reports whether the active local proxy rule matcher routes host DIRECT.
+func (m *Manager) IsHostDirectBypass(host string) (bool, string) {
+	if m == nil {
+		return false, ""
+	}
+	m.mu.Lock()
+	srv := m.proxySrv
+	m.mu.Unlock()
+	if srv == nil {
+		return false, ""
+	}
+	act := srv.ClassifyHost(host)
+	if strings.EqualFold(act.Action, "DIRECT") {
+		return true, strings.TrimSpace(act.Rule)
+	}
+	return false, ""
+}
+
 func bypassHostsFromSnapshot(hasSnap bool, snap core.MuxManagerSnapshot) []string {
-	out := []string{"185.103.103.162", "46.8.112.107"}
+	out := []string{"78.17.144.143", "46.8.112.107", "185.103.103.162"}
 	if hasSnap {
 		for _, n := range snap.Nodes {
 			if n.Host != "" {
@@ -2597,7 +2645,11 @@ func (m *Manager) runSelfUpdate(cand *core.UpdateCandidate) {
 	if verClean == "" {
 		verClean = "update"
 	}
-	stagedPath := filepath.Join(m.resolveDataDir(), "updates", fmt.Sprintf("PixelTunnel_v4-%s.exe", verClean))
+	stagedName := fmt.Sprintf("PixelTunnel_v4-%s.exe", verClean)
+	if runtime.GOOS != "windows" {
+		stagedName = fmt.Sprintf("pixeltunnel-%s", verClean)
+	}
+	stagedPath := filepath.Join(m.resolveDataDir(), "updates", stagedName)
 
 	if m.logs != nil {
 		m.logs.Add("INFO", "Загрузка обновления", cand.Version)

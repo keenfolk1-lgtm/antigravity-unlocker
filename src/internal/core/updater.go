@@ -27,10 +27,18 @@ import (
 
 const (
 	// AppVersion is the canonical PixelTunnel_v4 application semver tag.
-	AppVersion = "v4.2.9"
+	AppVersion = "v4.2.10"
 
 	// PlatformAssetKeyWindowsV4AMD64 is the manifest platform_assets key for PixelTunnel_v4 Windows amd64 builds.
 	PlatformAssetKeyWindowsV4AMD64 = "windows_v4_amd64"
+	PlatformAssetKeyLinuxV4AMD64   = "linux_v4_amd64"
+	PlatformAssetKeyLinuxAMD64     = "linux-amd64"
+	PlatformAssetKeyLinuxV4ARM64   = "linux_v4_arm64"
+	PlatformAssetKeyLinuxARM64     = "linux-arm64"
+	PlatformAssetKeyDarwinV4AMD64  = "darwin_v4_amd64"
+	PlatformAssetKeyDarwinAMD64    = "darwin-amd64"
+	PlatformAssetKeyDarwinV4ARM64  = "darwin_v4_arm64"
+	PlatformAssetKeyDarwinARM64    = "darwin-arm64"
 
 	maxUpdateDownloadBytes int64 = 128 * 1024 * 1024
 	selftestTimeout              = 15 * time.Second
@@ -213,9 +221,37 @@ func isAllowedLoopbackTestURL(rawURL string) bool {
 	return isLoopbackHostOrIP(u.Hostname())
 }
 
-// ResolveUpdateCandidate extracts a verified PixelTunnel_v4 Windows amd64 update candidate from doc
-// if doc.LatestVersion is strictly greater than currentVersion. Legacy doc.UpdateURL is ignored.
+// ResolveUpdateCandidate extracts a verified PixelTunnel_v4 update candidate for the current
+// runtime OS/Arch from doc if doc.LatestVersion is strictly greater than currentVersion.
 func ResolveUpdateCandidate(doc *ManifestDocument, currentVersion string) (*UpdateCandidate, bool) {
+	return resolveUpdateCandidateForOSArch(doc, currentVersion, runtime.GOOS, runtime.GOARCH)
+}
+
+func platformAssetCandidateKeys(goos, goarch string) []string {
+	switch strings.ToLower(strings.TrimSpace(goos)) {
+	case "windows":
+		if strings.EqualFold(strings.TrimSpace(goarch), "amd64") {
+			return []string{PlatformAssetKeyWindowsV4AMD64}
+		}
+	case "linux":
+		switch strings.ToLower(strings.TrimSpace(goarch)) {
+		case "amd64":
+			return []string{PlatformAssetKeyLinuxV4AMD64, PlatformAssetKeyLinuxAMD64}
+		case "arm64":
+			return []string{PlatformAssetKeyLinuxV4ARM64, PlatformAssetKeyLinuxARM64}
+		}
+	case "darwin":
+		switch strings.ToLower(strings.TrimSpace(goarch)) {
+		case "amd64":
+			return []string{PlatformAssetKeyDarwinV4AMD64, PlatformAssetKeyDarwinAMD64}
+		case "arm64":
+			return []string{PlatformAssetKeyDarwinV4ARM64, PlatformAssetKeyDarwinARM64}
+		}
+	}
+	return nil
+}
+
+func resolveUpdateCandidateForOSArch(doc *ManifestDocument, currentVersion, goos, goarch string) (*UpdateCandidate, bool) {
 	if doc == nil {
 		return nil, false
 	}
@@ -231,25 +267,27 @@ func ResolveUpdateCandidate(doc *ManifestDocument, currentVersion string) (*Upda
 		return nil, false
 	}
 
-	asset, ok := doc.PlatformAssets[PlatformAssetKeyWindowsV4AMD64]
-	if !ok {
-		return nil, false
+	for _, key := range platformAssetCandidateKeys(goos, goarch) {
+		asset, ok := doc.PlatformAssets[key]
+		if !ok {
+			continue
+		}
+		assetURL := strings.TrimSpace(asset.URL)
+		if !IsAllowedUpdateURL(assetURL) {
+			return nil, false
+		}
+		shaNorm, shaOK := normalizeSHA256Hex(asset.SHA256)
+		if !shaOK {
+			return nil, false
+		}
+		return &UpdateCandidate{
+			Version: NormalizeVersionTag(latest),
+			URL:     assetURL,
+			SHA256:  shaNorm,
+			Source:  key,
+		}, true
 	}
-	assetURL := strings.TrimSpace(asset.URL)
-	if !IsAllowedUpdateURL(assetURL) {
-		return nil, false
-	}
-	shaNorm, shaOK := normalizeSHA256Hex(asset.SHA256)
-	if !shaOK {
-		return nil, false
-	}
-
-	return &UpdateCandidate{
-		Version: NormalizeVersionTag(latest),
-		URL:     assetURL,
-		SHA256:  shaNorm,
-		Source:  PlatformAssetKeyWindowsV4AMD64,
-	}, true
+	return nil, false
 }
 
 // ValidateWindowsPEFile checks that path begins with a valid Windows PE MZ header and PE\0\0 signature.
@@ -283,6 +321,68 @@ func ValidateWindowsPEFile(path string) error {
 		return errors.New("invalid PE signature")
 	}
 	return nil
+}
+
+// ValidateLinuxELFFile checks that path begins with a valid ELF magic header (\x7fELF).
+func ValidateLinuxELFFile(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	var hdr [52]byte
+	n, err := io.ReadFull(f, hdr[:])
+	if err != nil {
+		return fmt.Errorf("elf header too short (%d bytes): %w", n, err)
+	}
+	if hdr[0] != 0x7f || hdr[1] != 'E' || hdr[2] != 'L' || hdr[3] != 'F' {
+		return errors.New("invalid ELF magic")
+	}
+	return nil
+}
+
+// ValidateDarwinMachOFile checks that path begins with a valid Mach-O or universal binary magic header.
+func ValidateDarwinMachOFile(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	var hdr [4]byte
+	n, err := io.ReadFull(f, hdr[:])
+	if err != nil {
+		return fmt.Errorf("mach-o header too short (%d bytes): %w", n, err)
+	}
+	magic := binary.BigEndian.Uint32(hdr[:])
+	magicLE := binary.LittleEndian.Uint32(hdr[:])
+	switch {
+	case magic == 0xfeedface || magic == 0xfeedfacf || magic == 0xcafebabe || magic == 0xcafebabf:
+		return nil
+	case magicLE == 0xfeedface || magicLE == 0xfeedfacf:
+		return nil
+	default:
+		return errors.New("invalid Mach-O magic")
+	}
+}
+
+// ValidateUpdateBinaryForOS verifies that path matches the expected executable format for runtime.GOOS.
+func ValidateUpdateBinaryForOS(path string) error {
+	return validateUpdateBinaryForOS(path, runtime.GOOS)
+}
+
+func validateUpdateBinaryForOS(path, goos string) error {
+	switch strings.ToLower(strings.TrimSpace(goos)) {
+	case "windows":
+		return ValidateWindowsPEFile(path)
+	case "linux":
+		return ValidateLinuxELFFile(path)
+	case "darwin":
+		return ValidateDarwinMachOFile(path)
+	default:
+		return nil
+	}
 }
 
 func newUpdateHTTPClient(proxyAddr string) (*http.Client, func(), error) {
@@ -503,6 +603,9 @@ func verifyStagedBinarySelftest(
 	if info.IsDir() {
 		return fmt.Errorf("staged path %q is a directory", target)
 	}
+	if err := ValidateUpdateBinaryForOS(target); err != nil {
+		return fmt.Errorf("%w: %v", ErrUpdateSelftestFailed, err)
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -640,7 +743,11 @@ func stageAndSwapExecutable(currentExePath, stagedExePath, localAppDataOverride 
 	stageToFallback := func() (string, string, bool, error) {
 		ver := extractVersionFromPathOrDefault(staged, "")
 		binDir := resolveFallbackBinDir(staged, localAppDataOverride)
-		fallbackPath := filepath.Join(binDir, fmt.Sprintf("PixelTunnel_v4-%s.exe", ver))
+		fallbackName := fmt.Sprintf("PixelTunnel_v4-%s.exe", ver)
+		if runtime.GOOS != "windows" {
+			fallbackName = fmt.Sprintf("pixeltunnel-%s", ver)
+		}
+		fallbackPath := filepath.Join(binDir, fallbackName)
 		if err := ops.installFile(staged, fallbackPath); err != nil {
 			return "", "", false, fmt.Errorf("stage fallback executable: %w", err)
 		}

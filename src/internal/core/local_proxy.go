@@ -456,6 +456,14 @@ func (s *LocalProxyServer) collectBypassNodeIPs() []net.IP {
 }
 
 func (s *LocalProxyServer) LocalToken() string { return s.localToken }
+
+// ClassifyHost evaluates the live SmartRuleMatcher decision for host.
+func (s *LocalProxyServer) ClassifyHost(host string) RuleAction {
+	if s == nil || s.matcher == nil {
+		return RuleAction{}
+	}
+	return s.matcher.Classify(host)
+}
 func (s *LocalProxyServer) PACRev() uint64     { return s.pacRev.Load() }
 func (s *LocalProxyServer) WSLBridgeIP() string {
 	s.mu.RLock()

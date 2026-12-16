@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"html"
 	"io"
 	"math"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -21,6 +23,30 @@ import (
 	"pixeltunnel-v4/internal/core"
 	"pixeltunnel-v4/internal/pac"
 )
+
+const (
+	googleTermsGeoURL       = "https://policies.google.com/terms?hl=en"
+	googleTermsProbeTimeout = 5500 * time.Millisecond
+	googleTermsMaxBodyBytes = 2 << 20
+	googleTermsChromeUA     = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	googleTermsConsentCook  = "SOCS=CAISHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmVuIAEaBgiAo_CmBg"
+)
+
+var (
+	reGoogleTermsCountryLabel = regexp.MustCompile(`(?is)(?:country\s+version|версия\s+для\s+страны)(?:\s|<[^>]+>)*:(?:\s|<[^>]+>)*`)
+	reGoogleTermsBlockTag     = regexp.MustCompile(`(?is)<(?:/?(?:p|div|li|tr|td|th|section|article|header|footer|aside|nav|main|script|style|h[1-6]|ul|ol)|br\b)`)
+	reGoogleTermsHTMLTag      = regexp.MustCompile(`(?s)<[^>]*>`)
+)
+
+// GoogleGeoResult captures the outcome of probing Google Terms ("Country version").
+type GoogleGeoResult struct {
+	Country    string
+	Blocked    bool
+	HTTPStatus int
+	LatencyMs  int64
+	Issuer     string
+	Err        error
+}
 
 // SiteTestResult is returned for the single-site diagnostic probe.
 type SiteTestResult struct {
@@ -75,8 +101,26 @@ type ProbeInputs struct {
 	DiagMatrixFn        func(context.Context) string
 	DPIStrategy         string
 	AIPulseDegraded     bool
-	CustomDomains       []string
-	BypassHosts         []string
+	CustomDomains             []string
+	BypassHosts               []string
+	CustomDirectDomains       []string
+	GoogleTermsDirectBypassed bool
+	GoogleTermsDirectRule     string
+	// TargetGOOS optionally overrides runtime.GOOS for OS-specific proxy checks in tests.
+	TargetGOOS string
+	// LiveProbeHooks optionally injects external probe checks for deterministic non-sandboxed tests.
+	LiveProbeHooks *LiveProbeHooks
+	// GoogleGeoProbeFn optionally overrides the bounded Google Terms geolocation probe
+	// (when non-nil, executes even in PIXEL_TEST_LOCAL_SANDBOX=1 for deterministic tests).
+	GoogleGeoProbeFn func(ctx context.Context, httpProxyPort int) GoogleGeoResult
+}
+
+// LiveProbeHooks overrides live network/host OS checks so non-sandboxed tests stay offline and deterministic.
+type LiveProbeHooks struct {
+	ForeignTUN   func() (string, bool)
+	LocalHygiene func() (hosts []string, port17890Owner string, leakedCount int, leakedProc string, tiersCount int)
+	DirectNet    func(ctx context.Context) (internetOK bool, netLatMs int64, captive bool, skewSec int64, skewWarn bool)
+	ProxyHTTPGet func(ctx context.Context, httpProxyPort int, targetURL string, timeout time.Duration) (latencyMs int64, status int, issuer string, err error)
 }
 
 var knownCompanionDeps = map[string][]string{
@@ -330,18 +374,28 @@ func RunSymptomProbes(ctx context.Context, symptom, customHost string, in ProbeI
 		sig.ClockSkewWarning = true
 	}
 
-	if !offline && in.EngineState != "disconnected" && in.ApplySystemProxy && in.PACPort > 0 {
-		expected := fmt.Sprintf("127.0.0.1:%d", in.PACPort)
-		sig.PACMismatch = !strings.Contains(strings.ToLower(in.SystemAutoConfigURL), expected)
-		sig.AGEnvMissing = !strings.Contains(strings.ToLower(in.AGLSProxyEnv), expected)
-		if in.ProxyEnable == 1 && strings.TrimSpace(in.ProxyServer) != "" &&
-			!strings.Contains(strings.ToLower(in.ProxyServer), expected) {
-			sig.ManualProxyConflict = true
-		}
+	targetOS := strings.TrimSpace(in.TargetGOOS)
+	if targetOS == "" {
+		targetOS = runtime.GOOS
+	}
+	if !offline {
+		sig.PACMismatch, sig.ManualProxyConflict, sig.AGEnvMissing = evaluateOSProxySignals(targetOS, in)
 	}
 
 	var wg sync.WaitGroup
 	var mu sync.Mutex
+	var geoRes GoogleGeoResult
+	var geoRan bool
+	wantGoogleGeo := strings.EqualFold(strings.TrimSpace(in.EngineState), "connected") && shouldProbeGoogleGeo(sym, siteHost)
+	directBypass, directRule := false, ""
+	if wantGoogleGeo {
+		directBypass, directRule = detectGoogleTermsDirectBypass(in)
+		if directBypass {
+			sig.GoogleTermsDirectBypassed = true
+			sig.GoogleTermsDirectRule = directRule
+			wantGoogleGeo = false
+		}
+	}
 
 	// 0. Optional live DiagMatrix probe (bounded 4.5s, in parallel with other probes when active).
 	if sig.DiagMatrixClass == "" && in.DiagMatrixFn != nil && in.EngineState != "disconnected" {
@@ -385,7 +439,11 @@ func RunSymptomProbes(ctx context.Context, symptom, customHost string, in ProbeI
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if name, ok := detectForeignTUN(); ok {
+			foreignTUNFn := detectForeignTUN
+			if in.LiveProbeHooks != nil && in.LiveProbeHooks.ForeignTUN != nil {
+				foreignTUNFn = in.LiveProbeHooks.ForeignTUN
+			}
+			if name, ok := foreignTUNFn(); ok {
 				mu.Lock()
 				sig.ForeignTUNActive = true
 				sig.ForeignTUNName = name
@@ -458,31 +516,48 @@ func RunSymptomProbes(ctx context.Context, symptom, customHost string, in ProbeI
 				Detail:    "HTTP 200 (sandbox)",
 			})
 		}
+		if wantGoogleGeo && in.GoogleGeoProbeFn != nil {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				gCtx, gCancel := context.WithTimeout(ctx, googleTermsProbeTimeout)
+				defer gCancel()
+				res := in.GoogleGeoProbeFn(gCtx, in.HTTPProxyPort)
+				mu.Lock()
+				geoRes = res
+				geoRan = true
+				mu.Unlock()
+			}()
+		}
 	} else {
 		// 3a. Local Windows hygiene checks (hosts, :17890 owner, IDE leaked sockets, IDE 64KB log counter)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			hostsHits := core.InspectSystemHostsFile()
-			_, owner17890 := core.FindTCPPortOwner(17890)
-			leakedCount := 0
-			leakedProc := ""
-			if in.EngineState != "disconnected" && in.HTTPProxyPort > 0 && !strings.EqualFold(in.Mode, "tun") {
-				leaked := core.FindStrictIDELeakedSockets(in.HTTPProxyPort, in.SOCKSPort)
-				for _, l := range leaked {
-					p := strings.TrimSpace(l.Process)
-					if !core.IsAIProcessName(p) {
-						continue
-					}
-					leakedCount++
-					if leakedProc == "" {
-						leakedProc = p
+			var hostsHits []string
+			var owner17890, leakedProc string
+			var leakedCount, tiersCount int
+			if in.LiveProbeHooks != nil && in.LiveProbeHooks.LocalHygiene != nil {
+				hostsHits, owner17890, leakedCount, leakedProc, tiersCount = in.LiveProbeHooks.LocalHygiene()
+			} else {
+				hostsHits = core.InspectSystemHostsFile()
+				_, owner17890 = core.FindTCPPortOwner(17890)
+				if in.EngineState != "disconnected" && in.HTTPProxyPort > 0 && !strings.EqualFold(in.Mode, "tun") {
+					leaked := core.FindStrictIDELeakedSockets(in.HTTPProxyPort, in.SOCKSPort)
+					for _, l := range leaked {
+						p := strings.TrimSpace(l.Process)
+						if !core.IsAIProcessName(p) {
+							continue
+						}
+						leakedCount++
+						if leakedProc == "" {
+							leakedProc = p
+						}
 					}
 				}
-			}
-			tiersCount := 0
-			if sym == "full" || sym == "antigravity" || sym == "ai" {
-				tiersCount = scanAntigravityLogsForIneligibleTiers()
+				if sym == "full" || sym == "antigravity" || sym == "ai" {
+					tiersCount = scanAntigravityLogsForIneligibleTiers()
+				}
 			}
 			mu.Lock()
 			sig.HostsAnomalies = hostsHits
@@ -499,11 +574,19 @@ func RunSymptomProbes(ctx context.Context, symptom, customHost string, in ProbeI
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			ms, err := tcpTLSProbe(ctx, "ya.ru:443", "ya.ru", 3500*time.Millisecond)
-			captive := detectCaptivePortal(ctx)
-			skewSec, skewWarn := measureClockSkewHTTP(ctx)
+			var internetOK, captive, skewWarn bool
+			var ms, skewSec int64
+			if in.LiveProbeHooks != nil && in.LiveProbeHooks.DirectNet != nil {
+				internetOK, ms, captive, skewSec, skewWarn = in.LiveProbeHooks.DirectNet(ctx)
+			} else {
+				var err error
+				ms, err = tcpTLSProbe(ctx, "ya.ru:443", "ya.ru", 3500*time.Millisecond)
+				internetOK = err == nil
+				captive = detectCaptivePortal(ctx)
+				skewSec, skewWarn = measureClockSkewHTTP(ctx)
+			}
 			mu.Lock()
-			if err == nil {
+			if internetOK {
 				sig.InternetReachable = true
 				sig.NetLatencyMs = ms
 			}
@@ -551,7 +634,11 @@ func RunSymptomProbes(ctx context.Context, symptom, customHost string, in ProbeI
 							return
 						}
 
-						ms, status, issuer, err := httpGetViaProxyWithMeta(ctx, in.HTTPProxyPort, spec.url, 5000*time.Millisecond)
+						proxyGetFn := httpGetViaProxyWithMeta
+						if in.LiveProbeHooks != nil && in.LiveProbeHooks.ProxyHTTPGet != nil {
+							proxyGetFn = in.LiveProbeHooks.ProxyHTTPGet
+						}
+						ms, status, issuer, err := proxyGetFn(ctx, in.HTTPProxyPort, spec.url, 5000*time.Millisecond)
 						if issuer != "" && core.LooksLikeAVMitmIssuer(issuer) {
 							avMu.Lock()
 							if avIssuer == "" {
@@ -571,7 +658,26 @@ func RunSymptomProbes(ctx context.Context, symptom, customHost string, in ProbeI
 						}
 					}(i, tgt)
 				}
+				var localGeoRes GoogleGeoResult
+				var localGeoRan bool
+				if wantGoogleGeo {
+					swg.Add(1)
+					go func() {
+						defer swg.Done()
+						gCtx, gCancel := context.WithTimeout(ctx, googleTermsProbeTimeout)
+						defer gCancel()
+						if in.GoogleGeoProbeFn != nil {
+							localGeoRes = in.GoogleGeoProbeFn(gCtx, in.HTTPProxyPort)
+						} else {
+							localGeoRes = probeGoogleTermsViaProxy(gCtx, in.HTTPProxyPort, googleTermsProbeTimeout)
+						}
+						localGeoRan = true
+					}()
+				}
 				swg.Wait()
+				if localGeoRan && localGeoRes.Issuer != "" && core.LooksLikeAVMitmIssuer(localGeoRes.Issuer) && avIssuer == "" {
+					avIssuer = localGeoRes.Issuer
+				}
 
 				if (sym == "telegram" || sym == "full") && !sig.TelegramSOCKSChecked && in.SOCKSPort > 0 {
 					_, sErr := probeTelegramSOCKS5(ctx, in.SOCKSPort, 3000*time.Millisecond)
@@ -611,6 +717,10 @@ func RunSymptomProbes(ctx context.Context, symptom, customHost string, in ProbeI
 				sig.AIGeoBlocked = anyGeoBlock
 				sig.AntigravityFailed = !agOK
 				sig.SiteFailed = !siteOK
+				if localGeoRan {
+					geoRes = localGeoRes
+					geoRan = true
+				}
 				if agOK && gemOK && siteOK && !anyGeoBlock {
 					sig.AIReachable = true
 					sig.AILatencyMs = bestLat
@@ -646,7 +756,314 @@ func RunSymptomProbes(ctx context.Context, symptom, customHost string, in ProbeI
 	}
 
 	wg.Wait()
+	if geoRan {
+		applyGoogleGeoResult(&sig, geoRes)
+	}
+	if strings.EqualFold(sig.Mode, "tun") && strings.EqualFold(strings.TrimSpace(sig.EngineState), "connected") {
+		if (!sig.TUNActive || (sig.TUNProbeRan && !sig.TUNAdapterUp) || sig.IPv6LeakDetected) && (geoRan || sig.GoogleGeoCountry != "") && !sig.GoogleGeoBlocked {
+			sig.GoogleGeoUnverifiedTUN = true
+		}
+	}
 	return EvaluateCausality(sig)
+}
+
+func evaluateOSProxySignals(goos string, in ProbeInputs) (pacMismatch, manualConflict, agEnvMissing bool) {
+	if in.EngineState == "disconnected" || !in.ApplySystemProxy || in.PACPort <= 0 {
+		return false, false, false
+	}
+	expected := fmt.Sprintf("127.0.0.1:%d", in.PACPort)
+	isWin := strings.EqualFold(strings.TrimSpace(goos), "windows")
+	autoURL := strings.TrimSpace(in.SystemAutoConfigURL)
+	proxyServer := strings.TrimSpace(in.ProxyServer)
+	agEnv := strings.TrimSpace(in.AGLSProxyEnv)
+
+	// WinINet AutoConfigURL/ProxyEnable checks apply unconditionally on Windows;
+	// on Linux/macOS (where registry reads return empty), only flag when explicitly configured and mismatched.
+	if isWin || autoURL != "" {
+		pacMismatch = !strings.Contains(strings.ToLower(autoURL), expected)
+	}
+	if isWin || agEnv != "" {
+		agEnvMissing = !strings.Contains(strings.ToLower(agEnv), expected)
+	}
+	if (isWin || proxyServer != "") && in.ProxyEnable == 1 && proxyServer != "" &&
+		!strings.Contains(strings.ToLower(proxyServer), expected) {
+		manualConflict = true
+	}
+	return pacMismatch, manualConflict, agEnvMissing
+}
+
+func hostMatchesAnyRule(host string, rules []string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if h == "" {
+		return false
+	}
+	for _, raw := range rules {
+		r := strings.TrimSpace(strings.ToLower(raw))
+		r = strings.TrimPrefix(r, "*.")
+		r = strings.TrimPrefix(r, ".")
+		r = strings.TrimSuffix(r, ".")
+		if r == "" {
+			continue
+		}
+		if h == r || strings.HasSuffix(h, "."+r) {
+			return true
+		}
+	}
+	return false
+}
+
+func detectGoogleTermsDirectBypass(in ProbeInputs) (bool, string) {
+	if in.GoogleTermsDirectBypassed {
+		return true, nonEmptyStr(in.GoogleTermsDirectRule, "custom_direct")
+	}
+	if hostMatchesAnyRule("policies.google.com", in.CustomDirectDomains) {
+		return true, "custom_direct"
+	}
+	if hostMatchesAnyRule("policies.google.com", in.BypassHosts) {
+		return true, "bypass_hosts"
+	}
+	return false, ""
+}
+
+func shouldProbeGoogleGeo(sym, siteHost string) bool {
+	switch sym {
+	case "full", "antigravity", "ai", "tun":
+		return true
+	case "site":
+		h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(siteHost)), ".")
+		return hostMatchesAnyRule(h, []string{
+			"antigravity.google",
+			"antigravity.dev",
+			"antigravity-unleash.goog",
+			"aistudio.google.com",
+			"aistudio.google",
+			"gemini.google.com",
+			"gemini.google",
+			"ai.studio",
+			"policies.google.com",
+			"accounts.google.com",
+			"googleapis.com",
+			"google.com",
+		})
+	default:
+		return false
+	}
+}
+
+func isGoogleGeoAffectedHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	return strings.Contains(h, "cloudcode-pa") ||
+		strings.Contains(h, "generativelanguage") ||
+		strings.Contains(h, "aistudio.google") ||
+		strings.Contains(h, "gemini.google") ||
+		strings.Contains(h, "antigravity.google") ||
+		strings.Contains(h, "cloudaicompanion.googleapis.com") ||
+		strings.Contains(h, "aicode.googleapis.com")
+}
+
+func takeMaxRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || len(s) <= maxRunes {
+		return s
+	}
+	count := 0
+	for idx := range s {
+		if count == maxRunes {
+			return s[:idx]
+		}
+		count++
+	}
+	return s
+}
+
+func applyGoogleGeoResult(sig *SignalSnapshot, geo GoogleGeoResult) {
+	if sig == nil {
+		return
+	}
+	if geo.Issuer != "" && core.LooksLikeAVMitmIssuer(geo.Issuer) && sig.AVMitmIssuer == "" {
+		sig.AVMitmIssuer = geo.Issuer
+	}
+	if gc := strings.TrimSpace(geo.Country); gc != "" {
+		sig.GoogleGeoCountry = gc
+	}
+	if geo.Err != nil {
+		sig.GoogleGeoErr = takeMaxRunes(strings.TrimSpace(geo.Err.Error()), 96)
+	}
+	if !geo.Blocked {
+		return
+	}
+	countryLbl := nonEmptyStr(geo.Country, fmt.Sprintf("HTTP %d", geo.HTTPStatus))
+	sig.AIGeoBlocked = true
+	sig.GoogleGeoBlocked = true
+	sig.AIReachable = false
+	sig.AIProbeSummary = fmt.Sprintf("Геоблок Google (%s)", countryLbl)
+	if sig.AILatencyMs == 0 && geo.LatencyMs > 0 {
+		sig.AILatencyMs = geo.LatencyMs
+	}
+	for i := range sig.Services {
+		if sig.Services[i].OK && isGoogleGeoAffectedHost(sig.Services[i].Host) {
+			sig.Services[i].OK = false
+			sig.Services[i].GeoBlock = true
+			sig.Services[i].Detail = fmt.Sprintf("Google Terms: %s (геоблок)", countryLbl)
+		}
+	}
+}
+
+func probeGoogleTermsViaProxy(ctx context.Context, httpProxyPort int, timeout time.Duration) GoogleGeoResult {
+	if httpProxyPort <= 0 {
+		return GoogleGeoResult{Err: fmt.Errorf("invalid local proxy port %d", httpProxyPort)}
+	}
+	pu, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", httpProxyPort))
+	if err != nil {
+		return GoogleGeoResult{Err: fmt.Errorf("parse local proxy URL: %w", err)}
+	}
+	tr := &http.Transport{
+		Proxy:             http.ProxyURL(pu),
+		DisableKeepAlives: true,
+	}
+	defer tr.CloseIdleConnections()
+	return probeGoogleTermsWithTransport(ctx, tr, googleTermsGeoURL, timeout)
+}
+
+func probeGoogleTermsWithTransport(ctx context.Context, tr *http.Transport, targetURL string, timeout time.Duration) GoogleGeoResult {
+	pCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	client := &http.Client{
+		Transport: tr,
+		Timeout:   timeout,
+	}
+	start := time.Now()
+	req, err := http.NewRequestWithContext(pCtx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return GoogleGeoResult{LatencyMs: time.Since(start).Milliseconds(), Err: fmt.Errorf("build google terms request: %w", err)}
+	}
+	req.Header.Set("User-Agent", googleTermsChromeUA)
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+	req.Header.Set("Cookie", googleTermsConsentCook)
+
+	resp, err := client.Do(req)
+	elapsed := time.Since(start).Milliseconds()
+	if err != nil {
+		return GoogleGeoResult{LatencyMs: elapsed, Err: fmt.Errorf("fetch google terms: %w", err)}
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	issuer := ""
+	if resp.TLS != nil && len(resp.TLS.PeerCertificates) > 0 {
+		issuer = resp.TLS.PeerCertificates[0].Issuer.CommonName
+	}
+
+	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnavailableForLegalReasons {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return GoogleGeoResult{
+			Blocked:    true,
+			HTTPStatus: resp.StatusCode,
+			LatencyMs:  elapsed,
+			Issuer:     issuer,
+		}
+	}
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return GoogleGeoResult{
+			HTTPStatus: resp.StatusCode,
+			LatencyMs:  elapsed,
+			Issuer:     issuer,
+			Err:        fmt.Errorf("google terms HTTP %d", resp.StatusCode),
+		}
+	}
+
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, googleTermsMaxBodyBytes))
+	if readErr != nil && len(raw) == 0 {
+		return GoogleGeoResult{
+			HTTPStatus: resp.StatusCode,
+			LatencyMs:  elapsed,
+			Issuer:     issuer,
+			Err:        fmt.Errorf("read google terms body: %w", readErr),
+		}
+	}
+
+	country, ok := parseGoogleTermsCountryVersion(string(raw))
+	if !ok {
+		return GoogleGeoResult{
+			HTTPStatus: resp.StatusCode,
+			LatencyMs:  elapsed,
+			Issuer:     issuer,
+			Err:        fmt.Errorf("google terms country version marker not found"),
+		}
+	}
+	return GoogleGeoResult{
+		Country:    country,
+		Blocked:    isBlockedGoogleCountryVersion(country),
+		HTTPStatus: resp.StatusCode,
+		LatencyMs:  elapsed,
+		Issuer:     issuer,
+	}
+}
+
+func parseGoogleTermsCountryVersion(rawHTML string) (string, bool) {
+	if strings.TrimSpace(rawHTML) == "" {
+		return "", false
+	}
+	for _, loc := range reGoogleTermsCountryLabel.FindAllStringIndex(rawHTML, -1) {
+		rest := takeMaxRunes(rawHTML[loc[1]:], 256)
+		if bLoc := reGoogleTermsBlockTag.FindStringIndex(rest); bLoc != nil {
+			rest = rest[:bLoc[0]]
+		}
+		if nl := strings.IndexAny(rest, "\r\n"); nl >= 0 {
+			rest = rest[:nl]
+		}
+		candidate := reGoogleTermsHTMLTag.ReplaceAllString(rest, " ")
+		candidate = html.UnescapeString(candidate)
+		candidate = strings.ReplaceAll(candidate, "\u00a0", " ")
+		if strings.ContainsAny(candidate, "\"\\{}[]=") {
+			continue
+		}
+		candidate = strings.Join(strings.Fields(candidate), " ")
+		candidate = strings.TrimRight(candidate, ".,;:!?\"'")
+		candidate = strings.TrimSpace(candidate)
+		if candidate == "" || len(candidate) > 80 {
+			continue
+		}
+		return candidate, true
+	}
+	return "", false
+}
+
+func isBlockedGoogleCountryVersion(country string) bool {
+	norm := strings.ToLower(strings.TrimSpace(country))
+	if norm == "" {
+		return false
+	}
+	base := norm
+	if idx := strings.IndexAny(base, "(,|·—"); idx >= 0 {
+		base = strings.TrimSpace(base[:idx])
+	}
+	isBlockedExact := func(s string) bool {
+		switch s {
+		case "russia", "russian federation", "россия", "российская федерация",
+			"belarus", "republic of belarus", "беларусь", "республика беларусь",
+			"china", "mainland china", "people's republic of china", "китай",
+			"hong kong", "hong kong sar", "hong kong sar china", "гонконг",
+			"macao", "macau", "macao sar", "macau sar", "macao sar china", "macau sar china", "макао",
+			"iran", "islamic republic of iran", "иран",
+			"north korea", "democratic people's republic of korea", "dprk", "кндр",
+			"syria", "syrian arab republic", "сирия",
+			"cuba", "куба",
+			"crimea", "крым":
+			return true
+		}
+		return false
+	}
+	if isBlockedExact(norm) || isBlockedExact(base) {
+		return true
+	}
+	for _, kw := range []string{"russia", "russian federation", "belarus", "россия", "беларусь"} {
+		if strings.HasPrefix(norm, kw+" ") || strings.HasPrefix(norm, kw+"-") {
+			return true
+		}
+	}
+	return false
 }
 
 func detectCaptivePortal(ctx context.Context) bool {

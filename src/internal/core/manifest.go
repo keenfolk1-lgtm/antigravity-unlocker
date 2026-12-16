@@ -683,6 +683,8 @@ func defaultManifestURLs(githubURL string, overrideEdgeURLs []string) []manifest
 			manifestURLCandidate{url: "https://ai.pixelstore.space/manifest/nodes_v3.enc", src: "edge", sni: DefaultSNI},
 			manifestURLCandidate{url: "https://ai.pixelstore.space/nodes_v3.enc", src: "edge", sni: DefaultSNI},
 			manifestURLCandidate{url: "https://ws.pixelstore.space/nodes_v3.enc", src: "edge", sni: "ws.pixelstore.space"},
+			manifestURLCandidate{url: "https://78.17.144.143/manifest/nodes_v3.enc", src: "edge", sni: DefaultSNI},
+			manifestURLCandidate{url: "https://78.17.144.143/nodes_v3.enc", src: "edge", sni: DefaultSNI},
 			manifestURLCandidate{url: "https://185.103.103.162/manifest/nodes_v3.enc", src: "edge", sni: DefaultSNI},
 			manifestURLCandidate{url: "https://185.103.103.162/nodes_v3.enc", src: "edge", sni: DefaultSNI},
 		)

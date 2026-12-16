@@ -377,6 +377,11 @@ func IsProcessElevated() bool {
 	return os.Geteuid() == 0
 }
 
+// FlushWindowsDNSCache is a Windows-specific DNS cache flush stub (no-op on macOS).
+func FlushWindowsDNSCache() bool {
+	return false
+}
+
 // ReadSystemProxySettings returns empty WinINet settings on macOS.
 func ReadSystemProxySettings() (uint32, string, string, bool, error) {
 	return 0, "", "", false, nil

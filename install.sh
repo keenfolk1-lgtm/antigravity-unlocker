@@ -3,6 +3,7 @@ set -eu
 
 REPO_URL="${PIXELTUNNEL_REPO_URL:-https://github.com/keenfolk1-lgtm/antigravity-unlocker}"
 VERSION="${PIXELTUNNEL_VERSION:-latest}"
+FALLBACK_UNIX_VERSION="v3.1.0"
 INSTALL_DIR="${PIXELTUNNEL_INSTALL_DIR:-$HOME/.local/bin}"
 ACTIVATE_KEY=""
 
@@ -115,9 +116,9 @@ setup_macos_bundle() {
   <key>CFBundleIdentifier</key>
   <string>space.pixelstore.pixeltunnel</string>
   <key>CFBundleVersion</key>
-  <string>3.1.0</string>
+  <string>4.2.10</string>
   <key>CFBundleShortVersionString</key>
-  <string>3.1.0</string>
+  <string>4.2.10</string>
   <key>CFBundleExecutable</key>
   <string>PixelTunnel</string>
   <key>CFBundlePackageType</key>
@@ -172,7 +173,7 @@ setup_linux_desktop() {
 [Desktop Entry]
 Type=Application
 Name=PixelTunnel
-Comment=PixelTunnel v3.1 AI Proxy & Smart Diagnostics 3.0
+Comment=PixelTunnel v4.2 AI Proxy & Smart Diagnostics 3.0
 Exec="$bin_path" activate %u
 Terminal=false
 Categories=Network;Utility;
@@ -204,7 +205,16 @@ main() {
   sums_tmp="${tmp_dir}/SHA256SUMS.txt"
 
   printf "Downloading %s...\n" "$ASSET_NAME"
-  download_file "${base_url}/${ASSET_NAME}" "$bin_tmp"
+  if ! download_file "${base_url}/${ASSET_NAME}" "$bin_tmp"; then
+    if [ "$VERSION" = "latest" ] && [ -n "$FALLBACK_UNIX_VERSION" ]; then
+      printf "Asset %s not found in latest release; falling back to %s...\n" "$ASSET_NAME" "$FALLBACK_UNIX_VERSION" >&2
+      base_url="${REPO_URL}/releases/download/${FALLBACK_UNIX_VERSION}"
+      download_file "${base_url}/${ASSET_NAME}" "$bin_tmp"
+    else
+      printf "Error: failed to download %s from %s\n" "$ASSET_NAME" "$base_url" >&2
+      exit 1
+    fi
+  fi
   download_file "${base_url}/SHA256SUMS.txt" "$sums_tmp"
 
   expected_sha="$(grep " ${ASSET_NAME}\$" "$sums_tmp" | awk '{print $1}' | head -n 1 || true)"

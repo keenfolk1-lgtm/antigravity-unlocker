@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest"><strong>Скачать билд (v4.2.8)</strong></a>
+  <a href="https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest"><strong>Скачать билд (v4.2.10)</strong></a>
   &nbsp;&middot;&nbsp;
   <a href="https://keenfolk1-lgtm.github.io/antigravity-unlocker/"><strong>Сайт проекта</strong></a>
   &nbsp;&middot;&nbsp;
@@ -34,7 +34,7 @@
 
 **PixelTunnel v4.2** — бесплатный open-source split-tunneling прокси и region unlocker для Windows, macOS и Linux. Он отправляет через туннель только запросы к AI-инструментам, IDE и выбранным сайтам, оставляя российские сервисы, банки и локальную сеть в прямом подключении (`DIRECT`).
 
-На Windows это один файл `PixelTunnel_v4.exe` (~12 МБ) на чистом Go с нативным интерфейсом Win32 GDI + ClearType: без .NET, без Node.js и без WebView2. На macOS и Linux клиент работает как CLI-сервис с локальной веб-панелью.
+На Windows это один файл `PixelTunnel_v4.exe` (~13 МБ) на чистом Go с нативным интерфейсом Win32 GDI + ClearType: без .NET, без Node.js и без WebView2. На macOS и Linux клиент работает как автономный CLI-сервис (`HTTP/PAC :17890`, `SOCKS5h :17891`).
 
 > **Страница проекта с интерактивным инспектором маршрутов Smart PAC:** [keenfolk1-lgtm.github.io/antigravity-unlocker](https://keenfolk1-lgtm.github.io/antigravity-unlocker/)
 > **Поддержка и обновления:** [Telegram · PixelTunnel](https://t.me/+DLRXwh4-IphlOTFi) · [Статус на pixelstore.space](https://pixelstore.space/) · [Поддержать бесплатные серверы](https://ai.pixelstore.space/donate)
@@ -82,7 +82,7 @@ curl -fsSL https://raw.githubusercontent.com/keenfolk1-lgtm/antigravity-unlocker
 Основные команды:
 
 ```sh
-pixeltunnel start            # запускает туннель и печатает адрес панели http://127.0.0.1:17890/ui?t=...
+pixeltunnel start            # запускает туннель, HTTP/PAC (:17890) и SOCKS5h (:17891)
 pixeltunnel status           # показывает активный узел, транспорт и задержку
 pixeltunnel doctor           # запускает проверку сети, ТСПУ и доступности AI API
 eval "$(pixeltunnel env)"    # задаёт HTTP_PROXY/HTTPS_PROXY/ALL_PROXY и AG_LS_PROXY в текущей оболочке
@@ -111,10 +111,12 @@ pixeltunnel activate <ключ>  # активирует старый PRO-клю�
 | --- | --- | --- | --- |
 | **Точечный (Smart PAC)** *(по умолчанию)* | Windows, macOS, Linux | AI-сервисы, IDE, Telegram, свои домены | Zero-DNS PAC на `127.0.0.1:17890/proxy.pac` (без `dnsResolve`), авто-синхронизация `AG_LS_PROXY` для открытой Antigravity IDE, `.ru`/`.рф`/`.su`/`.by` и `192.168.0.0/16` идут напрямую |
 | **Весь ПК (Wintun TUN)** | Windows 10/11 | Весь трафик IPv4 TCP/DNS (кроме РФ/LAN) | Для утилит и дочерних процессов, игнорирующих системный PAC; 4-шаговое самовосстановление драйвера Wintun при сбоях инициализации |
-| **CLI + Веб-панель + WSL2** | macOS, Linux, WSL2 | Терминал и локальная подсеть WSL2 | `eval "$(pixeltunnel env)"` на Unix; на Windows мост для WSL2 автоматически слушает `vEthernet (WSL)` (`172.16.0.0/12`), не открывая порты на `0.0.0.0` |
+| **CLI + WSL2** | macOS, Linux, WSL2 | Терминал и локальная подсеть WSL2 | `HTTP/PAC :17890`, `SOCKS5h :17891` и `eval "$(pixeltunnel env)"` на Unix; на Windows мост для WSL2 автоматически слушает `vEthernet (WSL)` (`172.16.0.0/12`), не открывая порты на `0.0.0.0` |
 
 ## Что изменилось в v4.2
 
+- **Linux CLI, гео-диагностика Google Terms и кросс-платформенное обновление (v4.2.10):** реализован полноценный Linux CLI (`start`/`stop`/`status`/`doctor`/`env`/`activate`), кросс-сборка `pixeltunnel-linux-amd64` и `pixeltunnel-linux-arm64` с проверкой ELF при обновлении, проверка реальной геолокации Google Terms в диагностике и перевод узла по умолчанию на `FI` (`78.17.144.143`).
+- **Точечный TUN по умолчанию (v4.2.9):** режим `Точечный (TUN)` стал режимом по умолчанию с переключателем «Весь ПК (VPN)», исправлением SNI для CLI-утилит и живым сбросом DNS-кэша.
 - **Рестарт Antigravity 2.0 в 1 клик и управляемое обновление (v4.2.8):** добавлена кнопка «Рестарт IDE» (главный экран, диагностика, трей) с поддержкой Antigravity 2.0 (`resources\bin\language_server.exe`, `AG_LS_PROXY`, `inexigible_tiers`, `--proxy-server`, `--disable-quic`); тихое авто-обновление заменено на интерактивную плашку «Доступна версия …» с кнопками «Обновить» / «×» и авто-переподключением (`--connect`); исправлены диагностика `language_server.log` / `CAUSE_IDE_LAUNCHED_BEFORE_TUNNEL` и UAC-перезапуск TUN (`-replace`).
 - **Точное отображение версии в интерфейсе и актуальный пул узлов (v4.2.7):** плашка версии в шапке и подсказка трея теперь динамически отображают полную версию `core.AppVersion` (`v4.2.7`), а встроенный манифест `embedded_nodes_v3.enc` обновлён до `v179606023` (`NL`, `AT`, `FI`).
 - **Многорядные регионы, анти-обрыв PWP-5 и авто-подхват новых серверов (v4.2.6):** снят лимит в 3 региона в сетке стран выхода (`AUTO`, `NL`, `AT`, `SE`, `FI`); мягкая деградация в PWP-5 переведена на `10 с` цикл с проверкой прогресса ACK и защитой последней живой сессии от закрытия; добавлены фильтрация DNS-алиасов с деградировавшими IP, 36 КБ-гейт MBB `PWP5-Mux`, `60 с`/`90 с` таймауты plain-HTTP long-poll и живой Make-Before-Break переход на новые более быстрые серверы (`ReevaluateManifestUpdate`).
@@ -125,7 +127,7 @@ pixeltunnel activate <ключ>  # активирует старый PRO-клю�
 - **Чёткая типографика и трей Windows 11:** рендеринг переведён на ClearType + `Segoe UI Semibold`, убран конфликтующий `NIF_GUID` трея, добавлен перехват `TaskbarCreated` и авто-закрепление значка.
 - **Умная диагностика и стабильность `Hydra-16` (v4.2.1–v4.2.2):** 2-probe Ping + `lastRx` watchdog, матрица X-Ray (`CF_ONLY_16KB` vs `FOREIGN_ASN_16KB`), 4-шаговое самовосстановление драйвера Wintun и кнопка «Починить автоматически».
 
-[Полная история версий (v2.1.3 — v4.2.8)](CHANGELOG.md)
+[Полная история версий (v2.1.3 — v4.2.10)](CHANGELOG.md)
 
 ## Частые вопросы
 
@@ -177,5 +179,5 @@ PIXEL_TEST_LOCAL_SANDBOX=1 go test -v ./...
 ## Исходный код и проверка целостности
 
 - Весь код открыт и находится в `src/` (`main.go`, `app.go`, `internal/core/`, `internal/engine/`, `internal/diag/`, `internal/pac/`, `internal/config/`, `internal/ui/`).
-- Подписанный манифест узлов (`manifest/nodes_v3.enc` и встроенный `src/internal/core/embedded_nodes_v3.enc`) проверяется по подписи ECDSA P-256 и хэшу SHA-256 с защитой от отката версии (`manifest/nodes_v3.enc` сохранён без изменений для совместимости с v3.1.0).
+- Подписанный манифест узлов (`manifest/nodes_v3.enc` и встроенный `src/internal/core/embedded_nodes_v3.enc`) проверяется по подписи ECDSA P-256 и хэшу SHA-256 с защитой от отката версии.
 - Скрипт [build.ps1](build.ps1) и рабочий процесс [GitHub Actions](.github/workflows/build.yml) запускают `go vet ./...`, офлайн-тесты Go, собирают бинарник, генерируют `SHA256SUMS.txt` и прогоняют `--selftest`.

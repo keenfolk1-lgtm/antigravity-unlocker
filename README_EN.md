@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest"><strong>Download (v4.2.8)</strong></a>
+  <a href="https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest"><strong>Download (v4.2.10)</strong></a>
   &nbsp;&middot;&nbsp;
   <a href="https://keenfolk1-lgtm.github.io/antigravity-unlocker/"><strong>Project Website</strong></a>
   &nbsp;&middot;&nbsp;
@@ -34,7 +34,7 @@
 
 **PixelTunnel v4.2** is a cross-platform open-source split-tunneling proxy and region unlocker for Windows, macOS, and Linux. It routes traffic for AI IDEs, coding CLI agents, and selected websites through a Go Chrome uTLS tunnel while keeping local networks and domestic sites direct.
 
-On Windows, the entire app compiles into a single ~12 MB pure-Go Win32 GDI executable (`PixelTunnel_v4.exe`) with zero runtime dependencies (no .NET Framework, no Node.js, and no WebView2). On macOS and Linux, it runs as a CLI daemon with a local web UI.
+On Windows, the entire app compiles into a single ~13 MB pure-Go Win32 GDI executable (`PixelTunnel_v4.exe`) with zero runtime dependencies (no .NET Framework, no Node.js, and no WebView2). On macOS and Linux, it runs as a standalone CLI daemon (`HTTP/PAC :17890`, `SOCKS5h :17891`).
 
 > **Interactive Project Website (Smart PAC Inspector & Live Prism):** [keenfolk1-lgtm.github.io/antigravity-unlocker](https://keenfolk1-lgtm.github.io/antigravity-unlocker/)
 > **Updates & Support:** [Telegram · PixelTunnel](https://t.me/+DLRXwh4-IphlOTFi) · [pixelstore.space](https://pixelstore.space/) · [Donate to keep free servers running](https://ai.pixelstore.space/donate)
@@ -80,7 +80,7 @@ curl -fsSL https://raw.githubusercontent.com/keenfolk1-lgtm/antigravity-unlocker
 Common commands:
 
 ```sh
-pixeltunnel start            # start the tunnel and print local web UI URL http://127.0.0.1:17890/ui?t=...
+pixeltunnel start            # start the tunnel, HTTP/PAC (:17890), and SOCKS5h (:17891)
 pixeltunnel status           # show active exit node, transport, and latency
 pixeltunnel doctor           # run network, DPI/TSPU, and AI API checks
 eval "$(pixeltunnel env)"    # export HTTP_PROXY/HTTPS_PROXY/ALL_PROXY and AG_LS_PROXY for CLI agents
@@ -108,10 +108,12 @@ eval "$(pixeltunnel env)"    # export HTTP_PROXY/HTTPS_PROXY/ALL_PROXY and AG_LS
 | --- | --- | --- | --- |
 | **Smart PAC** *(default)* | Windows, macOS, Linux | AI APIs, IDEs, Telegram, custom domains | Zero-DNS PAC on `http://127.0.0.1:17890/proxy.pac`, syncs `AG_LS_PROXY` for running Antigravity `language_server` without restart, bypasses LAN & `.ru`/`.рф`/`.su`/`.by` |
 | **Full PC (Wintun TUN)** | Windows 10/11 | System-wide IPv4 TCP/DNS (LAN bypassed) | Captures CLI tools and child processes that ignore WinINet PAC rules; includes 4-step Wintun self-healing |
-| **CLI + Web UI + WSL2** | macOS, Linux, WSL2 | Terminal & WSL2 bridge | `eval "$(pixeltunnel env)"` on Unix; binds to `vEthernet (WSL)` (`172.16.0.0/12`) on Windows without exposing `0.0.0.0` |
+| **CLI + WSL2** | macOS, Linux, WSL2 | Terminal & WSL2 bridge | `HTTP/PAC :17890`, `SOCKS5h :17891`, and `eval "$(pixeltunnel env)"` on Unix; binds to `vEthernet (WSL)` (`172.16.0.0/12`) on Windows without exposing `0.0.0.0` |
 
 ## What Changed in v4.2
 
+- **Linux CLI, Google Terms Geo Probe & Cross-Platform Updater (v4.2.10):** added native Linux CLI commands (`start`/`stop`/`status`/`doctor`/`env`/`activate`), release binaries for `linux/amd64` and `linux/arm64` with ELF/Mach-O update verification, Google Terms region-block diagnostics, and updated default cluster routing to `FI` (`78.17.144.143`).
+- **Smart Selective TUN by Default (v4.2.9):** enabled Smart TUN (`FullTUN=false`) by default with a «Full PC (VPN)» toggle, fixed CLI SNI peeking, and added live DNS cache flushing.
 - **1-Click Antigravity 2.0 IDE Restart & Controlled Updates (v4.2.8):** added a «Restart IDE» action (Home, Diagnostics, system tray) with full Antigravity 2.0 support (`resources\bin\language_server.exe`, `AG_LS_PROXY`, `inexigible_tiers`, `--proxy-server`, `--disable-quic`); replaced silent auto-updates with an interactive «Update available …» banner («Update» / «×») that auto-reconnects (`--connect`) after manual upgrade; fixed Antigravity 2.0 `language_server.log` diagnostics (`CAUSE_IDE_LAUNCHED_BEFORE_TUNNEL`) and TUN UAC relaunch (`-replace`).
 - **Dynamic UI Version Badge & Updated Node Pool (v4.2.7):** header version badge and tray tooltip now render `core.AppVersion` (`v4.2.7`) dynamically instead of a hardcoded `v4.2` label, with embedded manifest `embedded_nodes_v3.enc` updated to `v179606023` (`NL`, `AT`, `FI`).
 - **Multi-Row Regions, Anti-Drop PWP-5 Stability & Live Node Adoption (v4.2.6):** lifted the 3-region cap in the UI grid (`AUTO`, `NL`, `AT`, `SE`, `FI`); moved `errPWP5SoftDegradation` to a 10s cadence with ACK-progress guards while keeping the last surviving live session open when no healthy alternative is reachable; filtered DNS aliases resolving to degraded IPs, added 36 KB gating for MBB `PWP5-Mux`, `60s`/`90s` plain-HTTP idle deadlines, and automatic Make-Before-Break adoption of faster newly added servers (`ReevaluateManifestUpdate`).
@@ -122,7 +124,7 @@ eval "$(pixeltunnel env)"    # export HTTP_PROXY/HTTPS_PROXY/ALL_PROXY and AG_LS
 - **ClearType & Windows 11 Tray:** switched UI rendering to ClearType + `Segoe UI Semibold`, dropped conflicting `NIF_GUID`, handled `TaskbarCreated` on explorer restarts, and added automatic icon promotion.
 - **Diagnostics 3.0 & `Hydra-16` Stability (v4.2.1–v4.2.2):** 2-probe Ping + `lastRx` watchdog, X-Ray matrix (`CF_ONLY_16KB` vs `FOREIGN_ASN_16KB`), 4-step Wintun driver self-healing, and one-click AutoFix.
 
-[Full version history (v2.1.3 — v4.2.8)](CHANGELOG.md)
+[Full version history (v2.1.3 — v4.2.10)](CHANGELOG.md)
 
 ## Build from Source
 

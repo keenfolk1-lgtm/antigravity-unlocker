@@ -839,7 +839,7 @@ func testUpdateManifestDoc(ver, sha string) *core.ManifestDocument {
 
 func TestManagerUpdateDiscoveryStopsAtAvailableAndDismissWorks(t *testing.T) {
 	sha := strings.Repeat("a", 64)
-	doc4210 := testUpdateManifestDoc("4.2.10", sha)
+	doc4211 := testUpdateManifestDoc("4.2.11", sha)
 	doc430 := testUpdateManifestDoc("4.3.0", strings.Repeat("d", 64))
 
 	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "")
@@ -853,14 +853,14 @@ func TestManagerUpdateDiscoveryStopsAtAvailableAndDismissWorks(t *testing.T) {
 	mgr.SetQuitForUpdateHook(func() {})
 
 	// Discovery MUST stop at "available" and NEVER auto-download even with quit hook set and sandbox disabled.
-	mgr.checkManifestForAppUpdate(doc4210)
+	mgr.checkManifestForAppUpdate(doc4211)
 	time.Sleep(30 * time.Millisecond)
 	if dlCalls.Load() != 0 {
 		t.Fatalf("expected discovery to never auto-download, got %d download calls", dlCalls.Load())
 	}
 	st := mgr.Status()
-	if st.UpdateState != "available" || st.UpdateAvailableVersion != "v4.2.10" {
-		t.Fatalf("expected UpdateState=available for v4.2.10, got %+v", st)
+	if st.UpdateState != "available" || st.UpdateAvailableVersion != "v4.2.11" {
+		t.Fatalf("expected UpdateState=available for v4.2.11, got %+v", st)
 	}
 
 	// DismissUpdate hides banner and suppresses identical version on subsequent manifest checks.
@@ -869,10 +869,10 @@ func TestManagerUpdateDiscoveryStopsAtAvailableAndDismissWorks(t *testing.T) {
 	if st.UpdateState != "" || st.UpdateAvailableVersion != "" {
 		t.Fatalf("expected dismissed banner to be hidden, got state=%q ver=%q", st.UpdateState, st.UpdateAvailableVersion)
 	}
-	mgr.checkManifestForAppUpdate(doc4210)
+	mgr.checkManifestForAppUpdate(doc4211)
 	st = mgr.Status()
 	if st.UpdateState != "" || st.UpdateAvailableVersion != "" {
-		t.Fatalf("expected same version v4.2.10 to stay suppressed after dismiss, got state=%q ver=%q", st.UpdateState, st.UpdateAvailableVersion)
+		t.Fatalf("expected same version v4.2.11 to stay suppressed after dismiss, got state=%q ver=%q", st.UpdateState, st.UpdateAvailableVersion)
 	}
 
 	// Strictly newer version v4.3.0 MUST supersede dismiss and re-show "available" without auto-downloading.
@@ -922,7 +922,7 @@ func TestManagerSelfUpdateLifecycleTransitionsAndLaunch(t *testing.T) {
 	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "")
 
 	sha := strings.Repeat("b", 64)
-	doc := testUpdateManifestDoc("4.2.10", sha)
+	doc := testUpdateManifestDoc("4.2.11", sha)
 
 	var (
 		mu           sync.Mutex
@@ -981,7 +981,7 @@ func TestManagerSelfUpdateLifecycleTransitionsAndLaunch(t *testing.T) {
 
 	// Discovery stops at "available".
 	mgr.checkManifestForAppUpdate(doc)
-	if st := mgr.Status(); st.UpdateState != "available" || st.UpdateAvailableVersion != "v4.2.10" {
+	if st := mgr.Status(); st.UpdateState != "available" || st.UpdateAvailableVersion != "v4.2.11" {
 		t.Fatalf("expected UpdateState=available before manual trigger, got %+v", st)
 	}
 
@@ -1023,7 +1023,7 @@ func TestManagerSelfUpdateFailureAndManualRetry(t *testing.T) {
 	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "")
 
 	sha := strings.Repeat("c", 64)
-	doc := testUpdateManifestDoc("4.2.10", sha)
+	doc := testUpdateManifestDoc("4.2.11", sha)
 
 	var (
 		dlAttempts atomic.Int32
@@ -1181,5 +1181,55 @@ func TestRegionPulseHealthClassificationTTLAndCacheKey(t *testing.T) {
 	second := xr.QueryAIPulse(context.Background())
 	if second != nil && second.Cached {
 		t.Fatalf("expected QueryAIPulse to bypass cache when ActiveNode changed, got Cached=true")
+	}
+}
+
+func TestManagerNoSystemProxySessionPreservesConfigAndSkipsApply(t *testing.T) {
+	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "1")
+
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	rawCfg, _ := json.Marshal(map[string]any{
+		"pac_port":           0,
+		"http_proxy_port":    0,
+		"socks_port":         0,
+		"apply_system_proxy": true,
+	})
+	if err := os.WriteFile(cfgPath, rawCfg, 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	store, err := config.NewStore(cfgPath)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	mgr := NewManager(store)
+
+	var sysCalls atomic.Int32
+	mgr.mu.Lock()
+	mgr.sandboxMode = false
+	mgr.configureSysProxyFn = func(string, int, bool) error {
+		sysCalls.Add(1)
+		return nil
+	}
+	mgr.setAGProxyEnvFn = func(string) error { return nil }
+	mgr.rollbackSysProxyFn = func(bool) error { return nil }
+	mgr.mu.Unlock()
+
+	mgr.SetNoSystemProxySession(true)
+	t.Cleanup(func() { _, _ = mgr.Stop() })
+
+	st, err := mgr.Start(context.Background())
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	mgr.ApplyLiveSettings()
+	if err := mgr.ForceReapplySystemProxy(); err != nil {
+		t.Fatalf("ForceReapplySystemProxy: %v", err)
+	}
+	if sysCalls.Load() != 0 || st.SystemProxyApplied {
+		t.Fatalf("expected SetNoSystemProxySession(true) to skip OS proxy apply, sysCalls=%d applied=%v",
+			sysCalls.Load(), st.SystemProxyApplied)
+	}
+	if !store.Snapshot().ApplySystemProxy {
+		t.Fatalf("expected persisted config ApplySystemProxy to remain true")
 	}
 }

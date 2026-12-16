@@ -330,6 +330,19 @@ func TestAutoFixPlaybookOutcomes(t *testing.T) {
 			t.Fatalf("Step 3 MUST skip ip-bypass when DiagMatrixClass==CF_ONLY_16KB, tried=%v", ops11.triedProfiles)
 		}
 	}
+
+	// 12. Stale pinned StickyRegion ("AT") absent from availRegions (["auto", "NL"]) MUST be reset to "auto"
+	// before Step 2/3 transport probes so FOREIGN_ASN_16KB escalation to "ip-bypass" can succeed.
+	ops12 := &fakeAutoFixOps{
+		mode: "pac", profile: "auto", stickyRegion: "AT", applySys: true, running: true,
+		httpPort: 17890, availRegions: []string{"auto", "NL"}, diagMatrixClass: "FOREIGN_ASN_16KB",
+		requireBothProf: "ip-bypass", requireBothReg: "auto",
+	}
+	out12 := RunAutoFixPlaybook(ctx, "full", ops12, nil)
+	if !out12.Fixed || out12.RolledBack || ops12.stickyRegion != "auto" || ops12.committedRegion != "auto" || ops12.committedProfile != "ip-bypass" {
+		t.Fatalf("expected stale AT region to reset to auto and commit (ip-bypass, auto), got fixed=%v rb=%v liveReg=%q committed=(%q,%q)",
+			out12.Fixed, out12.RolledBack, ops12.stickyRegion, ops12.committedProfile, ops12.committedRegion)
+	}
 }
 
 func TestReportHealthyForSymptomAdvisoryWarnings(t *testing.T) {
@@ -865,6 +878,122 @@ func TestEvaluateCausalityCLINeedsTUNAndPassportScope(t *testing.T) {
 		fullTxt := BuildSupportPassport(rep, nil, PassportEnv{Mode: "tun", FullTUN: true})
 		if !strings.Contains(fullTxt, "TUN: active=true | up=true | direct_ip=95.165.*.* | last_err=none | scope=full") {
 			t.Fatalf("expected scope=full in passport:\n%s", fullTxt)
+		}
+	})
+}
+
+func TestEvaluateCausalityGoogleGeoBlocked(t *testing.T) {
+	t.Run("GoogleGeoBlocked Russia surfaces CAUSE_AI_GEOBLOCK_403 and passport country", func(t *testing.T) {
+		rep := EvaluateCausality(SignalSnapshot{
+			Symptom:           "antigravity",
+			InternetReachable: true,
+			PACReachable:      true,
+			PACPort:           17900,
+			EngineState:       "connected",
+			ActiveRegion:      "NL",
+			AvailableRegions:  []string{"NL", "SE"},
+			GoogleGeoBlocked:  true,
+			GoogleGeoCountry:  "Russia",
+		})
+		if rep.RootCauseID != "CAUSE_AI_GEOBLOCK_403" || rep.Severity != "critical" {
+			t.Fatalf("got %s (%s), want CAUSE_AI_GEOBLOCK_403 (critical)", rep.RootCauseID, rep.Severity)
+		}
+		if !strings.Contains(rep.Headline, "NL") || !strings.Contains(rep.Headline, "Russia") {
+			t.Fatalf("unexpected headline %q", rep.Headline)
+		}
+		if !strings.Contains(rep.Explanation, "Google Terms") || !strings.Contains(rep.Explanation, "Russia") {
+			t.Fatalf("unexpected explanation %q", rep.Explanation)
+		}
+		if len(rep.Nodes) != 5 || rep.Nodes[4].Summary != "Регион Russia" {
+			t.Fatalf("unexpected ai node: %+v", rep.Nodes)
+		}
+		if len(rep.Actions) == 0 || rep.Actions[0].Action != "switch_region:SE" {
+			t.Fatalf("expected switch_region:SE action card, got %+v", rep.Actions)
+		}
+		passport := BuildSupportPassport(rep, nil, PassportEnv{ActiveRegion: "NL"})
+		if !strings.Contains(passport, "GoogleTermsGeo: Russia") {
+			t.Fatalf("expected GoogleTermsGeo in SupportPassport:\n%s", passport)
+		}
+	})
+
+	t.Run("HTTP 403 geoblock with clean GoogleGeoCountry preserves HTTP 403 headline", func(t *testing.T) {
+		rep := EvaluateCausality(SignalSnapshot{
+			Symptom:           "ai",
+			InternetReachable: true,
+			PACReachable:      true,
+			PACPort:           17900,
+			EngineState:       "connected",
+			ActiveRegion:      "NL",
+			AvailableRegions:  []string{"NL", "AT"},
+			AIGeoBlocked:      true,
+			GoogleGeoBlocked:  false,
+			GoogleGeoCountry:  "Netherlands",
+		})
+		if rep.RootCauseID != "CAUSE_AI_GEOBLOCK_403" {
+			t.Fatalf("got %q, want CAUSE_AI_GEOBLOCK_403", rep.RootCauseID)
+		}
+		if !strings.Contains(rep.Headline, "403") {
+			t.Fatalf("expected HTTP 403 headline when GoogleGeoBlocked=false, got %q", rep.Headline)
+		}
+		if strings.Contains(rep.Headline, "Netherlands") {
+			t.Fatalf("must not blame clean country Netherlands in headline: %q", rep.Headline)
+		}
+	})
+
+	t.Run("AutoFix escalates directly to region switch on GoogleGeoBlocked", func(t *testing.T) {
+		ops := &fakeAutoFixOps{
+			mode: "pac", profile: "auto", stickyRegion: "NL", applySys: true, running: true,
+			httpPort: 17890, availRegions: []string{"NL", "SE"}, curSymptom403: true, fixOnRegion: "SE",
+		}
+		out := RunAutoFixPlaybook(context.Background(), "antigravity", ops, nil)
+		if !out.Fixed || out.RolledBack || ops.committedRegion != "SE" || ops.switchProfCalls != 0 {
+			t.Fatalf("expected direct region escalation to SE without profile churn, got fixed=%v rb=%v reg=%q profCalls=%d",
+				out.Fixed, out.RolledBack, ops.committedRegion, ops.switchProfCalls)
+		}
+	})
+
+	t.Run("firstAlternativeRegion defaults to FI or NL without stale AT", func(t *testing.T) {
+		if got := firstAlternativeRegion("", nil); got != "FI" {
+			t.Fatalf("firstAlternativeRegion empty = %q, want FI", got)
+		}
+		if got := firstAlternativeRegion("FI", nil); got != "NL" {
+			t.Fatalf("firstAlternativeRegion FI = %q, want NL", got)
+		}
+	})
+
+	t.Run("TUN IPv6 leak with clean HTTP proxy geo warns about unverified TUN", func(t *testing.T) {
+		rep := EvaluateCausality(SignalSnapshot{
+			Symptom:                "tun",
+			InternetReachable:      true,
+			PACReachable:           true,
+			EngineState:            "connected",
+			Mode:                   "tun",
+			TUNActive:              true,
+			TUNProbeRan:            true,
+			TUNAdapterUp:           true,
+			IsElevated:             true,
+			IPv6LeakDetected:       true,
+			AIReachable:            true,
+			GoogleGeoCountry:       "Sweden",
+			GoogleGeoUnverifiedTUN: true,
+		})
+		if rep.RootCauseID != "CAUSE_TUN_IPV6_LEAK" || !strings.Contains(rep.Explanation, "Sweden") {
+			t.Fatalf("expected CAUSE_TUN_IPV6_LEAK mentioning HTTP-proxy Sweden note, got %s: %s", rep.RootCauseID, rep.Explanation)
+		}
+		if len(rep.Nodes) != 5 || rep.Nodes[4].State != "warn" {
+			t.Fatalf("expected warn ai node on unverified TUN, got %+v", rep.Nodes)
+		}
+		passport := BuildSupportPassport(rep, nil, PassportEnv{Mode: "tun"})
+		if !strings.Contains(passport, "GoogleTermsTUNUnverified: true") {
+			t.Fatalf("expected GoogleTermsTUNUnverified in SupportPassport:\n%s", passport)
+		}
+	})
+
+	t.Run("isGoogleGeoAffectedHost covers antigravity.google and cloudaicompanion", func(t *testing.T) {
+		for _, host := range []string{"antigravity.google", "cloudaicompanion.googleapis.com", "cloudcode-pa.googleapis.com", "generativelanguage.googleapis.com"} {
+			if !isGoogleGeoAffectedHost(host) {
+				t.Fatalf("expected %q to be treated as Google geo affected host", host)
+			}
 		}
 	})
 }

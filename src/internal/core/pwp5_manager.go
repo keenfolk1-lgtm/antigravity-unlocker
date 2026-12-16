@@ -4328,7 +4328,7 @@ type DiagMatrixReport struct {
 
 const (
 	diagMatrixDirectNLHost = "46.8.112.107"
-	diagMatrixStandbySE    = "185.103.103.162"
+	diagMatrixStandbyFI    = "78.17.144.143"
 	diagMatrixCFHost       = "ws.pixelstore.space"
 )
 
@@ -4597,7 +4597,7 @@ func resolveDiagSecondaryDirectTarget(cfg *EngineConfig, primaryHost string, pri
 			return spec
 		}
 	}
-	return resolveDiagDirectTarget(cfg, diagMatrixStandbySE, "Standby-SE (185.103.103.162:443)", "se", "sweden", "standby")
+	return resolveDiagDirectTarget(cfg, diagMatrixStandbyFI, "Standby-FI (78.17.144.143:443)", "fi", "finland", "standby")
 }
 
 func resolveDiagDirectTarget(cfg *EngineConfig, defaultHost, label string, hints ...string) diagMatrixTargetSpec {

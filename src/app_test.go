@@ -36,6 +36,7 @@ func TestSmartPACRoutingAIOnlyZeroDNSAndCleanOAuth(t *testing.T) {
 		want string
 	}{
 		{"cloudcode-pa.googleapis.com", "PROXY"},
+		{"policies.google.com", "PROXY"},
 		{"aistudio.google.com", "PROXY"},
 		{"accounts.youtube.com", "PROXY"},
 		{"challenges.cloudflare.com", "PROXY"},

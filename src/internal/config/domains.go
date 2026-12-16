@@ -60,6 +60,8 @@ var AIAndIDEDomains = []string{
 	"withgoogle.com",
 	"google.dev",
 	"apis.google.com",
+	"policies.google.com",
+	"google.com",
 
 	// Anthropic / Claude
 	"anthropic.com",

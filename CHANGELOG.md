@@ -1,5 +1,11 @@
 # История версий PixelTunnel
 
+## v4.2.10
+
+- **Официальный CLI для Linux/macOS и кросс-платформенное автообновление (`cli_other.go`, `internal/core/os_linux.go`, `os_darwin.go`, `updater.go`):** реализован единый CLI-интерфейс (`version`, `help`, `start`, `stop`, `status`, `doctor`, `env`, `activate`, `pixeltunnel://`) с атомарным `runtime.json` (`0600`), авторизацией `X-Pixel-Local-Token` и сессионным `--no-system-proxy`/`--headless`; исправлена кросс-компиляция под Linux/macOS (`FlushWindowsDNSCache` stubs); `ResolveUpdateCandidate` и проверка бинарников поддерживают `linux_v4_*`/`linux-*` и `darwin_v4_*`/`darwin-*` с проверкой ELF/Mach-O вместо Windows PE.
+- **Уточнение геолокации Google Terms и маршрутизации (`internal/diag/`, `internal/config/domains.go`, `internal/core/`):** добавлена проверка `https://policies.google.com/terms?hl=en` на блокируемую страну выхода (с защитой от ложных срабатываний при `custom_direct`, разделением WinINet-проверок от Linux/macOS CLI, предупреждением о неактивном TUN/утечке IPv6 и отображением ошибок пробы в `PlainReport`/`SupportPassport`); `DefaultHost` и приоритет манифестов переведены на FI (`78.17.144.143`) с добавлением в `isClusterHost`; `policies.google.com` и `google.com` включены в `AIAndIDEDomains`.
+- **Манифесты и релизные артефакты:** подготовлен и подписан объединённый PTM3-манифест `v179606031` (`latest_version: "v4.2.10"`, активные узлы `FI`/`NL`, `platform_assets` для Windows x64, Linux `amd64`/`arm64` и macOS `amd64`/`arm64`).
+
 ## v4.2.9
 
 - **Точечный TUN по умолчанию и переключатель «Весь ПК (VPN)» (`internal/ui/`, `internal/engine/`, `main.go`):** при включении режима TUN теперь по умолчанию активируется **«Точечный (TUN)»** (`FullTUN=false`) — через туннель идут только AI/CLI-инструменты и списочные домены без перенаправления остального трафика ПК; на карточке TUN добавлен переключатель `«Весь ПК (VPN): Выкл / Вкл»`, поддержаны флаги `--mode=smart-tun` / `--mode=full-tun` / `--full-tun` (с сохранением при UAC и перезапуске после обновления), а также различимые статусы в панели настроек и трее.

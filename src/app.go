@@ -274,34 +274,41 @@ func (a *App) RunDiagnosticsForSymptom(symptom, customHost string) (diag.CausalR
 			}
 		}
 	}
+	var googleDirect bool
+	var googleDirectRule string
+	if st.State != "disconnected" {
+		googleDirect, googleDirectRule = a.manager.IsHostDirectBypass("policies.google.com")
+	}
 	rep := diag.RunSymptomProbes(a.workCtx(), symptom, resolvedHost, diag.ProbeInputs{
-		Symptom:             symptom,
-		CustomHost:          resolvedHost,
-		PACPort:             pacPort,
-		HTTPProxyPort:       httpPort,
-		SOCKSPort:           socksPort,
-		EngineState:         st.State,
-		ActiveTransport:     st.ActiveTransport,
-		ActiveRegion:        st.ActiveRegion,
-		AvailableRegions:    availRegs,
-		ApplySystemProxy:    cfg.ApplySystemProxy,
-		Mode:                st.Mode,
-		Profile:             a.manager.EffectiveProfile(),
-		ExternalDesyncTool:  st.ExternalDesyncTool,
-		SystemAutoConfigURL: autoURL,
-		ProxyEnable:         proxyEnable,
-		ProxyServer:         proxyServer,
-		AGLSProxyEnv:        agEnv,
-		TUNActive:           st.TUNActive,
-		TUNAdapterName:      st.TUNAdapterName,
-		TUNLastError:        st.TUNLastError,
-		IsElevated:          st.IsElevated,
-		ClockOffsetSec:      a.manager.ClockOffsetSec(),
-		Clamped16KB:         a.manager.Clamped16KB(),
-		DiagMatrixFn:        diagMatrixFn,
-		DPIStrategy:         snap.Carrier,
-		CustomDomains:       cfg.CustomDomains,
-		BypassHosts:         a.manager.BypassHosts(),
+		Symptom:                   symptom,
+		CustomHost:                resolvedHost,
+		PACPort:                   pacPort,
+		HTTPProxyPort:             httpPort,
+		SOCKSPort:                 socksPort,
+		EngineState:               st.State,
+		ActiveTransport:           st.ActiveTransport,
+		ActiveRegion:              st.ActiveRegion,
+		AvailableRegions:          availRegs,
+		ApplySystemProxy:          cfg.ApplySystemProxy,
+		Mode:                      st.Mode,
+		Profile:                   a.manager.EffectiveProfile(),
+		ExternalDesyncTool:        st.ExternalDesyncTool,
+		SystemAutoConfigURL:       autoURL,
+		ProxyEnable:               proxyEnable,
+		ProxyServer:               proxyServer,
+		AGLSProxyEnv:              agEnv,
+		TUNActive:                 st.TUNActive,
+		TUNAdapterName:            st.TUNAdapterName,
+		TUNLastError:              st.TUNLastError,
+		IsElevated:                st.IsElevated,
+		ClockOffsetSec:            a.manager.ClockOffsetSec(),
+		Clamped16KB:               a.manager.Clamped16KB(),
+		DiagMatrixFn:              diagMatrixFn,
+		DPIStrategy:               snap.Carrier,
+		CustomDomains:             cfg.CustomDomains,
+		BypassHosts:               a.manager.BypassHosts(),
+		GoogleTermsDirectBypassed: googleDirect,
+		GoogleTermsDirectRule:     googleDirectRule,
 	})
 	return rep, nil
 }

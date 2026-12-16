@@ -18,6 +18,10 @@ import (
 )
 
 func main() {
+	if handled, code := maybeRunNonWindowsCLI(os.Args[1:]); handled {
+		os.Exit(code)
+	}
+
 	selftest := flag.Bool("selftest", false, "Run isolated headless self-test and exit without opening UI")
 	probeLive := flag.Bool("probe-live", false, "Run isolated non-disruptive live PWP-5 upstream probe without mutating Windows proxy")
 	modeFlag := flag.String("mode", "", "Startup routing mode override (pac, tun, smart-tun, or full-tun)")

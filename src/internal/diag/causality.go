@@ -86,8 +86,14 @@ type SignalSnapshot struct {
 	AIReachable           bool
 	AILatencyMs           int64
 	AIProbeSummary        string
-	AIGeoBlocked          bool
-	AIPulseDegraded       bool
+	AIGeoBlocked              bool
+	GoogleGeoBlocked          bool
+	GoogleGeoCountry          string
+	GoogleGeoErr              string
+	GoogleTermsDirectBypassed bool
+	GoogleTermsDirectRule     string
+	GoogleGeoUnverifiedTUN    bool
+	AIPulseDegraded           bool
 	IneligibleTiers       int
 	ApplySystemProxy      bool
 	Mode                  string
@@ -133,10 +139,10 @@ func firstAlternativeRegion(active string, avail []string) string {
 			return up
 		}
 	}
-	if act == "AT" {
+	if act == "FI" {
 		return "NL"
 	}
-	return "AT"
+	return "FI"
 }
 
 // EvaluateCausality computes ordered RootCauses, primary root cause, 5-node status, and AdviceCards.
@@ -220,6 +226,18 @@ func EvaluateCausality(s SignalSnapshot) CausalReport {
 	}
 	if strings.TrimSpace(s.TUNLastError) != "" {
 		sysInfo["tun_last_error"] = strings.TrimSpace(s.TUNLastError)
+	}
+	if gc := strings.TrimSpace(s.GoogleGeoCountry); gc != "" {
+		sysInfo["google_geo_country"] = gc
+	}
+	if s.GoogleTermsDirectBypassed {
+		sysInfo["google_geo_bypass"] = nonEmptyStr(s.GoogleTermsDirectRule, "custom_direct")
+	}
+	if ge := strings.TrimSpace(s.GoogleGeoErr); ge != "" {
+		sysInfo["google_geo_err"] = ge
+	}
+	if s.GoogleGeoUnverifiedTUN {
+		sysInfo["google_geo_tun_unverified"] = "true"
 	}
 
 	rep := CausalReport{
@@ -407,14 +425,30 @@ func EvaluateCausality(s SignalSnapshot) CausalReport {
 			})
 	}
 	if s.IPv6LeakDetected && s.TUNActive {
+		expl := "Провайдер выдаёт рабочий IPv6, но TUN перехватывает только IPv4 — браузер может ходить напрямую в РФ по AAAA."
+		if s.GoogleGeoUnverifiedTUN && strings.TrimSpace(s.GoogleGeoCountry) != "" {
+			expl = fmt.Sprintf("HTTP-прокси видит %s, но из-за утечки IPv6 трафик TUN может идти напрямую в РФ. Перейдите на Smart PAC или отключите IPv6.", strings.TrimSpace(s.GoogleGeoCountry))
+		}
 		addCause("CAUSE_TUN_IPV6_LEAK", "warn",
 			"Обнаружена утечка IPv6 мимо TUN",
-			"Провайдер выдаёт рабочий IPv6, но TUN перехватывает только IPv4 — браузер может ходить напрямую в РФ по AAAA.",
+			expl,
 			&AdviceCard{
 				ID:          "tun_ipv6_pac",
 				Severity:    "warn",
 				Title:       "Перейти на Smart PAC или отключить IPv6",
 				Detail:      "Smart PAC перехватывает домены целиком (включая AAAA-резолв на узле выхода).",
+				ButtonLabel: "Режим PAC",
+				Action:      "mode_pac",
+			})
+	} else if s.GoogleGeoUnverifiedTUN && !isDisconnected {
+		addCause("CAUSE_TUN_IPV6_LEAK", "warn",
+			"Геолокация TUN не подтверждена",
+			fmt.Sprintf("HTTP-прокси видит %s, но TUN-интерфейс неактивен — реальный трафик в режиме TUN не защищён.", nonEmptyStr(s.GoogleGeoCountry, "чистый регион")),
+			&AdviceCard{
+				ID:          "tun_geo_unverified",
+				Severity:    "warn",
+				Title:       "Перейти на Smart PAC или починить TUN",
+				Detail:      "Проверка Google Terms прошла только через HTTP-прокси, а не через Wintun TUN.",
 				ButtonLabel: "Режим PAC",
 				Action:      "mode_pac",
 			})
@@ -495,10 +529,32 @@ func EvaluateCausality(s SignalSnapshot) CausalReport {
 				External:    false,
 			})
 	}
-	if s.AIGeoBlocked {
+	if s.GoogleTermsDirectBypassed {
+		ruleLbl := nonEmptyStr(s.GoogleTermsDirectRule, "custom_direct")
+		addCause("CAUSE_GOOGLE_TERMS_DIRECT_BYPASS", "warn",
+			"Google идёт напрямую (custom_direct / исключения)",
+			fmt.Sprintf("policies.google.com направлен в DIRECT (%s) — проверка региона и AI могут идти с РФ IP.", ruleLbl),
+			&AdviceCard{
+				ID:          "open_domains_direct_bypass",
+				Severity:    "warn",
+				Title:       "Уберите google.com из прямых исключений",
+				Detail:      "Домен сейчас идёт DIRECT мимо туннеля. Проверьте custom_direct_domains и вкладку «Домены».",
+				ButtonLabel: "Домены",
+				Action:      "open_domains",
+			})
+	}
+	geoBlocked := s.AIGeoBlocked || s.GoogleGeoBlocked
+	if geoBlocked {
+		head := fmt.Sprintf("Текущая страна (%s) получила 403 от AI", nonEmptyStr(s.ActiveRegion, "выход"))
+		expl := "Сервис отклонил запрос по региону выхода (HTTP 403/451). Переключите страну выхода или запустите «Починить автоматически»."
+		if s.GoogleGeoBlocked {
+			countryLbl := nonEmptyStr(s.GoogleGeoCountry, "неподдерживаемый регион")
+			head = fmt.Sprintf("Регион %s заблокирован Google (%s)", nonEmptyStr(s.ActiveRegion, "выход"), countryLbl)
+			expl = fmt.Sprintf("Google Terms определяет выход как %s — Antigravity и AI недоступны. Смените страну выхода или запустите автопочинку.", countryLbl)
+		}
 		addCause("CAUSE_AI_GEOBLOCK_403", "critical",
-			fmt.Sprintf("Текущая страна (%s) получила 403 от AI", nonEmptyStr(s.ActiveRegion, "выход")),
-			"Сервис отклонил запрос по региону выхода (HTTP 403/451). Переключите страну выхода или запустите «Починить автоматически».",
+			head,
+			expl,
 			&AdviceCard{
 				ID:          "switch_region_403",
 				Severity:    "critical",
@@ -508,7 +564,7 @@ func EvaluateCausality(s SignalSnapshot) CausalReport {
 				Action:      "switch_region:" + altRegion,
 			})
 	}
-	if s.AntigravityFailed && !isDisconnected && !s.AIGeoBlocked {
+	if s.AntigravityFailed && !isDisconnected && !geoBlocked {
 		addCause("CAUSE_ANTIGRAVITY_BLOCKED", "critical",
 			"Antigravity API не отвечает через обход",
 			"Проверка cloudcode-pa.googleapis.com через прокси не прошла. Запустите автопочинку или переключите профиль.",
@@ -523,7 +579,7 @@ func EvaluateCausality(s SignalSnapshot) CausalReport {
 	}
 	if s.SiteFailed && !isDisconnected {
 		siteLbl := nonEmptyStr(s.SiteHost, "целевой сайт")
-		if !s.AIGeoBlocked {
+		if !geoBlocked {
 			card := &AdviceCard{
 				ID:          "site_open_domains",
 				Severity:    "critical",
@@ -558,7 +614,7 @@ func EvaluateCausality(s SignalSnapshot) CausalReport {
 				ButtonLabel: "Домены",
 				Action:      "open_domains",
 			}
-			if s.AIGeoBlocked && s.SiteHost != "" && !s.SiteInProxy {
+			if geoBlocked && s.SiteHost != "" && !s.SiteInProxy {
 				extra = AdviceCard{
 					ID:          "site_add_domain",
 					Severity:    "warn",
@@ -930,8 +986,15 @@ func buildAccountHygieneNode(s SignalSnapshot) NodeStatus {
 }
 
 func buildAINode(s SignalSnapshot) NodeStatus {
-	if s.AIGeoBlocked {
-		return NodeStatus{ID: "ai", Label: "Сервисы", State: "fail", LatencyMs: s.AILatencyMs, Summary: "403 Регион"}
+	if s.AIGeoBlocked || s.GoogleGeoBlocked {
+		summary := "403 Регион"
+		if s.GoogleGeoBlocked && strings.TrimSpace(s.GoogleGeoCountry) != "" {
+			summary = "Регион " + strings.TrimSpace(s.GoogleGeoCountry)
+		}
+		return NodeStatus{ID: "ai", Label: "Сервисы", State: "fail", LatencyMs: s.AILatencyMs, Summary: summary}
+	}
+	if s.GoogleGeoUnverifiedTUN && s.EngineState != "disconnected" {
+		return NodeStatus{ID: "ai", Label: "Сервисы", State: "warn", LatencyMs: s.AILatencyMs, Summary: "Риск утечки TUN"}
 	}
 	if s.AIReachable {
 		return NodeStatus{ID: "ai", Label: "Сервисы", State: "ok", LatencyMs: s.AILatencyMs, Summary: fmt.Sprintf("%d мс", s.AILatencyMs)}
@@ -950,6 +1013,18 @@ func formatPlainPassport(rep CausalReport, s SignalSnapshot) string {
 	b.WriteString("=== PIXELTUNNEL v4.2 DIAGNOSTICS (ZERO-TELEMETRY) ===\n")
 	b.WriteString(fmt.Sprintf("Time: %s | Symptom: %s\n", rep.GeneratedAt, nonEmptyStr(s.Symptom, "full")))
 	b.WriteString(fmt.Sprintf("State: %s | Transport: %s | Region: %s\n", s.EngineState, s.ActiveTransport, nonEmptyStr(s.ActiveRegion, "auto")))
+	if s.GoogleTermsDirectBypassed {
+		b.WriteString(fmt.Sprintf("GoogleTerms: skipped (direct bypass rule=%s)\n", nonEmptyStr(s.GoogleTermsDirectRule, "custom_direct")))
+	} else if gc := strings.TrimSpace(s.GoogleGeoCountry); gc != "" {
+		if s.GoogleGeoUnverifiedTUN {
+			b.WriteString(fmt.Sprintf("GoogleTerms: Country version=%s | geoblock=%v (HTTP proxy only; TUN inactive/IPv6 leak)\n", gc, s.GoogleGeoBlocked))
+		} else {
+			b.WriteString(fmt.Sprintf("GoogleTerms: Country version=%s | geoblock=%v\n", gc, s.GoogleGeoBlocked))
+		}
+	}
+	if ge := strings.TrimSpace(s.GoogleGeoErr); ge != "" {
+		b.WriteString(fmt.Sprintf("GoogleTermsErr: %s\n", ge))
+	}
 	if rep.DiagMatrixClass != "" {
 		b.WriteString(fmt.Sprintf("DiagMatrix: %s | Profile: %s\n", rep.DiagMatrixClass, rep.SystemInfo["profile"]))
 	}

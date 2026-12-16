@@ -58,6 +58,7 @@ func isAdvisoryNonFixableCause(id string) bool {
 	case "CAUSE_INELIGIBLE_TIERS",
 		"CAUSE_AV_SSL_MITM",
 		"CAUSE_HOSTS_OVERRIDE",
+		"CAUSE_GOOGLE_TERMS_DIRECT_BYPASS",
 		"CAUSE_IDE_LAUNCHED_BEFORE_TUNNEL":
 		return true
 	default:
@@ -211,6 +212,27 @@ func RunAutoFixPlaybook(ctx context.Context, symptom string, ops AutoFixOps, onS
 		outcome.Fixed = false
 		outcome.FinalReport = rep
 		return outcome
+	}
+
+	// Step 1b: If the pinned StickyRegion is absent from the active manifest's available regions,
+	// reset it to "auto" before transport trials so reconnect/profile probes are not blocked by
+	// ErrRegionUnavailable ("region XX unavailable").
+	if staleReg := strings.ToUpper(strings.TrimSpace(origRegion)); staleReg != "" && staleReg != "AUTO" && len(availRegions) > 0 && !containsRegionCode(availRegions, staleReg) {
+		tr := time.Now()
+		title := fmt.Sprintf("Сброс недоступного региона (%s → Авто)", staleReg)
+		if err := ops.TrySwitchRegion(ctx, "auto", false, true); err != nil {
+			emit(FixStepResult{ID: "reset_stale_region", Title: title, Status: "fail", Detail: err.Error(), DurationMs: time.Since(tr).Milliseconds()})
+		} else {
+			origRegion = "auto"
+			emit(FixStepResult{ID: "reset_stale_region", Title: title, Status: "ok", Detail: "Регион отсутствует в манифесте; переключено на Авто", DurationMs: time.Since(tr).Milliseconds()})
+			rep = ops.RunCheck(ctx, sym)
+			updateMatrix(rep)
+			if reportHealthyForSymptom(rep, sym) {
+				outcome.Fixed = true
+				outcome.FinalReport = rep
+				return outcome
+			}
+		}
 	}
 
 	// If geo-block 403 happened, prioritize region switch over transport escalation; otherwise start with cache flush + recovery.
@@ -394,4 +416,14 @@ func RunAutoFixPlaybook(ctx context.Context, symptom string, ops AutoFixOps, onS
 	outcome.FinalReport = rep
 	outcome.Fixed = reportHealthyForSymptom(rep, sym)
 	return outcome
+}
+
+func containsRegionCode(avail []string, code string) bool {
+	target := strings.ToUpper(strings.TrimSpace(code))
+	for _, r := range avail {
+		if strings.ToUpper(strings.TrimSpace(r)) == target {
+			return true
+		}
+	}
+	return false
 }

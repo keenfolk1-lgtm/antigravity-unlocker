@@ -143,6 +143,18 @@ func BuildSupportPassport(rep CausalReport, fix *AutoFixOutcome, env PassportEnv
 	if h := rep.SystemInfo["hosts_anomalies"]; h != "" {
 		b.WriteString(fmt.Sprintf("HostsAnomalies: %s\n", h))
 	}
+	if gc := strings.TrimSpace(rep.SystemInfo["google_geo_country"]); gc != "" {
+		b.WriteString(fmt.Sprintf("GoogleTermsGeo: %s\n", gc))
+	}
+	if gb := strings.TrimSpace(rep.SystemInfo["google_geo_bypass"]); gb != "" {
+		b.WriteString(fmt.Sprintf("GoogleTermsBypass: %s\n", gb))
+	}
+	if ge := strings.TrimSpace(rep.SystemInfo["google_geo_err"]); ge != "" {
+		b.WriteString(fmt.Sprintf("GoogleTermsErr: %s\n", ge))
+	}
+	if rep.SystemInfo["google_geo_tun_unverified"] == "true" {
+		b.WriteString("GoogleTermsTUNUnverified: true\n")
+	}
 
 	b.WriteString(fmt.Sprintf("PrimaryCause: %s (%s) — %s\n", rep.RootCauseID, rep.Severity, rep.Headline))
 	if len(rep.RootCauses) > 1 {

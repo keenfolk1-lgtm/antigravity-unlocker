@@ -23,7 +23,7 @@ const (
 	EngineName    = "PixelCore_v4_Go"
 	EngineVersion = "3.1.0"
 
-	DefaultHost              = "185.103.103.162"
+	DefaultHost              = "78.17.144.143"
 	DefaultSNI               = "ai.pixelstore.space"
 	DefaultPWP4Path          = "/api/v4/telemetry/events"
 	DefaultPWP3Path          = "/api/v3/telemetry/mux"
@@ -1252,6 +1252,7 @@ func isClusterHost(host string) bool {
 		h == "dns.pixelstore.space" ||
 		h == "ws.pixelstore.space" ||
 		h == DefaultHost ||
+		h == "78.17.144.143" ||
 		h == "185.103.103.162" ||
 		h == "82.148.253.233" ||
 		h == "45.88.183.168" ||

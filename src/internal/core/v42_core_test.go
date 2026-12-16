@@ -2551,3 +2551,31 @@ func TestIdleDeadlineConnReaderRefreshesOnRead(t *testing.T) {
 		t.Fatalf("expected second deadline (%v) strictly after first (%v)", rec.deadlines[1], rec.deadlines[0])
 	}
 }
+
+func TestFIClusterDefaultsAndManifestOrder(t *testing.T) {
+	if DefaultHost != "78.17.144.143" {
+		t.Fatalf("DefaultHost = %q, want 78.17.144.143", DefaultHost)
+	}
+	for _, h := range []string{"78.17.144.143", "46.8.112.107", "185.103.103.162", "node.pixelstore.space"} {
+		if !isClusterHost(h) {
+			t.Fatalf("expected isClusterHost(%q) = true", h)
+		}
+	}
+	urls := defaultManifestURLs("", nil)
+	idxFI, idxSE := -1, -1
+	for i, cand := range urls {
+		if strings.Contains(cand.url, "78.17.144.143") && idxFI < 0 {
+			idxFI = i
+		}
+		if strings.Contains(cand.url, "185.103.103.162") && idxSE < 0 {
+			idxSE = i
+		}
+	}
+	if idxFI < 0 || idxSE < 0 || idxFI > idxSE {
+		t.Fatalf("expected FI manifest URL before SE fallback, got idxFI=%d idxSE=%d (%+v)", idxFI, idxSE, urls)
+	}
+	sec := resolveDiagSecondaryDirectTarget(&EngineConfig{}, diagMatrixDirectNLHost, 443)
+	if sec.host != "78.17.144.143" {
+		t.Fatalf("expected DiagMatrix secondary fallback to FI 78.17.144.143, got %q", sec.host)
+	}
+}
