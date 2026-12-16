@@ -325,11 +325,11 @@ export const RELEASE_CONFIG = {
   ogImageUrl: 'https://keenfolk1-lgtm.github.io/antigravity-unlocker/og-preview.png',
   assetName: 'PixelTunnel_v4.exe',
   fallback: {
-    version: 'v4.2.8',
-    sizeMbRaw: '12.5',
+    version: 'v4.2.10',
+    sizeMbRaw: '12.8',
     downloadUrl: 'https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest/download/PixelTunnel_v4.exe',
-    sha256: 'dd1d2da6a9fd3f0df9fa61a523593d7b2130db5a52094e71e842d0372a02ca1b',
-    manifestVersion: 'v179606025',
+    sha256: '5e38c367e158be5ecb7f8cae6f1f0672cba0e10ef36bf6aaa344d96de6658083',
+    manifestVersion: 'v179606031',
   } satisfies ReleaseInfo,
   links: {
     repo: 'https://github.com/keenfolk1-lgtm/antigravity-unlocker',
@@ -529,7 +529,7 @@ export const CONTENT: Record<Locale, SiteContent> = {
     meta: {
       title: 'PixelTunnel — Open-Source прокси для Antigravity IDE, Cursor и AI-сервисов',
       description:
-        'Бесплатный open-source split-tunnel прокси на чистом Go для Antigravity IDE, Cursor, Claude Code, Gemini CLI, AI Studio и Telegram. Один EXE для Windows, CLI и веб-панель на macOS и Linux.',
+        'Бесплатный open-source split-tunnel прокси на чистом Go для Antigravity IDE, Cursor, Claude Code, Gemini CLI, AI Studio и Telegram. Один EXE для Windows и автономный CLI-сервис (HTTP/PAC :17890, SOCKS5h :17891) на macOS и Linux.',
       ogTitle: 'PixelTunnel — Open-Source прокси для Antigravity IDE и AI-инструментов',
       ogDescription:
         'Точечная маршрутизация Zero-DNS Smart PAC, адаптивный транспорт PWP-5 / Hydra-16 против 16 КБ блокировок и встроенный SOCKS5 для Telegram.',
@@ -826,7 +826,7 @@ export const CONTENT: Record<Locale, SiteContent> = {
         installCmdLabel: 'Установка одной командой',
         cliCmdsLabel: 'Основные команды CLI',
         cliBlock: [
-          'pixeltunnel start            # запускает туннель и веб-панель http://127.0.0.1:17890/ui?t=...',
+          'pixeltunnel start            # запускает туннель, HTTP/PAC (:17890) и SOCKS5h (:17891)',
           'pixeltunnel status           # активный узел, транспорт и задержка',
           'pixeltunnel doctor           # проверка сети, ТСПУ и доступности AI API',
           'eval "$(pixeltunnel env)"    # переменные HTTP_PROXY, HTTPS_PROXY, ALL_PROXY и AG_LS_PROXY',
@@ -849,19 +849,19 @@ export const CONTENT: Record<Locale, SiteContent> = {
       changelogCta: 'Открыть полный Changelog',
       highlights: [
         {
-          id: 'ide-restart',
-          title: 'Кнопка «Рестарт IDE» и\u00A0полная поддержка Antigravity\u00A02.0',
-          body: 'Перезапуск IDE в\u00A0один клик с\u00A0главного экрана, из\u00A0диагностики и\u00A0трея с\u00A0поддержкой resources\\bin\\language_server.exe, патчингом AG_LS_PROXY и\u00A0inexigible_tiers, а\u00A0также флагами --proxy-server и\u00A0--disable-quic.',
+          id: 'cross-os-cli',
+          title: 'Полноценный CLI для Linux/macOS и\u00A0кросс-сборки',
+          body: 'Добавлены команды start, stop, status, doctor, env и\u00A0activate (HTTP/PAC :17890, SOCKS5h :17891), атомарный runtime.json (0600) и\u00A0проверка ELF/Mach-O при\u00A0обновлении на\u00A0Linux и\u00A0macOS (amd64/arm64).',
         },
         {
-          id: 'controlled-update',
-          title: 'Управляемое обновление без\u00A0тихой фоновой установки',
-          body: 'При\u00A0выходе новой версии появляется интерактивная плашка «Доступна версия …» с\u00A0кнопками «Обновить» и\u00A0«×». После ручного обновления туннель сам переподключается флагом --connect.',
+          id: 'google-terms-geo',
+          title: 'Проверка реальной геолокации Google Terms в\u00A0диагностике',
+          body: 'Ограниченная по\u00A0таймауту проба policies.google.com/terms выявляет блокировку региона выхода, отделяет WinINet-проверки от\u00A0Linux/macOS CLI и\u00A0предупреждает о\u00A0прямом обходе или\u00A0утечке IPv6 в\u00A0TUN.',
         },
         {
-          id: 'diag-and-manifest',
-          title: 'Исправления диагностики Antigravity\u00A02.0 и\u00A0UAC для\u00A0TUN',
-          body: 'Поддержаны логи language_server.log с\u00A0точным вердиктом CAUSE_IDE_LAUNCHED_BEFORE_TUNNEL в\u00A0AutoFix, перезапуск TUN с\u00A0правами администратора передаёт -replace, опубликован манифест v179606025.',
+          id: 'fi-cluster-manifest',
+          title: 'Узел по\u00A0умолчанию FI и\u00A0манифест v179606031',
+          body: 'DefaultHost и\u00A0приоритет манифестов переведены на\u00A0FI (78.17.144.143), policies.google.com и\u00A0google.com включены в\u00A0AIAndIDEDomains, опубликован подписанный манифест v179606031.',
         },
       ],
     },
@@ -951,7 +951,7 @@ export const CONTENT: Record<Locale, SiteContent> = {
     meta: {
       title: 'PixelTunnel — Open-Source Split-Tunnel Proxy for Antigravity IDE & AI Tools',
       description:
-        'Free open-source pure-Go split-tunnel proxy and region unlocker for Antigravity IDE, Cursor, Claude Code, Gemini CLI, AI Studio, and Telegram. Single Win32 EXE on Windows, CLI and web dashboard on macOS and Linux.',
+        'Free open-source pure-Go split-tunnel proxy and region unlocker for Antigravity IDE, Cursor, Claude Code, Gemini CLI, AI Studio, and Telegram. Single Win32 EXE on Windows, standalone CLI daemon (HTTP/PAC :17890, SOCKS5h :17891) on macOS and Linux.',
       ogTitle: 'PixelTunnel — Open-Source Proxy for Antigravity IDE and AI Tools',
       ogDescription:
         'Zero-DNS Smart PAC split routing, adaptive PWP-5 / Hydra-16 transport against 16 KB DPI stalls, and built-in Telegram SOCKS5.',
@@ -1248,7 +1248,7 @@ export const CONTENT: Record<Locale, SiteContent> = {
         installCmdLabel: 'One-line installer',
         cliCmdsLabel: 'Core CLI commands',
         cliBlock: [
-          'pixeltunnel start            # starts the tunnel and web UI http://127.0.0.1:17890/ui?t=...',
+          'pixeltunnel start            # starts the tunnel, HTTP/PAC (:17890), and SOCKS5h (:17891)',
           'pixeltunnel status           # active exit node, transport, and latency',
           'pixeltunnel doctor           # checks network, DPI, and AI API reachability',
           'eval "$(pixeltunnel env)"    # exports HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, and AG_LS_PROXY',
@@ -1271,19 +1271,19 @@ export const CONTENT: Record<Locale, SiteContent> = {
       changelogCta: 'Read full Changelog',
       highlights: [
         {
-          id: 'ide-restart',
-          title: '1-click Restart IDE and full Antigravity 2.0 support',
-          body: 'Added Restart IDE across Home, Diagnostics, and system tray with Antigravity 2.0 support (resources\\bin\\language_server.exe, AG_LS_PROXY and inexigible_tiers patch, --proxy-server, --disable-quic).',
+          id: 'cross-os-cli',
+          title: 'Cross-platform Linux/macOS CLI and multi-arch releases',
+          body: 'Added start, stop, status, doctor, env, and activate commands (HTTP/PAC :17890, SOCKS5h :17891), atomic 0600 runtime.json, and ELF/Mach-O self-update verification across Linux and macOS (amd64/arm64).',
         },
         {
-          id: 'controlled-update',
-          title: 'Controlled updates instead of silent background downloads',
-          body: 'An interactive Update available banner now lets you choose Update or dismiss, and manual upgrades automatically reconnect the tunnel via --connect.',
+          id: 'google-terms-geo',
+          title: 'Google Terms geolocation diagnostics',
+          body: 'Bounded policies.google.com/terms probe flags blocked exit countries, isolates Windows WinINet registry checks from Linux/macOS CLI, and warns on custom_direct bypasses or TUN IPv6 leaks.',
         },
         {
-          id: 'diag-and-manifest',
-          title: 'Antigravity 2.0 log diagnostics and TUN UAC relaunch',
-          body: 'Updated language_server.log parsing with accurate CAUSE_IDE_LAUNCHED_BEFORE_TUNNEL AutoFix reporting, passed -replace on TUN elevation, and published manifest v179606025.',
+          id: 'fi-cluster-manifest',
+          title: 'FI default cluster routing and manifest v179606031',
+          body: 'Switched DefaultHost and manifest priority to FI (78.17.144.143), added policies.google.com and google.com to AIAndIDEDomains, and published signed manifest v179606031.',
         },
       ],
     },
