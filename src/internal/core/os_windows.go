@@ -46,6 +46,7 @@ var (
 
 const (
 	afInet                  = 2
+	afInet6                 = 23
 	tcpTableOwnerPidAll     = 5
 	udpTableOwnerPid        = 1
 	processQueryLimitedInfo = 0x1000
@@ -236,10 +237,26 @@ func FindWSLBridgeIP() (string, error) {
 	return "", errors.New("vEthernet (WSL) 172.16.0.0/12 adapter not found")
 }
 
-// ListActiveTCPSockets uses iphlpapi.dll GetExtendedTcpTable (TCP_TABLE_OWNER_PID_ALL)
-// to enumerate IPv4 sockets (both ESTABLISHED=5 and SYN_SENT=3 for fast pre-NAT lookup)
-// and resolves each PID to its executable basename.
-func ListActiveTCPSockets() []SocketProcessInfo {
+// ReadWSLConfigNetworkingMode reads %USERPROFILE%\.wslconfig cleanly without executing wsl.exe.
+// Returns "mirrored" or "nat" and whether autoProxy is enabled (WSL2 default is "nat", true).
+func ReadWSLConfigNetworkingMode() (mode string, autoProxy bool) {
+	home := strings.TrimSpace(os.Getenv("USERPROFILE"))
+	if home == "" {
+		if h, err := os.UserHomeDir(); err == nil {
+			home = strings.TrimSpace(h)
+		}
+	}
+	if home == "" {
+		return "nat", true
+	}
+	raw, err := os.ReadFile(filepath.Join(home, ".wslconfig"))
+	if err != nil {
+		return "nat", true
+	}
+	return parseWSLConfigNetworkingMode(string(raw))
+}
+
+func queryExtendedTCPTable(family uint32) ([]byte, bool) {
 	var size uint32 = 32 * 1024
 	buf := make([]byte, size)
 	for attempt := 0; attempt < 3; attempt++ {
@@ -247,69 +264,59 @@ func ListActiveTCPSockets() []SocketProcessInfo {
 			uintptr(unsafe.Pointer(&buf[0])),
 			uintptr(unsafe.Pointer(&size)),
 			0,
-			uintptr(afInet),
+			uintptr(family),
 			uintptr(tcpTableOwnerPidAll),
 			0,
 		)
 		runtime.KeepAlive(buf)
 		runtime.KeepAlive(&size)
 		if r1 == 0 {
-			break
+			if int(size) > 0 && int(size) <= len(buf) {
+				return buf[:size], true
+			}
+			return buf, true
 		}
 		if r1 == 122 { // ERROR_INSUFFICIENT_BUFFER
-			if size > 16*1024*1024 {
-				return nil
+			if size == 0 || size > 16*1024*1024 {
+				return nil, false
 			}
-			buf = make([]byte, size+4096)
+			alloc := size + 4096
+			if alloc > 16*1024*1024 {
+				alloc = 16 * 1024 * 1024
+			}
+			buf = make([]byte, alloc)
+			size = alloc
 			continue
 		}
-		return nil
+		return nil, false
 	}
+	return nil, false
+}
 
-	if len(buf) < 4 {
-		return nil
+// ListActiveTCPSockets uses iphlpapi.dll GetExtendedTcpTable (TCP_TABLE_OWNER_PID_ALL)
+// to enumerate BOTH IPv4 (AF_INET) and IPv6 (AF_INET6) sockets (ESTABLISHED=5 and SYN_SENT=3)
+// and resolves each PID to its executable basename and full path.
+func ListActiveTCPSockets() []SocketProcessInfo {
+	type cachedProc struct {
+		name string
+		path string
 	}
-	count := int(binary.LittleEndian.Uint32(buf[0:4]))
-	const rowSize = 24
-	if 4+count*rowSize > len(buf) {
-		count = (len(buf) - 4) / rowSize
-	}
-
-	pidNameCache := make(map[int]string)
-	out := make([]SocketProcessInfo, 0, count)
-	for i := 0; i < count; i++ {
-		row := buf[4+i*rowSize : 4+(i+1)*rowSize]
-		state := binary.LittleEndian.Uint32(row[0:4])
-		stateName := ""
-		switch state {
-		case mibTcpStateEstablished:
-			stateName = "ESTABLISHED"
-		case mibTcpStateSynSent:
-			stateName = "SYN_SENT"
-		default:
-			continue
+	pidCache := make(map[uint32]cachedProc)
+	resolve := func(pid uint32) (string, string) {
+		if ent, ok := pidCache[pid]; ok {
+			return ent.name, ent.path
 		}
-		localIP := net.IPv4(row[4], row[5], row[6], row[7]).String()
-		localPort := int(binary.BigEndian.Uint16(row[8:10]))
-		remoteIP := net.IPv4(row[12], row[13], row[14], row[15]).String()
-		remotePort := int(binary.BigEndian.Uint16(row[16:18]))
-		pid := int(binary.LittleEndian.Uint32(row[20:24]))
+		name, fullPath := lookupWindowsProcessInfo(pid)
+		pidCache[pid] = cachedProc{name: name, path: fullPath}
+		return name, fullPath
+	}
 
-		procName, cached := pidNameCache[pid]
-		if !cached {
-			procName = lookupWindowsProcessName(uint32(pid))
-			pidNameCache[pid] = procName
-		}
-
-		out = append(out, SocketProcessInfo{
-			PID:        pid,
-			Process:    procName,
-			LocalAddr:  localIP,
-			LocalPort:  localPort,
-			RemoteIP:   remoteIP,
-			RemotePort: remotePort,
-			State:      stateName,
-		})
+	var out []SocketProcessInfo
+	if buf4, ok := queryExtendedTCPTable(afInet); ok {
+		out = append(out, parseWindowsTCP4Table(buf4, resolve)...)
+	}
+	if buf6, ok := queryExtendedTCPTable(afInet6); ok {
+		out = append(out, parseWindowsTCP6Table(buf6, resolve)...)
 	}
 	return out
 }
@@ -421,6 +428,7 @@ func SnapshotProcessTree() map[int]ProcessTreeNode {
 
 type cachedPidNameEntry struct {
 	name      string
+	fullPath  string
 	expiresAt time.Time
 }
 
@@ -430,23 +438,28 @@ var (
 )
 
 func lookupWindowsProcessName(pid uint32) string {
+	name, _ := lookupWindowsProcessInfo(pid)
+	return name
+}
+
+func lookupWindowsProcessInfo(pid uint32) (string, string) {
 	if pid == 0 {
-		return "SystemIdle"
+		return "SystemIdle", ""
 	}
 	if pid == 4 {
-		return "System"
+		return "System", ""
 	}
 	now := time.Now()
 	winPidNameMu.RLock()
 	if ent, ok := winPidNameCache[pid]; ok && now.Before(ent.expiresAt) {
 		winPidNameMu.RUnlock()
-		return ent.name
+		return ent.name, ent.fullPath
 	}
 	winPidNameMu.RUnlock()
 
 	h, _, _ := procOpenProcess.Call(uintptr(processQueryLimitedInfo), 0, uintptr(pid))
 	if h == 0 {
-		return ""
+		return "", ""
 	}
 	defer syscall.CloseHandle(syscall.Handle(h))
 
@@ -459,9 +472,10 @@ func lookupWindowsProcessName(pid uint32) string {
 		uintptr(unsafe.Pointer(&size)),
 	)
 	if r1 == 0 || size == 0 {
-		return ""
+		return "", ""
 	}
-	name := filepath.Base(syscall.UTF16ToString(utf16Buf[:size]))
+	fullPath := syscall.UTF16ToString(utf16Buf[:size])
+	name := filepath.Base(fullPath)
 
 	winPidNameMu.Lock()
 	if len(winPidNameCache) > 512 {
@@ -474,9 +488,9 @@ func lookupWindowsProcessName(pid uint32) string {
 			winPidNameCache = make(map[uint32]cachedPidNameEntry)
 		}
 	}
-	winPidNameCache[pid] = cachedPidNameEntry{name: name, expiresAt: now.Add(2 * time.Second)}
+	winPidNameCache[pid] = cachedPidNameEntry{name: name, fullPath: fullPath, expiresAt: now.Add(2 * time.Second)}
 	winPidNameMu.Unlock()
-	return name
+	return name, fullPath
 }
 
 func parseWinPrevMode(raw string) (uint32, string) {

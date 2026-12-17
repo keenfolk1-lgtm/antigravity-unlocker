@@ -367,9 +367,11 @@ type NodeConfig struct {
 	TLS            bool     `json:"-"`
 	Mux            bool     `json:"-"`
 	Frag           bool     `json:"-"`
-	FragProfile    int      `json:"frag_profile,omitempty"`
-	Roles          []string `json:"roles,omitempty"`
-	EnableDpiSplit bool     `json:"-"`
+	FragProfile       int      `json:"frag_profile,omitempty"`
+	Roles             []string `json:"roles,omitempty"`
+	Pins              []string `json:"pins,omitempty"`
+	Emergency         bool     `json:"emergency,omitempty"`
+	EnableDpiSplit    bool     `json:"-"`
 }
 
 // nodeConfigWire is an intermediate type used only during JSON (un)marshal.
@@ -392,6 +394,8 @@ type nodeConfigWire struct {
 	Frag        *bool    `json:"frag"`
 	FragProfile int      `json:"frag_profile,omitempty"`
 	Roles       []string `json:"roles,omitempty"`
+	Pins        []string `json:"pins,omitempty"`
+	Emergency   bool     `json:"emergency,omitempty"`
 }
 
 func boolPtrDefault(p *bool, def bool) bool {
@@ -424,6 +428,8 @@ func (n *NodeConfig) UnmarshalJSON(data []byte) error {
 	n.Frag = boolPtrDefault(w.Frag, true)
 	n.FragProfile = w.FragProfile
 	n.Roles = w.Roles
+	n.Pins = w.Pins
+	n.Emergency = w.Emergency
 	return nil
 }
 
@@ -450,6 +456,8 @@ func (n NodeConfig) MarshalJSON() ([]byte, error) {
 		Frag:        &frag,
 		FragProfile: n.FragProfile,
 		Roles:       n.Roles,
+		Pins:        n.Pins,
+		Emergency:   n.Emergency,
 	}
 	return json.Marshal(w)
 }
@@ -578,14 +586,9 @@ func (c *EngineConfig) Clone() *EngineConfig {
 	cp := *c
 	cp.Nodes = make([]NodeConfig, len(c.Nodes))
 	for i, n := range c.Nodes {
-		cp.Nodes[i] = n
-		if len(n.Roles) > 0 {
-			cp.Nodes[i].Roles = append([]string(nil), n.Roles...)
-		}
+		cp.Nodes[i] = cloneNodeConfig(n)
 	}
-	if len(c.ActiveNode.Roles) > 0 {
-		cp.ActiveNode.Roles = append([]string(nil), c.ActiveNode.Roles...)
-	}
+	cp.ActiveNode = cloneNodeConfig(c.ActiveNode)
 	if c.Categories != nil {
 		cp.Categories = make(map[string]bool, len(c.Categories))
 		for k, v := range c.Categories {
@@ -602,10 +605,7 @@ func (c *EngineConfig) Clone() *EngineConfig {
 	if len(c.V5Transports) > 0 {
 		cp.V5Transports = make([]V5TransportEntry, len(c.V5Transports))
 		for i, vt := range c.V5Transports {
-			cp.V5Transports[i] = vt
-			if len(vt.Roles) > 0 {
-				cp.V5Transports[i].Roles = append([]string(nil), vt.Roles...)
-			}
+			cp.V5Transports[i] = cloneV5TransportEntry(vt)
 		}
 	}
 	if c.V2.Categories != nil {

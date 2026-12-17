@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -75,13 +76,14 @@ func refreshActiveUDPSockets() []SocketProcessInfo {
 
 // SocketProcessInfo represents an active TCP/UDP socket owned by a local process.
 type SocketProcessInfo struct {
-	PID        int    `json:"pid"`
-	Process    string `json:"process"`
-	LocalAddr  string `json:"local_addr"`
-	LocalPort  int    `json:"local_port"`
-	RemoteIP   string `json:"remote_ip"`
-	RemotePort int    `json:"remote_port"`
-	State      string `json:"state"`
+	PID         int    `json:"pid"`
+	Process     string `json:"process"`
+	ProcessPath string `json:"process_path,omitempty"`
+	LocalAddr   string `json:"local_addr"`
+	LocalPort   int    `json:"local_port"`
+	RemoteIP    string `json:"remote_ip"`
+	RemotePort  int    `json:"remote_port"`
+	State       string `json:"state"`
 }
 
 // ProcessTreeNode represents one live process snapshot entry for PPID inheritance tracking.
@@ -313,8 +315,9 @@ func LookupProcessForConnection(localAddr net.Addr, targetHTTPPort, targetSOCKSP
 }
 
 var (
-	ideLeakKeywords       = []string{"antigravity", "cursor", "language_server", "claude", "codex", "gemini", "code", "node"}
-	strictIDELeakKeywords = []string{"antigravity", "language_server", "cursor", "windsurf", "claude", "codex"}
+	ideLeakKeywords        = []string{"antigravity", "cursor", "language_server", "claude", "codex", "gemini", "code", "node"}
+	strictIDELeakKeywords  = []string{"antigravity", "language_server", "cursor", "windsurf", "claude", "codex"}
+	passiveAILeakKeywords  = []string{"antigravity", "language_server", "cursor", "windsurf", "claude", "codex", "gemini"}
 )
 
 func filterIDELeakedSockets(all []SocketProcessInfo, httpPort, socksPort int, keywords []string) []SocketProcessInfo {
@@ -356,6 +359,178 @@ func FindIDELeakedSockets(httpPort, socksPort int) []SocketProcessInfo {
 // by dedicated AI/IDE executables (excluding generic "node"/"code" noise).
 func FindStrictIDELeakedSockets(httpPort, socksPort int) []SocketProcessInfo {
 	return filterIDELeakedSockets(listActiveTCPSocketsCached(), httpPort, socksPort, strictIDELeakKeywords)
+}
+
+// FindPassiveAILeakedSockets scans active non-loopback 80/443/8443 sockets owned by supported
+// AI IDEs and CLIs (Antigravity, Cursor, Windsurf, Claude Code, Codex, Gemini CLI).
+func FindPassiveAILeakedSockets(httpPort, socksPort int) []SocketProcessInfo {
+	return filterIDELeakedSockets(listActiveTCPSocketsCached(), httpPort, socksPort, passiveAILeakKeywords)
+}
+
+const (
+	winMIBTcpStateSynSent     = 3
+	winMIBTcpStateEstablished = 5
+)
+
+func tcpStateNameFromMIB(state uint32) (string, bool) {
+	switch state {
+	case winMIBTcpStateEstablished:
+		return "ESTABLISHED", true
+	case winMIBTcpStateSynSent:
+		return "SYN_SENT", true
+	default:
+		return "", false
+	}
+}
+
+func parseWindowsTCP4Table(buf []byte, resolve func(uint32) (string, string)) []SocketProcessInfo {
+	const rowSize = 24
+	if len(buf) < 4 {
+		return nil
+	}
+	rawCount := binary.LittleEndian.Uint32(buf[0:4])
+	maxRows := uint32((len(buf) - 4) / rowSize)
+	if rawCount > maxRows {
+		rawCount = maxRows
+	}
+	count := int(rawCount)
+	out := make([]SocketProcessInfo, 0, count)
+	for i := 0; i < count; i++ {
+		row := buf[4+i*rowSize : 4+(i+1)*rowSize]
+		stateName, keep := tcpStateNameFromMIB(binary.LittleEndian.Uint32(row[0:4]))
+		if !keep {
+			continue
+		}
+		localIP := net.IPv4(row[4], row[5], row[6], row[7]).String()
+		localPort := int(binary.BigEndian.Uint16(row[8:10]))
+		remoteIP := net.IPv4(row[12], row[13], row[14], row[15]).String()
+		remotePort := int(binary.BigEndian.Uint16(row[16:18]))
+		pid := int(binary.LittleEndian.Uint32(row[20:24]))
+
+		procName, procPath := "", ""
+		if resolve != nil {
+			procName, procPath = resolve(uint32(pid))
+		}
+		out = append(out, SocketProcessInfo{
+			PID:         pid,
+			Process:     procName,
+			ProcessPath: procPath,
+			LocalAddr:   localIP,
+			LocalPort:   localPort,
+			RemoteIP:    remoteIP,
+			RemotePort:  remotePort,
+			State:       stateName,
+		})
+	}
+	return out
+}
+
+// parseWindowsTCP6Table decodes MIB_TCP6TABLE_OWNER_PID (MIB_TCP6ROW_OWNER_PID = 56 bytes).
+func parseWindowsTCP6Table(buf []byte, resolve func(uint32) (string, string)) []SocketProcessInfo {
+	const rowSize = 56
+	if len(buf) < 4 {
+		return nil
+	}
+	rawCount := binary.LittleEndian.Uint32(buf[0:4])
+	maxRows := uint32((len(buf) - 4) / rowSize)
+	if rawCount > maxRows {
+		rawCount = maxRows
+	}
+	count := int(rawCount)
+	out := make([]SocketProcessInfo, 0, count)
+	for i := 0; i < count; i++ {
+		row := buf[4+i*rowSize : 4+(i+1)*rowSize]
+		stateName, keep := tcpStateNameFromMIB(binary.LittleEndian.Uint32(row[48:52]))
+		if !keep {
+			continue
+		}
+		localIP := net.IP(row[0:16]).String()
+		localPort := int(binary.BigEndian.Uint16(row[20:22]))
+		remoteIP := net.IP(row[24:40]).String()
+		remotePort := int(binary.BigEndian.Uint16(row[44:46]))
+		pid := int(binary.LittleEndian.Uint32(row[52:56]))
+
+		procName, procPath := "", ""
+		if resolve != nil {
+			procName, procPath = resolve(uint32(pid))
+		}
+		out = append(out, SocketProcessInfo{
+			PID:         pid,
+			Process:     procName,
+			ProcessPath: procPath,
+			LocalAddr:   localIP,
+			LocalPort:   localPort,
+			RemoteIP:    remoteIP,
+			RemotePort:  remotePort,
+			State:       stateName,
+		})
+	}
+	return out
+}
+
+// parseWSLConfigNetworkingMode parses INI content from %USERPROFILE%\.wslconfig cleanly without executing wsl.exe.
+// Returns "mirrored" or "nat", plus whether autoProxy is enabled (WSL2 default is "nat", true).
+func parseWSLConfigNetworkingMode(raw string) (mode string, autoProxy bool) {
+	mode = "nat"
+	autoProxy = true
+	trimmed := strings.TrimPrefix(raw, "\xef\xbb\xbf")
+	section := ""
+	modeFromWSL2 := false
+	autoFromWSL2 := false
+
+	for _, line := range strings.Split(trimmed, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") {
+			if end := strings.IndexByte(line, ']'); end > 1 {
+				section = strings.ToLower(strings.TrimSpace(line[1:end]))
+			}
+			continue
+		}
+		if section != "wsl2" && section != "experimental" {
+			continue
+		}
+		eq := strings.IndexByte(line, '=')
+		if eq <= 0 {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(line[:eq]))
+		val := strings.TrimSpace(line[eq+1:])
+		if idx := strings.IndexAny(val, "#;"); idx >= 0 {
+			val = strings.TrimSpace(val[:idx])
+		}
+		val = strings.Trim(val, "\"'")
+		val = strings.ToLower(strings.TrimSpace(val))
+
+		switch key {
+		case "networkingmode":
+			if section == "wsl2" || !modeFromWSL2 {
+				if val == "mirrored" {
+					mode = "mirrored"
+				} else if val != "" {
+					mode = "nat"
+				}
+				if section == "wsl2" {
+					modeFromWSL2 = true
+				}
+			}
+		case "autoproxy":
+			if section == "wsl2" || !autoFromWSL2 {
+				switch val {
+				case "false", "0", "no", "off":
+					autoProxy = false
+				case "true", "1", "yes", "on":
+					autoProxy = true
+				}
+				if section == "wsl2" {
+					autoFromWSL2 = true
+				}
+			}
+		}
+	}
+	return mode, autoProxy
 }
 
 // stripJSONCommentsAndTrailingCommas strips // line comments, /* block */ comments,
@@ -473,7 +648,6 @@ func patchIDESettingsFile(settingsPath string, httpPort int, enable bool) error 
 	if enable {
 		obj["http.proxy"] = fmt.Sprintf("http://127.0.0.1:%d", httpPort)
 		obj["http.proxySupport"] = "on"
-		obj["http.proxyStrictSSL"] = false
 		if isCursor {
 			obj["cursor.general.disableHttp2"] = true
 		}

@@ -61,6 +61,7 @@ const (
 	PWP5StatusDeviceLimit     byte = 0x01
 	PWP5StatusKeyExpired      byte = 0x02
 	PWP5StatusAuthUnavailable byte = 0x03
+	PWP5StatusRateLimited     byte = 0x04
 
 	pwp5LabelInit    = "pixel-pwp5-init-v1"
 	pwp5LabelResp    = "pixel-pwp5-resp-v1"

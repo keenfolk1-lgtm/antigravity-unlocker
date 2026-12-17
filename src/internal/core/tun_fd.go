@@ -316,28 +316,29 @@ func (r *fdTUNRunner) handleRelayTCPConn(clientConn net.Conn) {
 			latMs = snap.PingMs
 		}
 	}
+	action := strings.ToUpper(strings.TrimSpace(decision.Action))
+	if action == "" {
+		action = "DIRECT"
+	}
 	var radarSeq uint64
 	if r.opts.Radar != nil {
 		errStr := ""
 		if err != nil {
 			errStr = err.Error()
 		}
-		action := strings.ToUpper(strings.TrimSpace(decision.Action))
-		if action == "" {
-			action = "DIRECT"
-		}
 		radarSeq = r.opts.Radar.Record(RouteRadarEntry{
-			PID:     pid,
-			Process: proc,
-			Domain:  host,
-			Port:    port,
-			Proto:   "TUN-TCP",
-			Action:  action,
-			Rule:    decision.Rule,
-			Node:    nodeUsed,
-			Role:    decision.Role,
-			PingMs:  latMs,
-			Error:   errStr,
+			PID:              pid,
+			Process:          proc,
+			Domain:           host,
+			Port:             port,
+			Proto:            "TUN-TCP",
+			Action:           action,
+			Rule:             decision.Rule,
+			Node:             nodeUsed,
+			Role:             decision.Role,
+			PingMs:           latMs,
+			Error:            errStr,
+			SuspectedBlocked: isSuspectedBlockError(action, host, errStr),
 		})
 	}
 	if err != nil || upstream == nil {
@@ -345,47 +346,30 @@ func (r *fdTUNRunner) handleRelayTCPConn(clientConn net.Conn) {
 	}
 	defer upstream.Close()
 
-	var upBytes, downBytes atomic.Int64
-	var copyWg sync.WaitGroup
-	copyWg.Add(2)
-	go func() {
-		defer copyWg.Done()
-		n, _ := io.Copy(upstream, clientConn)
-		upBytes.Store(n)
-		if cw, ok := upstream.(interface{ CloseWrite() error }); ok {
-			_ = cw.CloseWrite()
-		}
-	}()
-	go func() {
-		defer copyWg.Done()
-		n, _ := io.Copy(clientConn, upstream)
-		downBytes.Store(n)
-		if cw, ok := clientConn.(interface{ CloseWrite() error }); ok {
-			_ = cw.CloseWrite()
-		}
-	}()
-	copyWg.Wait()
-	if r.opts.Radar != nil && radarSeq != 0 {
-		r.opts.Radar.UpdateTraffic(radarSeq, upBytes.Load(), downBytes.Load(), "")
-	}
+	relayTUNBidirectionalWithBlockCheck(clientConn, upstream, r.opts.Radar, radarSeq, action, host)
 }
 
 func (r *fdTUNRunner) recordRadarError(pid int, proc, host string, port int, decision RuleAction, nodeUsed string, t0 time.Time, errMsg string) {
 	if r.opts.Radar == nil {
 		return
 	}
+	action := strings.ToUpper(strings.TrimSpace(decision.Action))
+	if action == "" {
+		action = "DIRECT"
+	}
 	r.opts.Radar.Record(RouteRadarEntry{
-		PID:     pid,
-		Process: proc,
-		Domain:  host,
-		Port:    port,
-		Proto:   "TUN-TCP",
-		Action:  strings.ToUpper(strings.TrimSpace(decision.Action)),
-		Rule:    decision.Rule,
-		Node:    nodeUsed,
-		Role:    decision.Role,
-		PingMs:  time.Since(t0).Milliseconds(),
-		Error:   errMsg,
+		PID:              pid,
+		Process:          proc,
+		Domain:           host,
+		Port:             port,
+		Proto:            "TUN-TCP",
+		Action:           action,
+		Rule:             decision.Rule,
+		Node:             nodeUsed,
+		Role:             decision.Role,
+		PingMs:           time.Since(t0).Milliseconds(),
+		Error:            errMsg,
+		SuspectedBlocked: isSuspectedBlockError(action, host, errMsg),
 	})
 }
 

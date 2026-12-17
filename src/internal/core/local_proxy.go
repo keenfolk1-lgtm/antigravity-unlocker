@@ -466,10 +466,83 @@ func (s *LocalProxyServer) ClassifyHost(host string) RuleAction {
 }
 func (s *LocalProxyServer) PACRev() uint64     { return s.pacRev.Load() }
 func (s *LocalProxyServer) WSLBridgeIP() string {
+	if s == nil {
+		return ""
+	}
 	s.mu.RLock()
 	ip := s.wslBridgeIP
 	s.mu.RUnlock()
 	return ip
+}
+
+// RecentBlockedDomains returns up to limit deduplicated recent SuspectedBlocked domains
+// from the RouteRadar ring buffer (newest first).
+func (r *RouteRadar) RecentBlockedDomains(limit int) []RouteRadarEntry {
+	if r == nil {
+		return nil
+	}
+	if limit <= 0 {
+		limit = 3
+	}
+	all := r.List(0)
+	out := make([]RouteRadarEntry, 0, limit)
+	seen := make(map[string]struct{}, limit)
+	for _, ent := range all {
+		if !ent.SuspectedBlocked {
+			continue
+		}
+		dom := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(ent.Domain), "."))
+		if dom == "" || net.ParseIP(dom) != nil {
+			continue
+		}
+		if _, dup := seen[dom]; dup {
+			continue
+		}
+		seen[dom] = struct{}{}
+		ent.Domain = dom
+		out = append(out, ent)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
+}
+
+// RecentBlockedDomains returns up to limit deduplicated recent SuspectedBlocked domains
+// that are still routed DIRECT (hiding domains the user already added to the tunnel).
+func (s *LocalProxyServer) RecentBlockedDomains(limit int) []RouteRadarEntry {
+	if s == nil || s.radar == nil {
+		return nil
+	}
+	if limit <= 0 {
+		limit = 3
+	}
+	all := s.radar.List(0)
+	matcher := s.siteMatcher()
+	out := make([]RouteRadarEntry, 0, limit)
+	seen := make(map[string]struct{}, limit)
+	for _, ent := range all {
+		if !ent.SuspectedBlocked {
+			continue
+		}
+		dom := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(ent.Domain), "."))
+		if dom == "" || net.ParseIP(dom) != nil {
+			continue
+		}
+		if _, dup := seen[dom]; dup {
+			continue
+		}
+		if matcher != nil && strings.EqualFold(strings.TrimSpace(matcher.Classify(dom).Action), "PROXY") {
+			continue
+		}
+		seen[dom] = struct{}{}
+		ent.Domain = dom
+		out = append(out, ent)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
 }
 func (s *LocalProxyServer) Radar() *RouteRadar     { return s.radar }
 func (s *LocalProxyServer) XRay() *XRayRunner      { return s.xray }
@@ -1291,6 +1364,8 @@ var (
 	testSiteDirectClient   *http.Client
 	testSiteProxyClient    *http.Client
 	testSiteTunnelClient   *http.Client
+	testSiteOSLookupIP     func(ctx context.Context, host string) ([]net.IP, error)
+	testSiteDoHLookupIP    func(ctx context.Context, host string) ([]net.IP, error)
 	discoverDepsAttrRe     = regexp.MustCompile(`(?is)(?:src|href)\s*=\s*["']([^"'<>]+)["']`)
 	discoverDepsCssUrlRe   = regexp.MustCompile(`(?is)url\(\s*["']?([^"')<>]+)["']?\s*\)`)
 )
@@ -1459,11 +1534,114 @@ func (s *LocalProxyServer) newForcedTunnelHTTPClient(timeout time.Duration) (*ht
 	return newSiteProbeHTTPClient(tr, timeout), tr, nil
 }
 
-func (s *LocalProxyServer) newDirectHTTPClient(timeout time.Duration) (*http.Client, *http.Transport, error) {
-	if s.resolver == nil {
-		return nil, nil, errors.New("doh resolver unavailable")
+func isFakeIPv4(ip net.IP) bool {
+	if ip == nil {
+		return false
 	}
+	v4 := ip.To4()
+	return v4 != nil && v4[0] == 198 && (v4[1] == 18 || v4[1] == 19)
+}
+
+func isSinkholeOrNonPublicIP(ip net.IP, tunActive bool) bool {
+	if ip == nil {
+		return false
+	}
+	if tunActive && isFakeIPv4(ip) {
+		return false
+	}
+	return ip.IsLoopback() || ip.IsUnspecified() || ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || IsPrivateOrReservedIP(ip)
+}
+
+// DetectDNSPoisoning compares OS DNS results against DoH to detect genuine ISP DNS poisoning
+// (NXDOMAIN sinkhole, bogus/private/loopback IPs, or Russian block-page stub IPs) while
+// avoiding false positives on normal CDN geo-steering or PixelTunnel's own TUN FakeIP range.
+func DetectDNSPoisoning(domain string, osIPs []net.IP, osErr error, dohIPs []net.IP, tunActive bool, directFailed bool) (bool, string) {
+	var firstDoHPublic string
+	dohHasRU := false
+	for _, ip := range dohIPs {
+		if ip == nil || isSinkholeOrNonPublicIP(ip, false) {
+			continue
+		}
+		if firstDoHPublic == "" {
+			firstDoHPublic = ip.String()
+		}
+		if IsRussianIP(ip) {
+			dohHasRU = true
+		}
+	}
+	if firstDoHPublic == "" {
+		return false, ""
+	}
+
+	if tunActive && len(osIPs) > 0 {
+		allFake := true
+		for _, ip := range osIPs {
+			if !isFakeIPv4(ip) {
+				allFake = false
+				break
+			}
+		}
+		if allFake {
+			return false, ""
+		}
+	}
+
+	if osErr != nil || len(osIPs) == 0 {
+		return true, fmt.Sprintf("OS DNS не разрешил домен (DoH: %s)", firstDoHPublic)
+	}
+
+	allOSRU := true
+	for _, ip := range osIPs {
+		if ip == nil {
+			continue
+		}
+		if isSinkholeOrNonPublicIP(ip, tunActive) {
+			return true, fmt.Sprintf("OS DNS вернул заглушку %s вместо %s", ip.String(), firstDoHPublic)
+		}
+		if !IsRussianIP(ip) {
+			allOSRU = false
+		}
+	}
+
+	if allOSRU && !dohHasRU && !IsRUEcosystemDomain(domain) && directFailed {
+		return true, fmt.Sprintf("OS DNS вернул РФ IP-заглушку %s вместо %s", osIPs[0].String(), firstDoHPublic)
+	}
+	return false, ""
+}
+
+// DetectSiteGeoOrChallenge classifies HTTP 403/451 responses and Cloudflare Challenge pages
+// that indicate the exit node IP is geo-blocked or challenged by the target service.
+func DetectSiteGeoOrChallenge(status int, hdr http.Header, body []byte) (bool, string) {
+	if status == http.StatusUnavailableForLegalReasons {
+		return true, "HTTP 451 (гео-блок)"
+	}
+	if hdr != nil && strings.EqualFold(strings.TrimSpace(hdr.Get("Cf-Mitigated")), "challenge") {
+		return true, fmt.Sprintf("HTTP %d (Cloudflare Challenge)", status)
+	}
+	if len(body) > 0 {
+		scan := body
+		if len(scan) > 64*1024 {
+			scan = scan[:64*1024]
+		}
+		low := strings.ToLower(string(scan))
+		if strings.Contains(low, "/cdn-cgi/challenge-platform/") ||
+			strings.Contains(low, "cf-browser-verification") ||
+			strings.Contains(low, "attention required! | cloudflare") ||
+			(strings.Contains(low, "just a moment") && strings.Contains(low, "cloudflare")) ||
+			(strings.Contains(low, "checking your browser") && strings.Contains(low, "cloudflare")) {
+			return true, fmt.Sprintf("HTTP %d (Cloudflare Challenge)", status)
+		}
+	}
+	if status == http.StatusForbidden {
+		return true, "HTTP 403 (гео-блок / WAF)"
+	}
+	return false, ""
+}
+
+func (s *LocalProxyServer) newDirectOSDNSHTTPClient(timeout time.Duration, initialDomain string, osIPs []net.IP, tunActive bool) (*http.Client, *http.Transport, error) {
 	tr := &http.Transport{
+		Proxy:           nil,
 		TLSClientConfig: s.testMuxTLSConfig(),
 		DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
 			host, portStr, err := net.SplitHostPort(addr)
@@ -1482,22 +1660,46 @@ func (s *LocalProxyServer) newDirectHTTPClient(timeout time.Duration) (*http.Cli
 			}
 			dialHost := host
 			if net.ParseIP(host) == nil {
-				ips, rErr := s.resolver.LookupHost(dctx, host)
-				if rErr != nil || len(ips) == 0 {
-					if rErr == nil {
-						rErr = errors.New("doh returned no addresses")
+				var resolved []net.IP
+				if strings.EqualFold(strings.TrimSuffix(host, "."), strings.TrimSuffix(initialDomain, ".")) && len(osIPs) > 0 {
+					resolved = osIPs
+				} else {
+					addrs, rErr := net.DefaultResolver.LookupIPAddr(dctx, host)
+					if rErr != nil || len(addrs) == 0 {
+						if rErr == nil {
+							rErr = errors.New("os dns returned no addresses")
+						}
+						return nil, rErr
 					}
-					return nil, rErr
-				}
-				for _, ip := range ips {
-					if !s.isSelfTarget(ip.String(), portNum) {
-						dialHost = ip.String()
-						break
+					resolved = make([]net.IP, 0, len(addrs))
+					for _, a := range addrs {
+						if a.IP != nil {
+							resolved = append(resolved, a.IP)
+						}
 					}
 				}
-				if dialHost == host {
-					return nil, fmt.Errorf("blocked resolved target %s:%d", host, portNum)
+				var chosen net.IP
+				for _, ip := range resolved {
+					if ip == nil {
+						continue
+					}
+					if s.isSelfTarget(ip.String(), portNum) {
+						return nil, fmt.Errorf("os dns resolved to local proxy %s:%d", ip.String(), portNum)
+					}
+					if tunActive && isFakeIPv4(ip) {
+						continue
+					}
+					if ip.IsLoopback() || ip.IsUnspecified() {
+						return nil, fmt.Errorf("os dns sinkhole ip %s", ip.String())
+					}
+					if chosen == nil {
+						chosen = ip
+					}
 				}
+				if chosen == nil {
+					return nil, fmt.Errorf("os dns returned no routable address for %s", host)
+				}
+				dialHost = chosen.String()
 			}
 			return (&net.Dialer{
 				Timeout: timeout,
@@ -1522,16 +1724,18 @@ func newSiteProbeHTTPClient(tr http.RoundTripper, timeout time.Duration) *http.C
 }
 
 type siteProbeOutcome struct {
-	ok        bool
-	status    int
-	ms        int64
-	errStr    string
-	finalHost string
-	body      []byte
+	ok         bool
+	status     int
+	ms         int64
+	errStr     string
+	finalHost  string
+	body       []byte
+	geoBlocked bool
+	geoReason  string
 }
 
 func isTestSiteHTTPHealthy(status int) bool {
-	return status >= 100 && status <= 499 && status != 451
+	return status >= 100 && status <= 499 && status != 403 && status != 451
 }
 
 func probeSiteHTTP(ctx context.Context, cl *http.Client, domain string) siteProbeOutcome {
@@ -1559,20 +1763,25 @@ func probeSiteHTTP(ctx context.Context, cl *http.Client, domain string) siteProb
 		}
 	}
 	body, rErr := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
-	ok := isTestSiteHTTPHealthy(resp.StatusCode)
+	geoBlocked, geoReason := DetectSiteGeoOrChallenge(resp.StatusCode, resp.Header, body)
+	ok := isTestSiteHTTPHealthy(resp.StatusCode) && !geoBlocked
 	errStr := ""
-	if !ok {
+	if geoBlocked {
+		errStr = geoReason
+	} else if !ok {
 		errStr = fmt.Sprintf("HTTP %d", resp.StatusCode)
 	} else if rErr != nil && len(body) == 0 {
 		errStr = rErr.Error()
 	}
 	return siteProbeOutcome{
-		ok:        ok,
-		status:    resp.StatusCode,
-		ms:        ms,
-		errStr:    errStr,
-		finalHost: finalHost,
-		body:      body,
+		ok:         ok,
+		status:     resp.StatusCode,
+		ms:         ms,
+		errStr:     errStr,
+		finalHost:  finalHost,
+		body:       body,
+		geoBlocked: geoBlocked,
+		geoReason:  geoReason,
 	}
 }
 
@@ -1634,46 +1843,78 @@ func (s *LocalProxyServer) discoverSiteDependencies(ctx context.Context, domain 
 	return s.extractFilteredDeps(domain, probe.finalHost, probe.body), nil
 }
 
-type testSiteResponse struct {
-	OK             bool     `json:"ok"`
-	Domain         string   `json:"domain"`
-	FinalHost      string   `json:"final_host"`
-	PACRoute       string   `json:"pac_route"`
-	PACRule        string   `json:"pac_rule"`
-	PACRole        string   `json:"pac_role"`
-	TUNActive      bool     `json:"tun_active"`
-	DohOK          bool     `json:"doh_ok"`
-	DohIPs         []string `json:"doh_ips"`
-	DirectOK       bool     `json:"direct_ok"`
-	DirectStatus   int      `json:"direct_status"`
-	DirectMs       int64    `json:"direct_ms"`
-	DirectErr      string   `json:"direct_err"`
-	ProxyOK        bool     `json:"proxy_ok"`
-	ProxyStatus    int      `json:"proxy_status"`
-	ProxyMs        int64    `json:"proxy_ms"`
-	ProxyErr       string   `json:"proxy_err"`
-	TunnelOK       bool     `json:"tunnel_ok"`
-	TunnelStatus   int      `json:"tunnel_status"`
-	TunnelMs       int64    `json:"tunnel_ms"`
-	TunnelErr      string   `json:"tunnel_err"`
-	Deps           []string `json:"deps"`
-	VerdictCode    string   `json:"verdict_code"`
-	VerdictRu      string   `json:"verdict_ru"`
-	CanAddToTunnel bool     `json:"can_add_to_tunnel"`
+// TestSiteResponse holds the 3-stage honest site probe verdict (OS DNS vs DoH,
+// Direct via OS DNS vs Tunnel, and 403/451/CF Challenge geo-block detection).
+type TestSiteResponse struct {
+	OK                bool     `json:"ok"`
+	Domain            string   `json:"domain"`
+	FinalHost         string   `json:"final_host"`
+	PACRoute          string   `json:"pac_route"`
+	PACRule           string   `json:"pac_rule"`
+	PACRole           string   `json:"pac_role"`
+	TUNActive         bool     `json:"tun_active"`
+	OSDNSOK           bool     `json:"os_dns_ok"`
+	OSDNSIPs          []string `json:"os_dns_ips"`
+	OSDNSErr          string   `json:"os_dns_err,omitempty"`
+	DohOK             bool     `json:"doh_ok"`
+	DohIPs            []string `json:"doh_ips"`
+	DNSPoisoned       bool     `json:"dns_poisoned"`
+	DNSPoisonReason   string   `json:"dns_poison_reason,omitempty"`
+	DirectOK          bool     `json:"direct_ok"`
+	DirectStatus      int      `json:"direct_status"`
+	DirectMs          int64    `json:"direct_ms"`
+	DirectErr         string   `json:"direct_err"`
+	ProxyOK           bool     `json:"proxy_ok"`
+	ProxyStatus       int      `json:"proxy_status"`
+	ProxyMs           int64    `json:"proxy_ms"`
+	ProxyErr          string   `json:"proxy_err"`
+	TunnelOK          bool     `json:"tunnel_ok"`
+	TunnelStatus      int      `json:"tunnel_status"`
+	TunnelMs          int64    `json:"tunnel_ms"`
+	TunnelErr         string   `json:"tunnel_err"`
+	GeoBlockedOnNode  bool     `json:"geo_blocked_on_node"`
+	GeoBlockReason    string   `json:"geo_block_reason,omitempty"`
+	ActiveNode        string   `json:"active_node,omitempty"`
+	ActiveRegion      string   `json:"active_region,omitempty"`
+	Deps              []string `json:"deps"`
+	VerdictCode       string   `json:"verdict_code"`
+	VerdictRu         string   `json:"verdict_ru"`
+	RecommendedAction string   `json:"recommended_action,omitempty"`
+	CanAddToTunnel    bool     `json:"can_add_to_tunnel"`
 }
 
-func (s *LocalProxyServer) handleTestSite(w http.ResponseWriter, r *http.Request) {
-	domain, ok := normalizeDiscoverDomain(r.URL.Query().Get("domain"))
+func dedupeIPStrings(ips []net.IP, maxCount int) []string {
+	if len(ips) == 0 {
+		return []string{}
+	}
+	out := make([]string, 0, len(ips))
+	seen := make(map[string]struct{}, len(ips))
+	for _, ip := range ips {
+		if ip == nil {
+			continue
+		}
+		sIP := ip.String()
+		if _, dup := seen[sIP]; dup {
+			continue
+		}
+		seen[sIP] = struct{}{}
+		out = append(out, sIP)
+		if maxCount > 0 && len(out) >= maxCount {
+			break
+		}
+	}
+	return out
+}
+
+// EvaluateSite executes the 3-stage honest site check (OS DNS vs DoH, Direct via OS DNS vs Tunnel,
+// and 403/451/CF Challenge geo-block detection) and returns structured diagnostics plus companion deps.
+func (s *LocalProxyServer) EvaluateSite(parentCtx context.Context, rawDomain string) (TestSiteResponse, error) {
+	domain, ok := normalizeDiscoverDomain(rawDomain)
 	if !ok {
-		writeJSON(w, http.StatusBadRequest, map[string]any{
-			"ok":     false,
-			"domain": strings.TrimSpace(r.URL.Query().Get("domain")),
-			"error":  "invalid domain",
-		})
-		return
+		return TestSiteResponse{OK: false, Domain: strings.TrimSpace(rawDomain)}, errors.New("invalid domain")
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 6500*time.Millisecond)
+	ctx, cancel := context.WithTimeout(parentCtx, 6500*time.Millisecond)
 	defer cancel()
 
 	matcher := s.siteMatcher()
@@ -1684,13 +1925,22 @@ func (s *LocalProxyServer) handleTestSite(w http.ResponseWriter, r *http.Request
 	}
 	tunSnap := s.tunStatusSnapshot()
 	engineRunning := s.mux != nil && !s.mux.isStopped()
+	var muxSnap MuxManagerSnapshot
+	if s.mux != nil {
+		muxSnap = s.mux.Snapshot()
+	}
 	isRU := IsRUEcosystemDomain(domain) ||
 		decision.Rule == "direct_tld" ||
 		decision.Rule == "direct_builtin" ||
 		decision.Rule == "ru_cidr"
 
 	var (
+		osDNSOK   bool
+		osRawIPs  []net.IP
+		osDNSIPs  = []string{}
+		osDNSErr  error
 		dohOK     bool
+		dohRawIPs []net.IP
 		dohIPs    = []string{}
 		dohAllRU  bool
 		directRes siteProbeOutcome
@@ -1698,53 +1948,93 @@ func (s *LocalProxyServer) handleTestSite(w http.ResponseWriter, r *http.Request
 		tunnelRes siteProbeOutcome
 	)
 
+	osDNSDone := make(chan struct{})
 	var wg sync.WaitGroup
 
-	// 1. DoH lookup
+	// 1a. OS DNS lookup (system resolver — never DoH — so ISP DNS poisoning is detected honestly)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		if s.resolver == nil {
-			return
-		}
+		defer close(osDNSDone)
 		dCtx, dCancel := context.WithTimeout(ctx, 1800*time.Millisecond)
 		defer dCancel()
-		ips, err := s.resolver.LookupHost(dCtx, domain)
-		if err == nil && len(ips) > 0 {
-			dohOK = true
-			allRU := true
-			seen := make(map[string]struct{}, len(ips))
-			for _, ip := range ips {
-				if ip == nil {
-					continue
-				}
-				if !IsRussianIP(ip) {
-					allRU = false
-				}
-				sIP := ip.String()
-				if _, dup := seen[sIP]; !dup {
-					seen[sIP] = struct{}{}
-					dohIPs = append(dohIPs, sIP)
-					if len(dohIPs) >= 8 {
-						break
+		if testSiteOSLookupIP != nil {
+			ips, err := testSiteOSLookupIP(dCtx, domain)
+			osRawIPs = ips
+			osDNSErr = err
+		} else {
+			addrs, err := net.DefaultResolver.LookupIPAddr(dCtx, domain)
+			osDNSErr = err
+			if err == nil && len(addrs) > 0 {
+				osRawIPs = make([]net.IP, 0, len(addrs))
+				for _, a := range addrs {
+					if a.IP != nil {
+						osRawIPs = append(osRawIPs, a.IP)
 					}
 				}
 			}
+		}
+		if osDNSErr == nil && len(osRawIPs) > 0 {
+			osDNSOK = true
+			osDNSIPs = dedupeIPStrings(osRawIPs, 8)
+		}
+	}()
+
+	// 1b. DoH lookup (authoritative reference against OS DNS)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		dCtx, dCancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+		defer dCancel()
+		var ips []net.IP
+		var err error
+		if testSiteDoHLookupIP != nil {
+			ips, err = testSiteDoHLookupIP(dCtx, domain)
+		} else if s.resolver != nil {
+			ips, err = s.resolver.LookupHost(dCtx, domain)
+		} else {
+			return
+		}
+		if err == nil && len(ips) > 0 {
+			dohOK = true
+			dohRawIPs = ips
+			allRU := true
+			for _, ip := range ips {
+				if ip != nil && !IsRussianIP(ip) {
+					allRU = false
+					break
+				}
+			}
+			dohIPs = dedupeIPStrings(ips, 8)
 			dohAllRU = allRU && len(dohIPs) > 0
 		}
 	}()
 
-	// 2. Direct probe (bounded 2.2s)
+	// 2. Direct probe strictly via OS-resolved IP (NOT DoH!), bounded 2.2s
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		select {
+		case <-osDNSDone:
+		case <-ctx.Done():
+			directRes = siteProbeOutcome{errStr: ctx.Err().Error()}
+			return
+		}
 		dCtx, dCancel := context.WithTimeout(ctx, 2200*time.Millisecond)
 		defer dCancel()
 		cl := testSiteDirectClient
 		var tr *http.Transport
 		if cl == nil {
+			if osDNSErr != nil || len(osRawIPs) == 0 {
+				if osDNSErr != nil {
+					directRes = siteProbeOutcome{errStr: "OS DNS: " + osDNSErr.Error()}
+				} else {
+					directRes = siteProbeOutcome{errStr: "OS DNS returned no addresses"}
+				}
+				return
+			}
 			var err error
-			cl, tr, err = s.newDirectHTTPClient(2200 * time.Millisecond)
+			cl, tr, err = s.newDirectOSDNSHTTPClient(2200*time.Millisecond, domain, osRawIPs, tunSnap.Active)
 			if err != nil {
 				directRes = siteProbeOutcome{errStr: err.Error()}
 				return
@@ -1818,6 +2108,18 @@ func (s *LocalProxyServer) handleTestSite(w http.ResponseWriter, r *http.Request
 		isRU = true
 	}
 
+	effTunnel := tunnelRes
+	if pacRoute == "PROXY" {
+		effTunnel = proxyRes
+	}
+
+	dnsPoisoned, dnsPoisonReason := DetectDNSPoisoning(domain, osRawIPs, osDNSErr, dohRawIPs, tunSnap.Active, !directRes.ok || directRes.geoBlocked)
+	geoBlockedOnNode := engineRunning && effTunnel.geoBlocked
+	geoBlockReason := ""
+	if geoBlockedOnNode {
+		geoBlockReason = effTunnel.geoReason
+	}
+
 	finalHost := domain
 	switch {
 	case pacRoute != "PROXY" && tunnelRes.finalHost != "":
@@ -1839,13 +2141,44 @@ func (s *LocalProxyServer) handleTestSite(w http.ResponseWriter, r *http.Request
 	}
 	deps := s.extractFilteredDeps(domain, finalHost, htmlForDeps)
 
-	var verdictCode, verdictRu string
+	activeNode := strings.TrimSpace(muxSnap.ActiveNode)
+	activeRegion := ""
+	cfgSnap := s.getConfig()
+	if cfgSnap != nil {
+		if activeNode != "" {
+			for _, n := range cfgSnap.Nodes {
+				if strings.EqualFold(strings.TrimSpace(n.Name), activeNode) && strings.TrimSpace(n.Region) != "" {
+					activeRegion = strings.ToUpper(strings.TrimSpace(n.Region))
+					break
+				}
+			}
+		}
+		if activeRegion == "" && strings.TrimSpace(cfgSnap.ActiveNode.Region) != "" {
+			activeRegion = strings.ToUpper(strings.TrimSpace(cfgSnap.ActiveNode.Region))
+		}
+	}
+	nodeLabel := activeRegion
+	if nodeLabel == "" {
+		nodeLabel = activeNode
+	}
+	if nodeLabel == "" {
+		nodeLabel = "текущий узел"
+	}
+
+	var verdictCode, verdictRu, recommendedAction string
 	var canAddToTunnel bool
 
 	switch {
 	case !engineRunning:
 		verdictCode = "ENGINE_STOPPED"
 		verdictRu = "Туннель выключен — запустите подключение, чтобы проверить сайт через обход."
+		recommendedAction = "connect"
+		canAddToTunnel = false
+
+	case geoBlockedOnNode:
+		verdictCode = "GEO_403_NODE"
+		verdictRu = fmt.Sprintf("403 Гео / CF-блок на узле %s (%s) — смените узел выхода.", nodeLabel, geoBlockReason)
+		recommendedAction = "switch_node"
 		canAddToTunnel = false
 
 	case pacRoute == "PROXY":
@@ -1854,13 +2187,10 @@ func (s *LocalProxyServer) handleTestSite(w http.ResponseWriter, r *http.Request
 			verdictRu = "Сайт уже настроен через туннель и открывается нормально."
 			canAddToTunnel = false
 		} else {
-			var muxSnap MuxManagerSnapshot
-			if s.mux != nil {
-				muxSnap = s.mux.Snapshot()
-			}
 			if directRes.ok || (!muxSnap.Connected && muxSnap.LastConnectError != "") {
 				verdictCode = "TUNNEL_STALLED"
 				verdictRu = "Сайт должен идти через туннель, но соединение через туннель не прошло — нажмите «Починить всё» или смените узел."
+				recommendedAction = "autofix"
 			} else {
 				verdictCode = "SITE_UNREACHABLE_BOTH"
 				verdictRu = "Сайт не открывается ни напрямую, ни через туннель — проверьте адрес или доступность сервиса."
@@ -1869,13 +2199,20 @@ func (s *LocalProxyServer) handleTestSite(w http.ResponseWriter, r *http.Request
 		}
 
 	default:
-		geoBlockedDirect := !isRU &&
-			(directRes.status == http.StatusForbidden || directRes.status == http.StatusUnavailableForLegalReasons) &&
-			tunnelRes.ok && tunnelRes.status >= 200 && tunnelRes.status < 400
 		switch {
-		case (!directRes.ok || geoBlockedDirect) && tunnelRes.ok:
-			verdictCode = "NEEDS_TUNNEL_RULE"
-			verdictRu = "Сайт не открывается напрямую (или заблокирован для региона), но загружается через туннель — добавьте его в туннель."
+		case dnsPoisoned:
+			verdictCode = "DNS_POISONED"
+			if effTunnel.ok {
+				verdictRu = fmt.Sprintf("DNS-подмена у провайдера (%s), но сайт открывается через туннель — добавьте его в обход.", dnsPoisonReason)
+			} else {
+				verdictRu = fmt.Sprintf("DNS-подмена у провайдера (%s) — добавьте сайт в обход.", dnsPoisonReason)
+			}
+			recommendedAction = "add_domain"
+			canAddToTunnel = true
+		case (!directRes.ok || directRes.geoBlocked) && effTunnel.ok:
+			verdictCode = "DIRECT_BLOCKED"
+			verdictRu = "Прямой доступ заблокирован (Блок ТСПУ / регион), но сайт загружается через туннель — добавьте его в обход."
+			recommendedAction = "add_domain"
 			canAddToTunnel = true
 		case directRes.ok && isRU:
 			verdictCode = "DIRECT_OK_RU"
@@ -1884,7 +2221,7 @@ func (s *LocalProxyServer) handleTestSite(w http.ResponseWriter, r *http.Request
 		case directRes.ok:
 			verdictCode = "DIRECT_OK"
 			verdictRu = "Сайт идёт напрямую (без туннеля) и открывается нормально."
-			canAddToTunnel = tunnelRes.ok
+			canAddToTunnel = effTunnel.ok
 		default:
 			verdictCode = "SITE_UNREACHABLE_BOTH"
 			verdictRu = "Сайт не открывается ни напрямую, ни через туннель — проверьте адрес или доступность сервиса."
@@ -1892,33 +2229,61 @@ func (s *LocalProxyServer) handleTestSite(w http.ResponseWriter, r *http.Request
 		}
 	}
 
-	writeJSON(w, http.StatusOK, testSiteResponse{
-		OK:             true,
-		Domain:         domain,
-		FinalHost:      finalHost,
-		PACRoute:       pacRoute,
-		PACRule:        decision.Rule,
-		PACRole:        decision.Role,
-		TUNActive:      tunSnap.Active,
-		DohOK:          dohOK,
-		DohIPs:         dohIPs,
-		DirectOK:       directRes.ok,
-		DirectStatus:   directRes.status,
-		DirectMs:       directRes.ms,
-		DirectErr:      directRes.errStr,
-		ProxyOK:        proxyRes.ok,
-		ProxyStatus:    proxyRes.status,
-		ProxyMs:        proxyRes.ms,
-		ProxyErr:       proxyRes.errStr,
-		TunnelOK:       tunnelRes.ok,
-		TunnelStatus:   tunnelRes.status,
-		TunnelMs:       tunnelRes.ms,
-		TunnelErr:      tunnelRes.errStr,
-		Deps:           deps,
-		VerdictCode:    verdictCode,
-		VerdictRu:      verdictRu,
-		CanAddToTunnel: canAddToTunnel,
-	})
+	osErrStr := ""
+	if osDNSErr != nil {
+		osErrStr = osDNSErr.Error()
+	}
+
+	return TestSiteResponse{
+		OK:                true,
+		Domain:            domain,
+		FinalHost:         finalHost,
+		PACRoute:          pacRoute,
+		PACRule:           decision.Rule,
+		PACRole:           decision.Role,
+		TUNActive:         tunSnap.Active,
+		OSDNSOK:           osDNSOK,
+		OSDNSIPs:          osDNSIPs,
+		OSDNSErr:          osErrStr,
+		DohOK:             dohOK,
+		DohIPs:            dohIPs,
+		DNSPoisoned:       dnsPoisoned,
+		DNSPoisonReason:   dnsPoisonReason,
+		DirectOK:          directRes.ok,
+		DirectStatus:      directRes.status,
+		DirectMs:          directRes.ms,
+		DirectErr:         directRes.errStr,
+		ProxyOK:           proxyRes.ok,
+		ProxyStatus:       proxyRes.status,
+		ProxyMs:           proxyRes.ms,
+		ProxyErr:          proxyRes.errStr,
+		TunnelOK:          tunnelRes.ok,
+		TunnelStatus:      tunnelRes.status,
+		TunnelMs:          tunnelRes.ms,
+		TunnelErr:         tunnelRes.errStr,
+		GeoBlockedOnNode:  geoBlockedOnNode,
+		GeoBlockReason:    geoBlockReason,
+		ActiveNode:        activeNode,
+		ActiveRegion:      activeRegion,
+		Deps:              deps,
+		VerdictCode:       verdictCode,
+		VerdictRu:         verdictRu,
+		RecommendedAction: recommendedAction,
+		CanAddToTunnel:    canAddToTunnel,
+	}, nil
+}
+
+func (s *LocalProxyServer) handleTestSite(w http.ResponseWriter, r *http.Request) {
+	res, err := s.EvaluateSite(r.Context(), r.URL.Query().Get("domain"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"ok":     false,
+			"domain": res.Domain,
+			"error":  err.Error(),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *LocalProxyServer) handleSpeedtest(w http.ResponseWriter, r *http.Request) {
@@ -3015,10 +3380,36 @@ var relayCopyBufPool = sync.Pool{
 	},
 }
 
+type readErrTracker struct {
+	r       io.Reader
+	lastErr error
+}
+
+func (t *readErrTracker) Read(p []byte) (int, error) {
+	n, err := t.r.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		t.lastErr = err
+	}
+	return n, err
+}
+
+func isTimeoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
 func (s *LocalProxyServer) relayBidirectionalWithErr(a, b net.Conn) (up int64, down int64, bReadErr error) {
 	s.activeConns.Add(1)
 	defer s.activeConns.Add(-1)
 
+	var clientAborted atomic.Bool
+	var upstreamDone atomic.Bool
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
@@ -3029,10 +3420,16 @@ func (s *LocalProxyServer) relayBidirectionalWithErr(a, b net.Conn) (up int64, d
 		up = n
 		s.bytesUp.Add(n)
 		if copyErr != nil {
+			if !upstreamDone.Load() {
+				clientAborted.Store(true)
+			}
 			_ = b.SetReadDeadline(time.Now())
 		} else {
 			if cw, ok := b.(interface{ CloseWrite() error }); ok {
 				_ = cw.CloseWrite()
+			}
+			if !upstreamDone.Load() {
+				clientAborted.Store(true)
 			}
 			_ = b.SetReadDeadline(time.Now().Add(5 * time.Second))
 		}
@@ -3041,9 +3438,11 @@ func (s *LocalProxyServer) relayBidirectionalWithErr(a, b net.Conn) (up int64, d
 		defer wg.Done()
 		bufPtr := relayCopyBufPool.Get().(*[]byte)
 		defer relayCopyBufPool.Put(bufPtr)
-		n, copyErr := io.CopyBuffer(a, b, *bufPtr)
+		rt := &readErrTracker{r: b}
+		n, copyErr := io.CopyBuffer(a, rt, *bufPtr)
+		upstreamDone.Store(true)
 		down = n
-		bReadErr = copyErr
+		bReadErr = rt.lastErr
 		s.bytesDown.Add(n)
 		if cw, ok := a.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
@@ -3055,7 +3454,79 @@ func (s *LocalProxyServer) relayBidirectionalWithErr(a, b net.Conn) (up int64, d
 		}
 	}()
 	wg.Wait()
+	if clientAborted.Load() && bReadErr != nil && isTimeoutError(bReadErr) {
+		bReadErr = nil
+	}
 	return up, down, bReadErr
+}
+
+// relayTUNBidirectionalWithBlockCheck relays a TUN TCP flow bidirectionally and marks DIRECT flows
+// as SuspectedBlocked on RouteRadar whenever upstream resets, times out, or drops with 0 response bytes.
+func relayTUNBidirectionalWithBlockCheck(clientConn, upstream net.Conn, radar *RouteRadar, radarSeq uint64, action, domain string) {
+	var upBytes, downBytes atomic.Int64
+	var clientAborted atomic.Bool
+	var upstreamDone atomic.Bool
+	var upReadErr error
+
+	var copyWg sync.WaitGroup
+	copyWg.Add(2)
+	go func() {
+		defer copyWg.Done()
+		n, copyErr := io.Copy(upstream, clientConn)
+		upBytes.Store(n)
+		if copyErr != nil {
+			if !upstreamDone.Load() {
+				clientAborted.Store(true)
+			}
+			_ = upstream.SetReadDeadline(time.Now())
+		} else {
+			if cw, ok := upstream.(interface{ CloseWrite() error }); ok {
+				_ = cw.CloseWrite()
+			}
+			if !upstreamDone.Load() {
+				clientAborted.Store(true)
+			}
+			_ = upstream.SetReadDeadline(time.Now().Add(5 * time.Second))
+		}
+	}()
+	go func() {
+		defer copyWg.Done()
+		rt := &readErrTracker{r: upstream}
+		n, copyErr := io.Copy(clientConn, rt)
+		upstreamDone.Store(true)
+		downBytes.Store(n)
+		upReadErr = rt.lastErr
+		if cw, ok := clientConn.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+		if copyErr != nil {
+			_ = clientConn.SetReadDeadline(time.Now())
+		} else {
+			_ = clientConn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		}
+	}()
+	copyWg.Wait()
+
+	if clientAborted.Load() && upReadErr != nil && isTimeoutError(upReadErr) {
+		upReadErr = nil
+	}
+
+	if radar != nil && radarSeq != 0 {
+		upTotal := upBytes.Load()
+		downTotal := downBytes.Load()
+		errStr := ""
+		if upReadErr != nil {
+			errStr = upReadErr.Error()
+		}
+		radar.UpdateTraffic(radarSeq, upTotal, downTotal, errStr)
+		if strings.EqualFold(action, "DIRECT") {
+			if upReadErr != nil && isSuspectedBlockError("DIRECT", domain, errStr) {
+				radar.MarkBlocked(radarSeq, errStr)
+			} else if upTotal > 0 && downTotal == 0 && !clientAborted.Load() && isSuspectedBlockError("DIRECT", domain, "eof") {
+				radar.MarkBlocked(radarSeq, "0-byte upstream EOF after request")
+			}
+		}
+	}
 }
 
 func readSOCKSAddr(r io.Reader, atyp byte) (string, error) {
@@ -3173,11 +3644,26 @@ type RuntimeSettingsUpdate struct {
 	DPIProfile       int
 	TempDomains      []string
 	TempTTL          time.Duration
+	EnableWSLBridge  *bool
+}
+
+func stringSlicesEqualFold(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !strings.EqualFold(strings.TrimSpace(a[i]), strings.TrimSpace(b[i])) {
+			return false
+		}
+	}
+	return true
 }
 
 // ApplyRuntimeSettingsStruct atomically updates domains, region, fail-closed policy, profile, and temporary OAuth domains.
 func (s *LocalProxyServer) ApplyRuntimeSettingsStruct(u RuntimeSettingsUpdate) uint64 {
 	s.mu.Lock()
+	prevCustom := append([]string(nil), s.cfg.CustomProxy...)
+	prevTemp := append([]string(nil), s.cfg.TemporaryProxy...)
 	cfg := s.cfg.Clone()
 	cfg.CustomProxy = append([]string(nil), u.CustomDomains...)
 	if strings.TrimSpace(u.PreferredRegion) != "" {
@@ -3190,6 +3676,10 @@ func (s *LocalProxyServer) ApplyRuntimeSettingsStruct(u RuntimeSettingsUpdate) u
 		cfg.TransportProfile = strings.ToLower(strings.TrimSpace(u.TransportProfile))
 	}
 	cfg.V2.DPIProfile = u.DPIProfile
+	if u.EnableWSLBridge != nil {
+		cfg.EnableWSLBridge = *u.EnableWSLBridge
+		cfg.V2.WSLBridge = *u.EnableWSLBridge
+	}
 	if u.TempTTL <= 0 || len(u.TempDomains) == 0 {
 		cfg.TemporaryProxy = nil
 		cfg.TemporaryProxyExpiresAt = time.Time{}
@@ -3198,6 +3688,8 @@ func (s *LocalProxyServer) ApplyRuntimeSettingsStruct(u RuntimeSettingsUpdate) u
 		cfg.TemporaryProxyExpiresAt = time.Now().Add(u.TempTTL)
 	}
 	cfg.RebuildEffectiveRules()
+	domainsChanged := !stringSlicesEqualFold(prevCustom, cfg.CustomProxy) || !stringSlicesEqualFold(prevTemp, cfg.TemporaryProxy)
+	tunActive := cfg.V2.TunMode || (s.tun != nil && s.tun.Status().Active)
 	s.cfg = cfg
 	s.scheduleTempExpiryLocked(cfg.TemporaryProxyExpiresAt)
 	if s.matcher != nil {
@@ -3210,6 +3702,12 @@ func (s *LocalProxyServer) ApplyRuntimeSettingsStruct(u RuntimeSettingsUpdate) u
 	cb := s.onRulesReloaded
 	s.mu.Unlock()
 
+	if tunActive && domainsChanged && flushDNSCacheFn != nil {
+		_ = flushDNSCacheFn()
+	}
+	if u.EnableWSLBridge != nil {
+		s.syncWSLBridge()
+	}
 	if cb != nil {
 		cb(cfg, newRev)
 	}

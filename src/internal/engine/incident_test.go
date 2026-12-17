@@ -131,6 +131,17 @@ func TestIncidentDetectorIgnoresTUNAndGenericNodeCode(t *testing.T) {
 	if inc3 == nil || inc3.Kind != "ide_leaked" || inc3.ID != "ide_leaked:cursor.exe" || inc3.Title != "Cursor.exe запущен в обход прокси (1)" {
 		t.Fatalf("expected filtered Cursor.exe (1) incident, got %+v", inc3)
 	}
+
+	// Codex.exe leak in PAC mode offers direct 1-click restart_codex Ghost-Bar action.
+	det4 := NewIncidentDetector()
+	det4.nowFn = func() time.Time { return now }
+	det4.findLeaksFn = func(_, _ int) []core.SocketProcessInfo {
+		return []core.SocketProcessInfo{{Process: "Codex.exe"}}
+	}
+	inc4 := det4.Evaluate(IncidentInput{Connected: true, Mode: "pac"})
+	if inc4 == nil || inc4.Kind != "ide_leaked" || inc4.ActionID != "restart_codex" || inc4.ActionLabel != "Рестарт Codex" {
+		t.Fatalf("expected direct restart_codex incident for Codex.exe, got %+v", inc4)
+	}
 }
 
 func TestIncidentDetectorSkipsAlreadyProxiedAndRuDomains(t *testing.T) {

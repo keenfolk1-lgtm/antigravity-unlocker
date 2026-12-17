@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -40,53 +41,59 @@ type RegionOptionDTO struct {
 
 // StatusDTO represents the live Go PWP-5 engine state exposed to the UI.
 type StatusDTO struct {
-	State                  string            `json:"state"` // "disconnected" | "connecting" | "connected"
-	Mode                   string            `json:"mode"`  // "pac" | "tun"
-	FullTUN                bool              `json:"full_tun"`
-	Profile                string            `json:"profile"`
-	StickyRegion           string            `json:"sticky_region"`
-	ActiveRegion           string            `json:"active_region"`
-	AvailableRegions       []RegionOptionDTO `json:"available_regions"`
-	ActiveNode             string            `json:"active_node"`
-	FailClosedRegion       bool              `json:"fail_closed_region"`
-	DeviceIDMasked         string            `json:"device_id_masked"`
-	ActiveTransport        string            `json:"active_transport"`
-	RTTMs                  int64             `json:"rtt_ms"`
-	UptimeSec              int64             `json:"uptime_sec"`
-	BytesTX                int64             `json:"bytes_tx"`
-	BytesRX                int64             `json:"bytes_rx"`
-	PACURL                 string            `json:"pac_url"`
-	HTTPAddr               string            `json:"http_addr"`
-	SOCKS5Addr             string            `json:"socks5_addr"`
-	SystemProxyApplied     bool              `json:"system_proxy_applied"`
-	ManifestVersion        int64             `json:"manifest_version"`
-	ExternalDesyncTool     string            `json:"external_desync_tool,omitempty"`
-	LegacyRunningNotice    string            `json:"legacy_running_notice,omitempty"`
-	LastError              string            `json:"last_error,omitempty"`
-	WintunStatus           string            `json:"wintun_status"`
-	IsElevated             bool              `json:"is_elevated"`
-	TUNActive              bool              `json:"tun_active"`
-	TUNState               string            `json:"tun_state"` // "active" | "admin_required" | "error" | "stopped"
-	TUNAdapterName         string            `json:"tun_adapter_name"`
-	TUNTCPFlows            int               `json:"tun_tcp_flows"`
-	TUNUDPFlows            int               `json:"tun_udp_flows"`
-	TUNFakeIPs             int               `json:"tun_fakeip_entries"`
-	TUNLastError           string            `json:"tun_last_error,omitempty"`
-	OAuthActive            bool              `json:"oauth_active"`
-	OAuthRemainingSec      int               `json:"oauth_remaining_sec"`
-	OAuthHostsCount        int               `json:"oauth_hosts_count"`
-	CleanBrowserCmd        string            `json:"clean_browser_cmd"`
-	CleanBrowserNote       string            `json:"clean_browser_note,omitempty"`
-	EffectiveProfile       string            `json:"effective_profile,omitempty"`
-	PrismState             string            `json:"prism_state,omitempty"`
-	RegionHealth           map[string]string `json:"region_health,omitempty"`
-	ActiveIncident         *IncidentDTO      `json:"active_incident,omitempty"`
-	RecentLogs             []LogDTO          `json:"recent_logs"`
-	AppVersion             string            `json:"app_version"`
-	UpdateAvailableVersion string            `json:"update_available_version"`
-	UpdateState            string            `json:"update_state"`
-	UpdateProgressPct      int               `json:"update_progress_pct"`
-	UpdateError            string            `json:"update_error"`
+	State                  string                                `json:"state"` // "disconnected" | "connecting" | "connected"
+	Mode                   string                                `json:"mode"`  // "pac" | "tun"
+	FullTUN                bool                                  `json:"full_tun"`
+	Profile                string                                `json:"profile"`
+	StickyRegion           string                                `json:"sticky_region"`
+	ActiveRegion           string                                `json:"active_region"`
+	AvailableRegions       []RegionOptionDTO                     `json:"available_regions"`
+	ActiveNode             string                                `json:"active_node"`
+	FailClosedRegion       bool                                  `json:"fail_closed_region"`
+	DeviceIDMasked         string                                `json:"device_id_masked"`
+	ActiveTransport        string                                `json:"active_transport"`
+	RTTMs                  int64                                 `json:"rtt_ms"`
+	UptimeSec              int64                                 `json:"uptime_sec"`
+	BytesTX                int64                                 `json:"bytes_tx"`
+	BytesRX                int64                                 `json:"bytes_rx"`
+	PACURL                 string                                `json:"pac_url"`
+	HTTPAddr               string                                `json:"http_addr"`
+	SOCKS5Addr             string                                `json:"socks5_addr"`
+	SystemProxyApplied     bool                                  `json:"system_proxy_applied"`
+	ManifestVersion        int64                                 `json:"manifest_version"`
+	DonateURL              string                                `json:"donate_url,omitempty"`
+	ProviderRoutes         map[string]core.ProviderRouteSnapshot `json:"provider_routes,omitempty"`
+	MultiExitActive        bool                                  `json:"multi_exit_active,omitempty"`
+	WSLBridgeIP            string                                `json:"wsl_bridge_ip,omitempty"`
+	WSLNetworkingMode      string                                `json:"wsl_networking_mode,omitempty"`
+	WSLAutoProxy           bool                                  `json:"wsl_auto_proxy,omitempty"`
+	ExternalDesyncTool     string                                `json:"external_desync_tool,omitempty"`
+	LegacyRunningNotice    string                                `json:"legacy_running_notice,omitempty"`
+	LastError              string                                `json:"last_error,omitempty"`
+	WintunStatus           string                                `json:"wintun_status"`
+	IsElevated             bool                                  `json:"is_elevated"`
+	TUNActive              bool                                  `json:"tun_active"`
+	TUNState               string                                `json:"tun_state"` // "active" | "admin_required" | "error" | "stopped"
+	TUNAdapterName         string                                `json:"tun_adapter_name"`
+	TUNTCPFlows            int                                   `json:"tun_tcp_flows"`
+	TUNUDPFlows            int                                   `json:"tun_udp_flows"`
+	TUNFakeIPs             int                                   `json:"tun_fakeip_entries"`
+	TUNLastError           string                                `json:"tun_last_error,omitempty"`
+	OAuthActive            bool                                  `json:"oauth_active"`
+	OAuthRemainingSec      int                                   `json:"oauth_remaining_sec"`
+	OAuthHostsCount        int                                   `json:"oauth_hosts_count"`
+	CleanBrowserCmd        string                                `json:"clean_browser_cmd"`
+	CleanBrowserNote       string                                `json:"clean_browser_note,omitempty"`
+	EffectiveProfile       string                                `json:"effective_profile,omitempty"`
+	PrismState             string                                `json:"prism_state,omitempty"`
+	RegionHealth           map[string]string                     `json:"region_health,omitempty"`
+	ActiveIncident         *IncidentDTO                          `json:"active_incident,omitempty"`
+	RecentLogs             []LogDTO                              `json:"recent_logs"`
+	AppVersion             string                                `json:"app_version"`
+	UpdateAvailableVersion string                                `json:"update_available_version"`
+	UpdateState            string                                `json:"update_state"`
+	UpdateProgressPct      int                                   `json:"update_progress_pct"`
+	UpdateError            string                                `json:"update_error"`
 }
 
 type logRing struct {
@@ -150,6 +157,11 @@ type Manager struct {
 	lastExtDesyncAt     time.Time
 	cachedExtDesync     string
 	detectDesyncFn      func() string
+	wslCfgMu            sync.Mutex
+	lastWSLCfgAt        time.Time
+	cachedWSLMode       string
+	cachedWSLAutoProxy  bool
+	readWSLConfigFn     func() (string, bool)
 	configureSysProxyFn func(pacURL string, httpPort int, allowLoopbackFallback bool) error
 	setAGProxyEnvFn     func(proxyURL string) error
 	rollbackSysProxyFn  func(clearEnv bool) error
@@ -171,6 +183,7 @@ type Manager struct {
 	tunLastState         string
 	oauthUntil           time.Time
 	oauthManualStopUntil time.Time
+	oauthTimer           *time.Timer
 	cleanBrowserNote     string
 	systemProxyApplied   bool
 	noSystemProxySession bool
@@ -179,9 +192,12 @@ type Manager struct {
 	usingLegacyKey       bool
 	legacyRunningNotice  string
 	manifestVer          int64
+	baseManifestDoc      *core.ManifestDocument
 	manifestDoc          *core.ManifestDocument
 	manifestSrc          string
 	manifestOptsOverride *core.ManifestVerifierOptions
+	privateNodesPath     string
+	isolatedDataDir      bool
 
 	onRequestQuitForUpdate func()
 	preserveLaunchArgs     []string
@@ -215,10 +231,12 @@ type regionHealthEntry struct {
 func NewManager(store *config.Store) *Manager {
 	sandbox := os.Getenv("PIXEL_TEST_LOCAL_SANDBOX") == "1"
 	dataDir := ""
+	isolatedDataDir := false
 	if store != nil {
 		if dir := filepath.Dir(store.Path()); dir != "" && dir != "." {
 			core.SetStateDir(dir)
 			dataDir = dir
+			isolatedDataDir = true
 		}
 	}
 	if dataDir == "" {
@@ -226,7 +244,10 @@ func NewManager(store *config.Store) *Manager {
 	}
 	if !sandbox {
 		core.CleanupOrphanedSystemProxy()
+		_ = core.CleanupCodexProxyEnvFile()
 	}
+	initPrivPath := resolvePrivateNodesPathFor(dataDir, "", sandbox, isolatedDataDir)
+	var initBaseDoc *core.ManifestDocument
 	var initDoc *core.ManifestDocument
 	var initVer int64
 	var initSrc string
@@ -235,7 +256,8 @@ func NewManager(store *config.Store) *Manager {
 		CacheFilePath:   core.DefaultManifestCachePath(),
 		AllowSameVer:    true,
 	}); err == nil && doc != nil {
-		initDoc = doc
+		initBaseDoc = doc
+		initDoc = applyPrivateNodesOverlayForDir(doc, dataDir, initPrivPath, sandbox, isolatedDataDir)
 		initVer = doc.Ver
 		initSrc = src
 	}
@@ -244,6 +266,7 @@ func NewManager(store *config.Store) *Manager {
 		logs:                newLogRing(200),
 		sandboxMode:         sandbox,
 		dataDir:             dataDir,
+		isolatedDataDir:     isolatedDataDir,
 		detectDesyncFn:      core.DetectExternalPacketDesyncTool,
 		configureSysProxyFn: core.ConfigureSystemProxy,
 		setAGProxyEnvFn:     core.SetAntigravityProxyEnv,
@@ -256,6 +279,7 @@ func NewManager(store *config.Store) *Manager {
 		stageAndSwapFn:      core.StageAndSwapExecutable,
 		launchReplaceFn:     core.LaunchReplacementExecutable,
 		updateSleepFn:       time.Sleep,
+		baseManifestDoc:     initBaseDoc,
 		manifestDoc:         initDoc,
 		manifestVer:         initVer,
 		manifestSrc:         initSrc,
@@ -297,8 +321,17 @@ func (m *Manager) RefreshManifest(ctx context.Context, includeRemote bool) bool 
 	}
 
 	m.mu.Lock()
-	curDoc := m.manifestDoc
+	var curDoc *core.ManifestDocument
+	if m.manifestDoc != nil {
+		curDoc = m.baseManifestDoc
+		if curDoc == nil {
+			curDoc = m.manifestDoc
+		}
+	}
 	sandbox := m.sandboxMode
+	dataDir := m.dataDir
+	privPath := m.privateNodesPath
+	isolatedDir := m.isolatedDataDir
 	resolver := m.resolver
 	optsOverride := m.manifestOptsOverride
 	m.mu.Unlock()
@@ -331,14 +364,24 @@ func (m *Manager) RefreshManifest(ctx context.Context, includeRemote bool) bool 
 		return false
 	}
 
+	combinedDoc := applyPrivateNodesOverlayForDir(bestDoc, dataDir, privPath, sandbox, isolatedDir)
+
 	var prevDoc *core.ManifestDocument
 	m.mu.Lock()
-	if !core.ManifestDocBetter(bestDoc, m.manifestDoc) {
+	var curBase *core.ManifestDocument
+	if m.manifestDoc != nil {
+		curBase = m.baseManifestDoc
+		if curBase == nil {
+			curBase = m.manifestDoc
+		}
+	}
+	if !core.ManifestDocBetter(bestDoc, curBase) {
 		m.mu.Unlock()
 		return false
 	}
 	prevDoc = m.manifestDoc
-	m.manifestDoc = bestDoc
+	m.baseManifestDoc = bestDoc
+	m.manifestDoc = combinedDoc
 	m.manifestVer = bestDoc.Ver
 	m.manifestSrc = bestSrc
 	proxySrv := m.proxySrv
@@ -349,10 +392,10 @@ func (m *Manager) RefreshManifest(ctx context.Context, includeRemote bool) bool 
 		_ = core.WritePersistedManifestVersion(mOpts.VersionFilePath, bestDoc.Ver)
 	}
 	if proxySrv != nil {
-		proxySrv.UpdateManifestDoc(bestDoc, bestSrc)
+		proxySrv.UpdateManifestDoc(combinedDoc, bestSrc)
 	}
 	if mux != nil {
-		go mux.ReevaluateManifestUpdate(prevDoc, bestDoc)
+		go mux.ReevaluateManifestUpdate(prevDoc, combinedDoc)
 	}
 	if m.logs != nil {
 		m.logs.Add("INFO", "Список серверов обновлён", fmt.Sprintf("v%d (%s)", bestDoc.Ver, bestSrc))
@@ -472,10 +515,19 @@ func (m *Manager) startLocked(ctx context.Context) (StatusDTO, error) {
 		return m.Status(), nil
 	}
 	sandbox := m.sandboxMode
+	dataDir := m.dataDir
+	privPath := m.privateNodesPath
+	isolatedDir := m.isolatedDataDir
 	noSysSession := m.noSystemProxySession
 	resolver := m.resolver
 	optsOverride := m.manifestOptsOverride
-	existingDoc := m.manifestDoc
+	var existingDoc *core.ManifestDocument
+	if m.manifestDoc != nil {
+		existingDoc = m.baseManifestDoc
+		if existingDoc == nil {
+			existingDoc = m.manifestDoc
+		}
+	}
 	existingVer := m.manifestVer
 	existingSrc := m.manifestSrc
 	m.mu.Unlock()
@@ -497,6 +549,8 @@ func (m *Manager) startLocked(ctx context.Context) (StatusDTO, error) {
 	}
 	engCfg.FailClosedRegion = cfg.FailClosedRegion
 	engCfg.TransportProfile = cfg.Profile
+	engCfg.EnableWSLBridge = cfg.EnableWSLBridge
+	engCfg.V2.WSLBridge = cfg.EnableWSLBridge
 	engCfg.CustomProxy = append([]string(nil), cfg.CustomDomains...)
 	engCfg.Categories = map[string]bool{
 		"antigravity": true,
@@ -533,7 +587,8 @@ func (m *Manager) startLocked(ctx context.Context) (StatusDTO, error) {
 		}
 	}
 	if manifestDoc != nil {
-		core.ApplyManifestToConfig(engCfg, manifestDoc)
+		combinedDoc := applyPrivateNodesOverlayForDir(manifestDoc, dataDir, privPath, sandbox, isolatedDir)
+		core.ApplyManifestToConfig(engCfg, combinedDoc)
 		manifestVer = manifestDoc.Ver
 	}
 
@@ -541,6 +596,15 @@ func (m *Manager) startLocked(ctx context.Context) (StatusDTO, error) {
 		resolver = core.NewDohResolver(nil, nil)
 	}
 	muxMgr := core.NewMuxManager(engCfg, resolver)
+	m.mu.Lock()
+	initOAuthActive := !m.oauthUntil.IsZero() && m.now().Before(m.oauthUntil)
+	if initOAuthActive {
+		m.armOAuthTimerLocked(time.Until(m.oauthUntil))
+	}
+	m.mu.Unlock()
+	if initOAuthActive {
+		muxMgr.SetOAuthActive(true)
+	}
 
 	proxySrv := core.NewLocalProxyServer(core.LocalProxyOptions{
 		Config:          engCfg,
@@ -599,6 +663,13 @@ func (m *Manager) startLocked(ctx context.Context) (StatusDTO, error) {
 			}
 		}
 	}
+	if !sandbox {
+		if synced, errCodex := core.SyncCodexProxyEnvIfInstalled(httpPort); errCodex != nil {
+			m.logs.Add("WARN", "Не удалось обновить прокси в .codex\\.env", errCodex.Error())
+		} else if synced {
+			m.logs.Add("INFO", "Прокси для Codex Desktop синхронизирован", fmt.Sprintf("127.0.0.1:%d (.codex\\.env)", httpPort))
+		}
+	}
 
 	muxMgr.StartMonitors(func(reason string, failoverMs int64) {
 		m.logs.Add("INFO", "Аварийное переключение узла", fmt.Sprintf("%s (%d мс)", reason, failoverMs))
@@ -620,11 +691,19 @@ func (m *Manager) startLocked(ctx context.Context) (StatusDTO, error) {
 	m.usingLegacyKey = usingLegacy
 	m.legacyRunningNotice = ""
 	if manifestDoc != nil {
-		if m.manifestDoc == nil || core.ManifestDocBetter(manifestDoc, m.manifestDoc) {
-			m.manifestDoc = manifestDoc
+		var curBase *core.ManifestDocument
+		if m.manifestDoc != nil {
+			curBase = m.baseManifestDoc
+			if curBase == nil {
+				curBase = m.manifestDoc
+			}
+		}
+		if curBase == nil || core.ManifestDocBetter(manifestDoc, curBase) {
+			m.baseManifestDoc = manifestDoc
+			m.manifestDoc = applyPrivateNodesOverlayForDir(manifestDoc, dataDir, privPath, sandbox, isolatedDir)
 			m.manifestVer = manifestVer
 			m.manifestSrc = manifestSrc
-		} else if core.ManifestDocBetter(m.manifestDoc, manifestDoc) {
+		} else if core.ManifestDocBetter(curBase, manifestDoc) {
 			lateDoc = m.manifestDoc
 			lateSrc = m.manifestSrc
 		}
@@ -692,22 +771,43 @@ func (m *Manager) backgroundConnectAndWatch(
 		}
 		if merr == nil && doc != nil {
 			var prevDoc *core.ManifestDocument
+			var combinedDoc *core.ManifestDocument
 			m.mu.Lock()
-			newer := core.ManifestDocBetter(doc, m.manifestDoc)
-			if newer {
-				prevDoc = m.manifestDoc
-				m.manifestDoc = doc
-				m.manifestVer = doc.Ver
-				m.manifestSrc = src
+			curBase := m.baseManifestDoc
+			if curBase == nil {
+				curBase = m.manifestDoc
 			}
+			newer := core.ManifestDocBetter(doc, curBase)
+			dataDir := m.dataDir
+			privPath := m.privateNodesPath
+			sandbox := m.sandboxMode
+			isolatedDir := m.isolatedDataDir
 			m.mu.Unlock()
+			if newer {
+				combinedDoc = applyPrivateNodesOverlayForDir(doc, dataDir, privPath, sandbox, isolatedDir)
+				m.mu.Lock()
+				curBase2 := m.baseManifestDoc
+				if curBase2 == nil {
+					curBase2 = m.manifestDoc
+				}
+				if core.ManifestDocBetter(doc, curBase2) {
+					prevDoc = m.manifestDoc
+					m.baseManifestDoc = doc
+					m.manifestDoc = combinedDoc
+					m.manifestVer = doc.Ver
+					m.manifestSrc = src
+				} else {
+					newer = false
+				}
+				m.mu.Unlock()
+			}
 			if newer {
 				if mOpts.VersionFilePath != "" && doc.Ver > core.ReadPersistedManifestVersion(mOpts.VersionFilePath) {
 					_ = core.WritePersistedManifestVersion(mOpts.VersionFilePath, doc.Ver)
 				}
-				proxySrv.UpdateManifestDoc(doc, src)
+				proxySrv.UpdateManifestDoc(combinedDoc, src)
 				m.logs.Add("INFO", "Список серверов обновлён", fmt.Sprintf("v%d (%s)", doc.Ver, src))
-				go muxMgr.ReevaluateManifestUpdate(prevDoc, doc)
+				go muxMgr.ReevaluateManifestUpdate(prevDoc, combinedDoc)
 				m.checkManifestForAppUpdate(doc)
 			}
 		} else if merr != nil {
@@ -833,6 +933,10 @@ func (m *Manager) stopLocked() (StatusDTO, error) {
 	m.running = false
 	m.startedAt = time.Time{}
 	m.oauthUntil = time.Time{}
+	if m.oauthTimer != nil {
+		m.oauthTimer.Stop()
+		m.oauthTimer = nil
+	}
 	m.systemProxyApplied = false
 	m.liveProfile = ""
 	m.liveRegion = ""
@@ -853,6 +957,7 @@ func (m *Manager) stopLocked() (StatusDTO, error) {
 		srv.Close()
 	}
 	if mux != nil {
+		mux.SetOAuthActive(false)
 		mux.Close()
 	}
 	if res != nil {
@@ -860,6 +965,11 @@ func (m *Manager) stopLocked() (StatusDTO, error) {
 	}
 	if wasSys && !sandbox {
 		m.rollbackSystemProxyGuarded()
+	}
+	if !sandbox {
+		if errCodex := core.CleanupCodexProxyEnvFile(); errCodex != nil {
+			m.logs.Add("WARN", "Не удалось очистить прокси в .codex\\.env", errCodex.Error())
+		}
 	}
 	m.logs.Add("INFO", "Обход и локальный прокси остановлены", "")
 	return m.Status(), nil
@@ -915,6 +1025,7 @@ func (m *Manager) applyLiveSettingsInternal() {
 
 	m.mu.Lock()
 	srv := m.proxySrv
+	mux := m.mux
 	running := m.running
 	sandbox := m.sandboxMode
 	noSys := m.noSystemProxySession
@@ -924,19 +1035,29 @@ func (m *Manager) applyLiveSettingsInternal() {
 	gen := m.lifecycleGen.Load()
 	var oauthHosts []string
 	var oauthTTL time.Duration
+	oauthActive := false
 	if !m.oauthUntil.IsZero() {
 		rem := time.Until(m.oauthUntil)
 		if rem > 0 {
 			oauthHosts = pac.DefaultOAuthTurnstileHosts
 			oauthTTL = rem
+			oauthActive = true
+			m.armOAuthTimerLocked(rem)
 		} else {
 			m.oauthUntil = time.Time{}
+			if m.oauthTimer != nil {
+				m.oauthTimer.Stop()
+				m.oauthTimer = nil
+			}
 		}
 	}
 	m.mu.Unlock()
 
 	if !running || srv == nil || m.lifecycleGen.Load() != gen {
 		return
+	}
+	if mux != nil {
+		mux.SetOAuthActive(oauthActive)
 	}
 	effProf := cfg.Profile
 	if liveProf != "" {
@@ -946,6 +1067,7 @@ func (m *Manager) applyLiveSettingsInternal() {
 	if liveReg != "" {
 		effReg = liveReg
 	}
+	wslBridge := cfg.EnableWSLBridge
 	rev := srv.ApplyRuntimeSettingsStruct(core.RuntimeSettingsUpdate{
 		CustomDomains:    cfg.CustomDomains,
 		PreferredRegion:  effReg,
@@ -954,6 +1076,7 @@ func (m *Manager) applyLiveSettingsInternal() {
 		DPIProfile:       dpiProfileFor(effProf),
 		TempDomains:      oauthHosts,
 		TempTTL:          oauthTTL,
+		EnableWSLBridge:  &wslBridge,
 	})
 
 	if !sandbox {
@@ -1173,12 +1296,41 @@ func (m *Manager) RefreshPAC() {
 	m.ApplyLiveSettings()
 }
 
+func (m *Manager) armOAuthTimerLocked(rem time.Duration) {
+	if m.oauthTimer != nil {
+		m.oauthTimer.Stop()
+		m.oauthTimer = nil
+	}
+	if rem <= 0 {
+		return
+	}
+	m.oauthTimer = time.AfterFunc(rem+25*time.Millisecond, func() {
+		m.mu.Lock()
+		if m.oauthUntil.IsZero() || m.now().Before(m.oauthUntil) {
+			m.mu.Unlock()
+			return
+		}
+		m.oauthUntil = time.Time{}
+		m.oauthTimer = nil
+		mux := m.mux
+		m.mu.Unlock()
+		if mux != nil {
+			mux.SetOAuthActive(false)
+		}
+	})
+}
+
 // StartOAuthWindow activates the 3-minute Clean OAuth + Turnstile host bundle through the active region.
 func (m *Manager) StartOAuthWindow() StatusDTO {
 	m.mu.Lock()
 	m.oauthUntil = time.Now().Add(OAuthWindowDuration)
 	m.oauthManualStopUntil = time.Time{}
+	m.armOAuthTimerLocked(OAuthWindowDuration)
+	mux := m.mux
 	m.mu.Unlock()
+	if mux != nil {
+		mux.SetOAuthActive(true)
+	}
 	m.ApplyLiveSettings()
 	m.logs.Add("INFO", "Окно «Чистый OAuth 3 мин» активно", fmt.Sprintf("%d хостов OAuth/Turnstile", len(pac.DefaultOAuthTurnstileHosts)))
 	return m.Status()
@@ -1188,9 +1340,17 @@ func (m *Manager) StartOAuthWindow() StatusDTO {
 func (m *Manager) StopOAuthWindow() StatusDTO {
 	m.mu.Lock()
 	m.oauthUntil = time.Time{}
+	if m.oauthTimer != nil {
+		m.oauthTimer.Stop()
+		m.oauthTimer = nil
+	}
 	m.oauthManualStopUntil = time.Now().Add(60 * time.Second)
 	m.cleanBrowserNote = ""
+	mux := m.mux
 	m.mu.Unlock()
+	if mux != nil {
+		mux.SetOAuthActive(false)
+	}
 	m.ApplyLiveSettings()
 	m.logs.Add("INFO", "Окно «Чистый OAuth» закрыто", "")
 	return m.Status()
@@ -1224,11 +1384,16 @@ func (m *Manager) AutoArmOAuthWindow(host, proc string) {
 		return
 	}
 	m.oauthUntil = now.Add(OAuthWindowDuration)
+	m.armOAuthTimerLocked(OAuthWindowDuration)
 	hasSrv := m.proxySrv != nil
+	mux := m.mux
 	gen := m.lifecycleGen.Load()
 	bgCtx := m.bgCtx
 	m.mu.Unlock()
 
+	if mux != nil {
+		mux.SetOAuthActive(true)
+	}
 	m.logs.Add("INFO", "Авто-активация окна «Чистый OAuth 3 мин»", fmt.Sprintf("%s (%s)", h, proc))
 	if hasSrv {
 		go func(expectedGen uint64, lifecycleCtx context.Context) {
@@ -1257,9 +1422,14 @@ func (m *Manager) LaunchCleanOAuthBrowser() StatusDTO {
 	m.mu.Lock()
 	if m.oauthUntil.Before(time.Now()) {
 		m.oauthUntil = time.Now().Add(OAuthWindowDuration)
+		m.armOAuthTimerLocked(OAuthWindowDuration)
 	}
 	sandbox := m.sandboxMode
+	mux := m.mux
 	m.mu.Unlock()
+	if mux != nil {
+		mux.SetOAuthActive(true)
+	}
 	m.ApplyLiveSettings()
 
 	if sandbox {
@@ -1397,6 +1567,7 @@ func (m *Manager) Status() StatusDTO {
 	mgrTunLastState := m.tunLastState
 	sysApplied := m.systemProxyApplied
 	manifestVer := m.manifestVer
+	baseManifestDoc := m.baseManifestDoc
 	manifestDoc := m.manifestDoc
 	legacyNotice := m.legacyRunningNotice
 	cleanNote := m.cleanBrowserNote
@@ -1409,6 +1580,7 @@ func (m *Manager) Status() StatusDTO {
 	updErr := m.updateError
 	oauthRemaining := 0
 	oauthActive := false
+	oauthExpiredNow := false
 	if !m.oauthUntil.IsZero() {
 		rem := int(time.Until(m.oauthUntil).Seconds())
 		if rem > 0 {
@@ -1416,9 +1588,18 @@ func (m *Manager) Status() StatusDTO {
 			oauthRemaining = rem
 		} else {
 			m.oauthUntil = time.Time{}
+			if m.oauthTimer != nil {
+				m.oauthTimer.Stop()
+				m.oauthTimer = nil
+			}
+			oauthExpiredNow = true
 		}
 	}
 	m.mu.Unlock()
+
+	if oauthExpiredNow && mux != nil {
+		mux.SetOAuthActive(false)
+	}
 
 	var muxSnap core.MuxManagerSnapshot
 	hasMuxSnap := false
@@ -1599,6 +1780,33 @@ func (m *Manager) Status() StatusDTO {
 	effProf := m.EffectiveProfileLabel(effectiveProfile, activeTransport)
 	prismState := computePrismState(state, cfg.Mode, effectiveProfile, activeTransport, clamped16KB, tunLastErr, lastRegErr, activeInc)
 
+	donateDoc := baseManifestDoc
+	if donateDoc == nil {
+		donateDoc = manifestDoc
+	}
+	donateURL := ""
+	if donateDoc != nil {
+		donateURL = sanitizeManifestDonateURL(donateDoc.DonateURL)
+	}
+
+	var providerRoutes map[string]core.ProviderRouteSnapshot
+	multiExitActive := false
+	if running && hasMuxSnap {
+		if len(muxSnap.ProviderRoutes) > 0 {
+			providerRoutes = make(map[string]core.ProviderRouteSnapshot, len(muxSnap.ProviderRoutes))
+			for k, v := range muxSnap.ProviderRoutes {
+				providerRoutes[k] = v
+			}
+		}
+		multiExitActive = muxSnap.MultiExitActive
+	}
+
+	wslBridgeIP := ""
+	if running && srv != nil {
+		wslBridgeIP = srv.WSLBridgeIP()
+	}
+	wslMode, wslAutoProxy := m.readWSLConfigCached()
+
 	return StatusDTO{
 		State:                  state,
 		Mode:                   cfg.Mode,
@@ -1620,6 +1828,12 @@ func (m *Manager) Status() StatusDTO {
 		SOCKS5Addr:             fmt.Sprintf("127.0.0.1:%d", socksPort),
 		SystemProxyApplied:     sysApplied,
 		ManifestVersion:        manifestVer,
+		DonateURL:              donateURL,
+		ProviderRoutes:         providerRoutes,
+		MultiExitActive:        multiExitActive,
+		WSLBridgeIP:            wslBridgeIP,
+		WSLNetworkingMode:      wslMode,
+		WSLAutoProxy:           wslAutoProxy,
 		ExternalDesyncTool:     extDesync,
 		LegacyRunningNotice:    legacyNotice,
 		LastError:              lastErr,
@@ -1872,6 +2086,134 @@ func (m *Manager) RadarStats() (total, direct, proxied, suspectedBlocked int, bl
 		}
 	}
 	return total, direct, proxied, suspectedBlocked, blockedHosts
+}
+
+// RecentBlockedDomains returns up to limit deduplicated recent SuspectedBlocked domains
+// that are still routed DIRECT (omitting domains already in the tunnel).
+func (m *Manager) RecentBlockedDomains(limit int) []core.RouteRadarEntry {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	srv := m.proxySrv
+	m.mu.Unlock()
+	if srv == nil {
+		return nil
+	}
+	return srv.RecentBlockedDomains(limit)
+}
+
+// EvaluateSite executes LocalProxyServer's 3-stage site check (OS DNS vs DoH, Direct via OS DNS,
+// Forced Tunnel + 403/CF geo check). Returns handled=false when stopped or in sandbox mode.
+func (m *Manager) EvaluateSite(ctx context.Context, rawDomain string) (core.TestSiteResponse, bool, error) {
+	if m == nil {
+		return core.TestSiteResponse{}, false, nil
+	}
+	m.mu.Lock()
+	running := m.running
+	sandbox := m.sandboxMode
+	srv := m.proxySrv
+	m.mu.Unlock()
+	if !running || sandbox || srv == nil {
+		return core.TestSiteResponse{}, false, nil
+	}
+	res, err := srv.EvaluateSite(ctx, rawDomain)
+	return res, true, err
+}
+
+// SwitchNode switches to a clean alternate exit region (or reconnects on a fresh node when only 1 region exists).
+func (m *Manager) SwitchNode(ctx context.Context) (string, error) {
+	if m == nil {
+		return "", errors.New("engine manager is nil")
+	}
+	st := m.Status()
+	curCode := inferRegionCodeFromText(st.ActiveRegion, st.ActiveNode)
+	if curCode == "" {
+		curCode = strings.ToUpper(strings.TrimSpace(st.StickyRegion))
+	}
+	nextCode := ""
+	for _, tier := range []string{"fast", "backup", ""} {
+		for _, r := range st.AvailableRegions {
+			code := strings.ToUpper(strings.TrimSpace(r.Code))
+			if code == "" || code == "AUTO" || code == curCode {
+				continue
+			}
+			if tier != "" && r.Status != tier {
+				continue
+			}
+			if st.RegionHealth[code] == "fail" {
+				continue
+			}
+			nextCode = code
+			break
+		}
+		if nextCode != "" {
+			break
+		}
+	}
+	if nextCode != "" {
+		if m.store != nil {
+			_, _ = m.store.SetStickyRegion(nextCode)
+		}
+		if err := m.SwitchRegion(ctx, nextCode, true); err != nil {
+			return "", err
+		}
+		return nextCode, nil
+	}
+	if err := m.ForceReconnectProfile(ctx, m.EffectiveProfile()); err != nil {
+		return "", err
+	}
+	return curCode, nil
+}
+
+func (m *Manager) readWSLConfigCached() (string, bool) {
+	if m == nil {
+		return "", false
+	}
+	const cacheTTL = 15 * time.Second
+	now := m.now()
+	m.wslCfgMu.Lock()
+	defer m.wslCfgMu.Unlock()
+	fn := m.readWSLConfigFn
+	if m.IsSandbox() && fn == nil {
+		return "", false
+	}
+	if !m.lastWSLCfgAt.IsZero() && now.Sub(m.lastWSLCfgAt) < cacheTTL {
+		return m.cachedWSLMode, m.cachedWSLAutoProxy
+	}
+	if fn == nil {
+		fn = core.ReadWSLConfigNetworkingMode
+	}
+	mode, autoProxy := fn()
+	m.cachedWSLMode = mode
+	m.cachedWSLAutoProxy = autoProxy
+	m.lastWSLCfgAt = now
+	return mode, autoProxy
+}
+
+func sanitizeManifestDonateURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > 512 {
+		return ""
+	}
+	for _, r := range s {
+		if r <= 0x20 || r == 0x7f {
+			return ""
+		}
+	}
+	u, err := url.Parse(s)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.User != nil {
+		return ""
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return ""
+	}
+	path := strings.TrimRight(strings.ToLower(strings.TrimSpace(u.Path)), "/")
+	if host == "ai.pixelstore.space" && path == "/donate" {
+		return ""
+	}
+	return s
 }
 
 // RadarEntries returns up to limit recent RouteRadar entries for local incident detection.
@@ -2278,6 +2620,11 @@ func statusRank(st string) int {
 	}
 }
 
+type regAcc struct {
+	status string
+	hint   string
+}
+
 func buildAvailableRegions(doc *core.ManifestDocument, clamped16KB bool) []RegionOptionDTO {
 	out := []RegionOptionDTO{
 		{
@@ -2291,10 +2638,6 @@ func buildAvailableRegions(doc *core.ManifestDocument, clamped16KB bool) []Regio
 		return out
 	}
 
-	type regAcc struct {
-		status string
-		hint   string
-	}
 	found := make(map[string]regAcc)
 	order := make([]string, 0, 4)
 
@@ -2319,7 +2662,9 @@ func buildAvailableRegions(doc *core.ManifestDocument, clamped16KB bool) []Regio
 		}
 		code := inferRegionCodeFromText(vt.Region, vt.ID, vt.SNI)
 		cLow := strings.ToLower(strings.TrimSpace(vt.Carrier))
-		if strings.Contains(cLow, "phantom") {
+		if vt.Emergency {
+			record(code, "backup", "личный резерв")
+		} else if strings.Contains(cLow, "phantom") {
 			record(code, "fast", "Phantom-TLS")
 		} else {
 			hint := "резерв"
@@ -2332,7 +2677,9 @@ func buildAvailableRegions(doc *core.ManifestDocument, clamped16KB bool) []Regio
 
 	for _, n := range doc.Nodes {
 		code := inferRegionCodeFromText(n.Region, n.Name)
-		if n.PWP5 || strings.TrimSpace(n.Hydra16) != "" {
+		if n.Emergency {
+			record(code, "backup", "личный резерв")
+		} else if n.PWP5 || strings.TrimSpace(n.Hydra16) != "" {
 			hint := "резерв · Hydra-16"
 			if clamped16KB {
 				hint = "резерв · 16КБ"
@@ -2342,6 +2689,34 @@ func buildAvailableRegions(doc *core.ManifestDocument, clamped16KB bool) []Regio
 			record(code, "limited", "ограничен")
 		}
 	}
+	return finalizeAvailableRegions(out, order, found)
+}
+
+func resolvePrivateNodesPathFor(dataDir, privPath string, sandbox, isolatedDataDir bool) string {
+	if p := strings.TrimSpace(privPath); p != "" {
+		return p
+	}
+	if sandbox && !isolatedDataDir {
+		return ""
+	}
+	if d := strings.TrimSpace(dataDir); d != "" {
+		return filepath.Join(d, "private_nodes.json")
+	}
+	if sandbox {
+		return ""
+	}
+	return core.DefaultPrivateNodesPath()
+}
+
+func applyPrivateNodesOverlayForDir(doc *core.ManifestDocument, dataDir, privPath string, sandbox, isolatedDataDir bool) *core.ManifestDocument {
+	target := resolvePrivateNodesPathFor(dataDir, privPath, sandbox, isolatedDataDir)
+	if target == "" {
+		return doc
+	}
+	return core.WithPrivateNodesOverlay(doc, target)
+}
+
+func finalizeAvailableRegions(out []RegionOptionDTO, order []string, found map[string]regAcc) []RegionOptionDTO {
 
 	hasFast := false
 	for _, code := range order {

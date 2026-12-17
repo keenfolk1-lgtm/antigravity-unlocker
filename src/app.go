@@ -15,6 +15,7 @@ import (
 	"pixeltunnel-v4/internal/core"
 	"pixeltunnel-v4/internal/diag"
 	"pixeltunnel-v4/internal/engine"
+	"pixeltunnel-v4/internal/pac"
 )
 
 // App exposes PixelTunnel v4 operations to the native UI and CLI self-tests.
@@ -28,6 +29,9 @@ type App struct {
 	reconnectProfileHook    func(ctx context.Context, profile string) error
 	diagMatrixHook          func(ctx context.Context) core.DiagMatrixReport
 	relaunchAntigravityHook func(httpPort int) (core.AntigravityRelaunchResult, error)
+	relaunchCodexHook       func(httpPort int) (core.CodexRelaunchResult, error)
+	relaunchElectronIDEHook func(ideName string, httpPort int) (string, error)
+	copyClipboardHook       func(text string) error
 }
 
 // NewApp creates an isolated App instance with its own config store and engine manager.
@@ -279,6 +283,11 @@ func (a *App) RunDiagnosticsForSymptom(symptom, customHost string) (diag.CausalR
 	if st.State != "disconnected" {
 		googleDirect, googleDirectRule = a.manager.IsHostDirectBypass("policies.google.com")
 	}
+	var wslAutoProxyPtr *bool
+	if strings.TrimSpace(st.WSLNetworkingMode) != "" {
+		v := st.WSLAutoProxy
+		wslAutoProxyPtr = &v
+	}
 	rep := diag.RunSymptomProbes(a.workCtx(), symptom, resolvedHost, diag.ProbeInputs{
 		Symptom:                   symptom,
 		CustomHost:                resolvedHost,
@@ -309,6 +318,10 @@ func (a *App) RunDiagnosticsForSymptom(symptom, customHost string) (diag.CausalR
 		BypassHosts:               a.manager.BypassHosts(),
 		GoogleTermsDirectBypassed: googleDirect,
 		GoogleTermsDirectRule:     googleDirectRule,
+		WSLBridgeEnabled:          cfg.EnableWSLBridge,
+		WSLBridgeIP:               st.WSLBridgeIP,
+		WSLNetworkingMode:         st.WSLNetworkingMode,
+		WSLAutoProxy:              wslAutoProxyPtr,
 	})
 	return rep, nil
 }
@@ -322,12 +335,89 @@ func (a *App) TestSite(target string) (diag.SiteTestResult, error) {
 // DiscoverSiteDeps inspects a site and resolves companion API/Auth/CDN hosts for 1-click addition.
 func (a *App) DiscoverSiteDeps(target string) (diag.SiteDepsResult, error) {
 	cfg := a.store.Snapshot()
+	bypassHosts := a.manager.BypassHosts()
+	if evalRes, handled, err := a.manager.EvaluateSite(a.workCtx(), target); handled && err == nil && evalRes.OK {
+		return siteDepsFromEvaluateSite(evalRes, cfg.CustomDomains, bypassHosts), nil
+	}
 	st := a.manager.Status()
 	proxyPort := 0
 	if st.State != "disconnected" {
 		proxyPort, _ = a.manager.ActualPorts()
 	}
-	return diag.DiscoverSiteDeps(a.workCtx(), target, cfg.CustomDomains, a.manager.BypassHosts(), proxyPort)
+	return diag.DiscoverSiteDeps(a.workCtx(), target, cfg.CustomDomains, bypassHosts, proxyPort)
+}
+
+func siteDepsFromEvaluateSite(ev core.TestSiteResponse, customDomains, bypassHosts []string) diag.SiteDepsResult {
+	alreadyProxy := strings.EqualFold(strings.TrimSpace(ev.PACRoute), "PROXY")
+	lat := ev.TunnelMs
+	if alreadyProxy && ev.ProxyMs > 0 {
+		lat = ev.ProxyMs
+	} else if lat <= 0 && ev.DirectMs > 0 {
+		lat = ev.DirectMs
+	}
+	status := "ok"
+	switch ev.VerdictCode {
+	case "DNS_POISONED", "DIRECT_BLOCKED", "GEO_403_NODE", "TUNNEL_STALLED", "SITE_UNREACHABLE_BOTH":
+		status = "blocked"
+	case "ENGINE_STOPPED":
+		status = "error"
+	}
+
+	existingSet := make(map[string]struct{}, len(customDomains))
+	for _, d := range customDomains {
+		existingSet[strings.ToLower(strings.TrimSpace(d))] = struct{}{}
+	}
+	companions := make([]string, 0, len(ev.Deps))
+	allToAdd := make([]string, 0, len(ev.Deps)+1)
+	if !alreadyProxy && !ev.GeoBlockedOnNode && ev.Domain != "" {
+		allToAdd = append(allToAdd, ev.Domain)
+	}
+	seen := make(map[string]struct{}, len(ev.Deps))
+	for _, dep := range ev.Deps {
+		norm, err := config.NormalizeDomain(dep)
+		if err != nil || norm == ev.Domain {
+			continue
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		companions = append(companions, norm)
+		if !ev.GeoBlockedOnNode {
+			if _, exists := existingSet[norm]; !exists && pac.MatchHostRoute(norm, customDomains, bypassHosts) != "PROXY" {
+				allToAdd = append(allToAdd, norm)
+			}
+		}
+		if len(companions) >= 8 {
+			break
+		}
+	}
+
+	return diag.SiteDepsResult{
+		Domain:            ev.Domain,
+		PACRoute:          ev.PACRoute,
+		Status:            status,
+		LatencyMs:         lat,
+		Summary:           ev.VerdictRu,
+		AlreadyProxy:      alreadyProxy,
+		SuggestAdd:        ev.CanAddToTunnel && !ev.GeoBlockedOnNode && len(allToAdd) > 0,
+		CompanionDomains:  companions,
+		AllToAdd:          allToAdd,
+		OSDNSIPs:          ev.OSDNSIPs,
+		DohIPs:            ev.DohIPs,
+		DNSPoisoned:       ev.DNSPoisoned,
+		GeoBlockedOnNode:  ev.GeoBlockedOnNode,
+		VerdictCode:       ev.VerdictCode,
+		RecommendedAction: ev.RecommendedAction,
+	}
+}
+
+// RecentBlockedDomains returns up to limit recent SuspectedBlocked domains still routed DIRECT.
+func (a *App) RecentBlockedDomains(limit int) []core.RouteRadarEntry {
+	if a == nil || a.manager == nil {
+		return nil
+	}
+	return a.manager.RecentBlockedDomains(limit)
 }
 
 // GetLegacyMigrationPreview performs a read-only scan for v3.1.0 profile files.
@@ -551,6 +641,47 @@ func (a *App) ExecuteAdviceAction(actionID string) (string, error) {
 		return "Открыта настройка прокси в Telegram", nil
 	case act == "restart_ide":
 		return a.RelaunchAntigravity()
+	case act == "restart_codex":
+		return a.RelaunchCodex()
+	case act == "copy_cli_proxy_env":
+		httpPort, _ := a.manager.ActualPorts()
+		if httpPort <= 0 {
+			httpPort = config.DefaultHTTPProxyPort
+		}
+		cmd := diag.BuildCLIProxyEnvCommand(httpPort)
+		if a.copyClipboardHook != nil {
+			if err := a.copyClipboardHook(cmd); err != nil {
+				return "", err
+			}
+		}
+		return "Команда прокси для CLI скопирована", nil
+	case act == "copy_wsl_proxy_env":
+		st := a.manager.Status()
+		httpPort, _ := a.manager.ActualPorts()
+		if httpPort <= 0 {
+			httpPort = config.DefaultHTTPProxyPort
+		}
+		mirrored := strings.EqualFold(strings.TrimSpace(st.WSLNetworkingMode), "mirrored")
+		cmd := diag.BuildWSLProxyEnvCommand(st.WSLBridgeIP, httpPort, mirrored)
+		if a.copyClipboardHook != nil {
+			if err := a.copyClipboardHook(cmd); err != nil {
+				return "", err
+			}
+		}
+		return "Команда прокси для WSL2 скопирована", nil
+	case act == "relaunch_cursor":
+		return a.RelaunchElectronIDE("Cursor")
+	case act == "relaunch_windsurf":
+		return a.RelaunchElectronIDE("Windsurf")
+	case act == "switch_node":
+		nextCode, err := a.manager.SwitchNode(a.workCtx())
+		if err != nil {
+			return "", err
+		}
+		if nextCode != "" {
+			return "Узел переключён: " + nextCode, nil
+		}
+		return "Узел выхода обновлён", nil
 	case act == "open_hosts_dir":
 		if runtime.GOOS == "windows" && !a.manager.IsSandbox() {
 			etcDir := filepath.Join(os.Getenv("SystemRoot"), "System32", "drivers", "etc")
@@ -642,6 +773,186 @@ func (a *App) RelaunchAntigravity() (string, error) {
 	}
 	a.manager.AddLog("INFO", "Antigravity перезапущен в туннеле", detail)
 	return fmt.Sprintf("Antigravity перезапущен в туннеле :%d", httpPort), nil
+}
+
+// RelaunchCodex starts the tunnel if needed, syncs the managed proxy block in ~/.codex/.env,
+// and relaunches OpenAI Codex Desktop routed through the active local HTTP proxy port.
+func (a *App) RelaunchCodex() (string, error) {
+	if a == nil || a.manager == nil {
+		return "", fmt.Errorf("движок не инициализирован")
+	}
+	st := a.manager.Status()
+	httpPort, _ := a.manager.ActualPorts()
+	if st.State == "disconnected" || httpPort <= 0 {
+		if _, err := a.Connect(); err != nil {
+			a.manager.AddLog("WARN", "Рестарт Codex: не удалось запустить туннель", err.Error())
+			return "", fmt.Errorf("не удалось запустить туннель перед рестартом Codex: %w", err)
+		}
+		httpPort, _ = a.manager.ActualPorts()
+	}
+	if httpPort <= 0 {
+		return "", fmt.Errorf("локальный прокси не готов — повторите попытку")
+	}
+
+	relaunchFn := a.relaunchCodexHook
+	if relaunchFn == nil {
+		relaunchFn = core.RelaunchCodexInTunnel
+	}
+	res, err := relaunchFn(httpPort)
+	if err != nil {
+		a.manager.AddLog("WARN", "Рестарт Codex не удался", err.Error())
+		return "", err
+	}
+	detail := fmt.Sprintf("127.0.0.1:%d", httpPort)
+	if res.LaunchKind != "" {
+		detail += " · " + res.LaunchKind
+	}
+	a.manager.AddLog("INFO", "Codex Desktop перезапущен в туннеле", detail)
+	return fmt.Sprintf("Codex перезапущен в туннеле :%d", httpPort), nil
+}
+
+// RelaunchElectronIDE launches Cursor or Windsurf with --proxy-server and --disable-quic strictly
+// in process memory (and process env) without ever reading or mutating User/settings.json.
+func (a *App) RelaunchElectronIDE(ideName string) (string, error) {
+	if a == nil || a.manager == nil {
+		return "", fmt.Errorf("движок не инициализирован")
+	}
+	name := strings.TrimSpace(ideName)
+	if name == "" {
+		return "", fmt.Errorf("не указана IDE для запуска")
+	}
+	st := a.manager.Status()
+	httpPort, _ := a.manager.ActualPorts()
+	if st.State == "disconnected" || httpPort <= 0 {
+		if _, err := a.Connect(); err != nil {
+			a.manager.AddLog("WARN", fmt.Sprintf("Запуск %s: не удалось запустить туннель", name), err.Error())
+			return "", fmt.Errorf("не удалось запустить туннель перед запуском %s: %w", name, err)
+		}
+		httpPort, _ = a.manager.ActualPorts()
+	}
+	if httpPort <= 0 {
+		return "", fmt.Errorf("локальный прокси не готов — повторите попытку")
+	}
+	if a.relaunchElectronIDEHook != nil {
+		msg, err := a.relaunchElectronIDEHook(name, httpPort)
+		if err != nil {
+			a.manager.AddLog("WARN", fmt.Sprintf("Запуск %s с прокси не удался", name), err.Error())
+			return "", err
+		}
+		a.manager.AddLog("INFO", fmt.Sprintf("%s запущен в туннеле", name), fmt.Sprintf("127.0.0.1:%d", httpPort))
+		if msg != "" {
+			return msg, nil
+		}
+		return fmt.Sprintf("%s запущен с прокси :%d", name, httpPort), nil
+	}
+
+	proxyURL := fmt.Sprintf("http://127.0.0.1:%d", httpPort)
+	if a.manager.IsSandbox() {
+		return fmt.Sprintf("%s (sandbox): --proxy-server=%s --disable-quic", name, proxyURL), nil
+	}
+
+	exePath := discoverElectronIDEExecutable(name)
+	if exePath == "" {
+		return "", fmt.Errorf("%s не найден; запустите вручную с --proxy-server=%s --disable-quic", name, proxyURL)
+	}
+	cmd := exec.Command(exePath,
+		"--proxy-server="+proxyURL,
+		"--disable-quic",
+	)
+	cmd.Dir = filepath.Dir(exePath)
+	cmd.Env = mergeProcessProxyEnv(os.Environ(), proxyURL)
+	if err := cmd.Start(); err != nil {
+		a.manager.AddLog("WARN", fmt.Sprintf("Не удалось запустить %s", name), err.Error())
+		return "", fmt.Errorf("не удалось запустить %s: %w", name, err)
+	}
+	a.manager.AddLog("INFO", fmt.Sprintf("%s запущен в туннеле", name), fmt.Sprintf("127.0.0.1:%d (без правки settings.json)", httpPort))
+	return fmt.Sprintf("%s запущен с прокси :%d", name, httpPort), nil
+}
+
+func discoverElectronIDEExecutable(ideName string) string {
+	low := strings.ToLower(strings.TrimSpace(ideName))
+	var candidates []string
+	var pathNames []string
+	switch low {
+	case "cursor":
+		pathNames = []string{"cursor.exe", "cursor"}
+		if runtime.GOOS == "windows" {
+			if local := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); local != "" {
+				candidates = append(candidates,
+					filepath.Join(local, "Programs", "cursor", "Cursor.exe"),
+					filepath.Join(local, "Programs", "Cursor", "Cursor.exe"),
+				)
+			}
+			if pf := strings.TrimSpace(os.Getenv("ProgramFiles")); pf != "" {
+				candidates = append(candidates, filepath.Join(pf, "Cursor", "Cursor.exe"))
+			}
+		} else if runtime.GOOS == "darwin" {
+			candidates = append(candidates, "/Applications/Cursor.app/Contents/MacOS/Cursor")
+		}
+	case "windsurf":
+		pathNames = []string{"windsurf.exe", "windsurf"}
+		if runtime.GOOS == "windows" {
+			if local := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); local != "" {
+				candidates = append(candidates,
+					filepath.Join(local, "Programs", "Windsurf", "Windsurf.exe"),
+					filepath.Join(local, "Programs", "windsurf", "Windsurf.exe"),
+				)
+			}
+			if pf := strings.TrimSpace(os.Getenv("ProgramFiles")); pf != "" {
+				candidates = append(candidates, filepath.Join(pf, "Windsurf", "Windsurf.exe"))
+			}
+		} else if runtime.GOOS == "darwin" {
+			candidates = append(candidates, "/Applications/Windsurf.app/Contents/MacOS/Windsurf")
+		}
+	default:
+		return ""
+	}
+	for _, p := range candidates {
+		if p == "" {
+			continue
+		}
+		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+			return p
+		}
+	}
+	for _, name := range pathNames {
+		if p, err := exec.LookPath(name); err == nil && strings.TrimSpace(p) != "" {
+			return p
+		}
+	}
+	return ""
+}
+
+func mergeProcessProxyEnv(base []string, proxyURL string) []string {
+	overrides := map[string]string{
+		"HTTP_PROXY":  proxyURL,
+		"HTTPS_PROXY": proxyURL,
+		"NO_PROXY":    "127.0.0.1,localhost,.ru,.su,.local",
+	}
+	out := make([]string, 0, len(base)+len(overrides))
+	seen := make(map[string]struct{}, len(overrides))
+	for _, kv := range base {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			out = append(out, kv)
+			continue
+		}
+		up := strings.ToUpper(strings.TrimSpace(k))
+		if val, replace := overrides[up]; replace {
+			if _, already := seen[up]; !already {
+				out = append(out, up+"="+val)
+				seen[up] = struct{}{}
+			}
+			continue
+		}
+		out = append(out, kv)
+	}
+	for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"} {
+		if _, already := seen[k]; !already {
+			out = append(out, k+"="+overrides[k])
+		}
+	}
+	return out
 }
 
 // StartUpdate starts or retries a user-approved application update from the pending verified manifest.

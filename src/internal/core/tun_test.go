@@ -115,4 +115,63 @@ func TestSetTUNEnabledFullTUNAndRollback(t *testing.T) {
 			t.Fatalf("unexpected initial TUNStatus: %+v", st)
 		}
 	})
+
+	t.Run("Smart TUN live custom domain update classifies PROXY and flushes DNS cache", func(t *testing.T) {
+		origFlush := flushDNSCacheFn
+		flushCalls := 0
+		flushDNSCacheFn = func() bool {
+			flushCalls++
+			return true
+		}
+		t.Cleanup(func() { flushDNSCacheFn = origFlush })
+
+		cfg := DefaultEngineConfig()
+		cfg.RebuildEffectiveRules()
+		srv := NewLocalProxyServer(LocalProxyOptions{
+			Config:   cfg,
+			Headless: true,
+		})
+		srv.tunStartHook = func() error { return nil }
+		srv.tunStopHook = func() error { return nil }
+
+		if err := srv.SetTUNEnabled(true, false); err != nil {
+			t.Fatalf("SetTUNEnabled(true, false): %v", err)
+		}
+		if flushCalls != 1 {
+			t.Fatalf("expected 1 flush on Smart TUN enable, got %d", flushCalls)
+		}
+		if got := srv.matcher.Classify("custom-tun-test.example"); got.Action != "DIRECT" {
+			t.Fatalf("expected custom-tun-test.example DIRECT initially, got %+v", got)
+		}
+
+		srv.ApplyRuntimeSettingsStruct(RuntimeSettingsUpdate{
+			CustomDomains: []string{"custom-tun-test.example"},
+		})
+		if got := srv.matcher.Classify("custom-tun-test.example"); got.Action != "PROXY" || got.Rule != "custom_proxy" {
+			t.Fatalf("expected custom-tun-test.example PROXY(custom_proxy) in Smart TUN, got %+v", got)
+		}
+		if flushCalls != 2 {
+			t.Fatalf("expected DNS flush on live custom domain add in Smart TUN, got %d", flushCalls)
+		}
+
+		// Non-domain update (same custom domains, different region) should NOT spuriously flush DNS.
+		srv.ApplyRuntimeSettingsStruct(RuntimeSettingsUpdate{
+			CustomDomains:   []string{"custom-tun-test.example"},
+			PreferredRegion: "NL",
+		})
+		if flushCalls != 2 {
+			t.Fatalf("expected no extra DNS flush when domains did not change, got %d", flushCalls)
+		}
+
+		// Removing the custom domain returns it to DIRECT and flushes DNS again.
+		srv.ApplyRuntimeSettingsStruct(RuntimeSettingsUpdate{
+			CustomDomains: nil,
+		})
+		if got := srv.matcher.Classify("custom-tun-test.example"); got.Action != "DIRECT" {
+			t.Fatalf("expected custom-tun-test.example DIRECT after removal, got %+v", got)
+		}
+		if flushCalls != 3 {
+			t.Fatalf("expected DNS flush on live custom domain removal in Smart TUN, got %d", flushCalls)
+		}
+	})
 }

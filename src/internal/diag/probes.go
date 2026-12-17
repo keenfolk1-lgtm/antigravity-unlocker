@@ -50,26 +50,38 @@ type GoogleGeoResult struct {
 
 // SiteTestResult is returned for the single-site diagnostic probe.
 type SiteTestResult struct {
-	Domain       string `json:"domain"`
-	PACRoute     string `json:"pac_route"` // "PROXY" | "DIRECT"
-	Status       string `json:"status"`    // "ok" | "blocked" | "timeout" | "error"
-	LatencyMs    int64  `json:"latency_ms"`
-	Summary      string `json:"summary"`
-	SuggestAdd   bool   `json:"suggest_add"`
-	AlreadyProxy bool   `json:"already_proxy"`
+	Domain            string   `json:"domain"`
+	PACRoute          string   `json:"pac_route"` // "PROXY" | "DIRECT"
+	Status            string   `json:"status"`    // "ok" | "blocked" | "timeout" | "error"
+	LatencyMs         int64    `json:"latency_ms"`
+	Summary           string   `json:"summary"`
+	SuggestAdd        bool     `json:"suggest_add"`
+	AlreadyProxy      bool     `json:"already_proxy"`
+	OSDNSIPs          []string `json:"os_dns_ips,omitempty"`
+	DohIPs            []string `json:"doh_ips,omitempty"`
+	DNSPoisoned       bool     `json:"dns_poisoned,omitempty"`
+	GeoBlockedOnNode  bool     `json:"geo_blocked_on_node,omitempty"`
+	VerdictCode       string   `json:"verdict_code,omitempty"`
+	RecommendedAction string   `json:"recommended_action,omitempty"`
 }
 
 // SiteDepsResult combines reachability check with discovered companion auth/API/CDN domains.
 type SiteDepsResult struct {
-	Domain           string   `json:"domain"`
-	PACRoute         string   `json:"pac_route"` // "PROXY" | "DIRECT"
-	Status           string   `json:"status"`
-	LatencyMs        int64    `json:"latency_ms"`
-	Summary          string   `json:"summary"`
-	AlreadyProxy     bool     `json:"already_proxy"`
-	SuggestAdd       bool     `json:"suggest_add"`
-	CompanionDomains []string `json:"companion_domains"`
-	AllToAdd         []string `json:"all_to_add"`
+	Domain            string   `json:"domain"`
+	PACRoute          string   `json:"pac_route"` // "PROXY" | "DIRECT"
+	Status            string   `json:"status"`
+	LatencyMs         int64    `json:"latency_ms"`
+	Summary           string   `json:"summary"`
+	AlreadyProxy      bool     `json:"already_proxy"`
+	SuggestAdd        bool     `json:"suggest_add"`
+	CompanionDomains  []string `json:"companion_domains"`
+	AllToAdd          []string `json:"all_to_add"`
+	OSDNSIPs          []string `json:"os_dns_ips,omitempty"`
+	DohIPs            []string `json:"doh_ips,omitempty"`
+	DNSPoisoned       bool     `json:"dns_poisoned,omitempty"`
+	GeoBlockedOnNode  bool     `json:"geo_blocked_on_node,omitempty"`
+	VerdictCode       string   `json:"verdict_code,omitempty"`
+	RecommendedAction string   `json:"recommended_action,omitempty"`
 }
 
 // ProbeInputs passes live engine state into non-destructive diagnostics.
@@ -106,6 +118,10 @@ type ProbeInputs struct {
 	CustomDirectDomains       []string
 	GoogleTermsDirectBypassed bool
 	GoogleTermsDirectRule     string
+	WSLBridgeEnabled          bool
+	WSLBridgeIP               string
+	WSLNetworkingMode         string
+	WSLAutoProxy              *bool
 	// TargetGOOS optionally overrides runtime.GOOS for OS-specific proxy checks in tests.
 	TargetGOOS string
 	// LiveProbeHooks optionally injects external probe checks for deterministic non-sandboxed tests.
@@ -117,10 +133,12 @@ type ProbeInputs struct {
 
 // LiveProbeHooks overrides live network/host OS checks so non-sandboxed tests stay offline and deterministic.
 type LiveProbeHooks struct {
-	ForeignTUN   func() (string, bool)
-	LocalHygiene func() (hosts []string, port17890Owner string, leakedCount int, leakedProc string, tiersCount int)
-	DirectNet    func(ctx context.Context) (internetOK bool, netLatMs int64, captive bool, skewSec int64, skewWarn bool)
-	ProxyHTTPGet func(ctx context.Context, httpProxyPort int, targetURL string, timeout time.Duration) (latencyMs int64, status int, issuer string, err error)
+	ForeignTUN    func() (string, bool)
+	LocalHygiene  func() (hosts []string, port17890Owner string, leakedCount int, leakedProc string, tiersCount int)
+	LeakedSockets func(httpPort, socksPort int) []core.SocketProcessInfo
+	WSLConfig     func() (mode string, autoProxy bool)
+	DirectNet     func(ctx context.Context) (internetOK bool, netLatMs int64, captive bool, skewSec int64, skewWarn bool)
+	ProxyHTTPGet  func(ctx context.Context, httpProxyPort int, targetURL string, timeout time.Duration) (latencyMs int64, status int, issuer string, err error)
 }
 
 var knownCompanionDeps = map[string][]string{
@@ -192,15 +210,21 @@ func DiscoverSiteDeps(ctx context.Context, rawTarget string, customDomains, bypa
 	}
 
 	return SiteDepsResult{
-		Domain:           testRes.Domain,
-		PACRoute:         testRes.PACRoute,
-		Status:           testRes.Status,
-		LatencyMs:        testRes.LatencyMs,
-		Summary:          testRes.Summary,
-		AlreadyProxy:     testRes.AlreadyProxy,
-		SuggestAdd:       len(allToAdd) > 0,
-		CompanionDomains: companions,
-		AllToAdd:         allToAdd,
+		Domain:            testRes.Domain,
+		PACRoute:          testRes.PACRoute,
+		Status:            testRes.Status,
+		LatencyMs:         testRes.LatencyMs,
+		Summary:           testRes.Summary,
+		AlreadyProxy:      testRes.AlreadyProxy,
+		SuggestAdd:        len(allToAdd) > 0 && !testRes.GeoBlockedOnNode,
+		CompanionDomains:  companions,
+		AllToAdd:          allToAdd,
+		OSDNSIPs:          testRes.OSDNSIPs,
+		DohIPs:            testRes.DohIPs,
+		DNSPoisoned:       testRes.DNSPoisoned,
+		GeoBlockedOnNode:  testRes.GeoBlockedOnNode,
+		VerdictCode:       testRes.VerdictCode,
+		RecommendedAction: testRes.RecommendedAction,
 	}, nil
 }
 
@@ -361,6 +385,8 @@ func RunSymptomProbes(ctx context.Context, symptom, customHost string, in ProbeI
 		DiagMatrixClass:     strings.ToUpper(strings.TrimSpace(in.DiagMatrixClass)),
 		DPIStrategy:         in.DPIStrategy,
 		AIPulseDegraded:     in.AIPulseDegraded,
+		WSLBridgeEnabled:    in.WSLBridgeEnabled,
+		WSLBridgeIP:         strings.TrimSpace(in.WSLBridgeIP),
 	}
 	siteHost := ""
 	siteInProxy := false
@@ -377,6 +403,18 @@ func RunSymptomProbes(ctx context.Context, symptom, customHost string, in ProbeI
 	targetOS := strings.TrimSpace(in.TargetGOOS)
 	if targetOS == "" {
 		targetOS = runtime.GOOS
+	}
+	if strings.TrimSpace(in.WSLNetworkingMode) != "" {
+		sig.WSLNetworkingMode = strings.ToLower(strings.TrimSpace(in.WSLNetworkingMode))
+		if in.WSLAutoProxy != nil {
+			sig.WSLAutoProxy = *in.WSLAutoProxy
+		} else {
+			sig.WSLAutoProxy = true
+		}
+	} else if in.LiveProbeHooks != nil && in.LiveProbeHooks.WSLConfig != nil {
+		sig.WSLNetworkingMode, sig.WSLAutoProxy = in.LiveProbeHooks.WSLConfig()
+	} else if !offline && strings.EqualFold(targetOS, "windows") {
+		sig.WSLNetworkingMode, sig.WSLAutoProxy = core.ReadWSLConfigNetworkingMode()
 	}
 	if !offline {
 		sig.PACMismatch, sig.ManualProxyConflict, sig.AGEnvMissing = evaluateOSProxySignals(targetOS, in)
@@ -516,6 +554,13 @@ func RunSymptomProbes(ctx context.Context, symptom, customHost string, in ProbeI
 				Detail:    "HTTP 200 (sandbox)",
 			})
 		}
+		if in.LiveProbeHooks != nil && in.LiveProbeHooks.LeakedSockets != nil && in.EngineState != "disconnected" && in.HTTPProxyPort > 0 && !strings.EqualFold(in.Mode, "tun") {
+			leakedCount, leakedProc, leakedPath, leakedApps := summarizeLeakedAISockets(in.LiveProbeHooks.LeakedSockets(in.HTTPProxyPort, in.SOCKSPort))
+			sig.IDELeakedCount = leakedCount
+			sig.IDELeakedProc = leakedProc
+			sig.IDELeakedProcPath = leakedPath
+			sig.LeakedAIApps = leakedApps
+		}
 		if wantGoogleGeo && in.GoogleGeoProbeFn != nil {
 			wg.Add(1)
 			go func() {
@@ -530,12 +575,13 @@ func RunSymptomProbes(ctx context.Context, symptom, customHost string, in ProbeI
 			}()
 		}
 	} else {
-		// 3a. Local Windows hygiene checks (hosts, :17890 owner, IDE leaked sockets, IDE 64KB log counter)
+		// 3a. Local Windows hygiene checks (hosts, :17890 owner, IDE/CLI leaked sockets, IDE 64KB log counter)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			var hostsHits []string
-			var owner17890, leakedProc string
+			var owner17890, leakedProc, leakedPath string
+			var leakedApps []string
 			var leakedCount, tiersCount int
 			if in.LiveProbeHooks != nil && in.LiveProbeHooks.LocalHygiene != nil {
 				hostsHits, owner17890, leakedCount, leakedProc, tiersCount = in.LiveProbeHooks.LocalHygiene()
@@ -543,17 +589,13 @@ func RunSymptomProbes(ctx context.Context, symptom, customHost string, in ProbeI
 				hostsHits = core.InspectSystemHostsFile()
 				_, owner17890 = core.FindTCPPortOwner(17890)
 				if in.EngineState != "disconnected" && in.HTTPProxyPort > 0 && !strings.EqualFold(in.Mode, "tun") {
-					leaked := core.FindStrictIDELeakedSockets(in.HTTPProxyPort, in.SOCKSPort)
-					for _, l := range leaked {
-						p := strings.TrimSpace(l.Process)
-						if !core.IsAIProcessName(p) {
-							continue
-						}
-						leakedCount++
-						if leakedProc == "" {
-							leakedProc = p
-						}
+					var leaked []core.SocketProcessInfo
+					if in.LiveProbeHooks != nil && in.LiveProbeHooks.LeakedSockets != nil {
+						leaked = in.LiveProbeHooks.LeakedSockets(in.HTTPProxyPort, in.SOCKSPort)
+					} else {
+						leaked = core.FindPassiveAILeakedSockets(in.HTTPProxyPort, in.SOCKSPort)
 					}
+					leakedCount, leakedProc, leakedPath, leakedApps = summarizeLeakedAISockets(leaked)
 				}
 				if sym == "full" || sym == "antigravity" || sym == "ai" {
 					tiersCount = scanAntigravityLogsForIneligibleTiers()
@@ -564,6 +606,8 @@ func RunSymptomProbes(ctx context.Context, symptom, customHost string, in ProbeI
 			sig.Port17890Owner = owner17890
 			sig.IDELeakedCount = leakedCount
 			sig.IDELeakedProc = leakedProc
+			sig.IDELeakedProcPath = leakedPath
+			sig.LeakedAIApps = leakedApps
 			if tiersCount > 0 {
 				sig.IneligibleTiers = tiersCount
 			}
@@ -1304,7 +1348,65 @@ func countIneligibleTiersInLogTail(path string, maxTail int64) int {
 	return cnt
 }
 
-// TestSite checks Smart PAC routing and reachability (paired Direct vs Via-Proxy when proxyPort is given) for a domain.
+var (
+	diagDoHOnce     sync.Once
+	diagDoHInstance *core.DohResolver
+)
+
+func diagDoHResolver() *core.DohResolver {
+	diagDoHOnce.Do(func() {
+		diagDoHInstance = core.NewDohResolver(nil, nil)
+	})
+	return diagDoHInstance
+}
+
+func summarizeLeakedAISockets(leaked []core.SocketProcessInfo) (count int, primaryProc, primaryPath string, appKinds []string) {
+	seen := make(map[string]struct{}, 4)
+	for _, l := range leaked {
+		p := strings.TrimSpace(l.Process)
+		if !core.IsAIProcessName(p) {
+			continue
+		}
+		count++
+		if primaryProc == "" {
+			primaryProc = p
+			primaryPath = strings.TrimSpace(l.ProcessPath)
+		}
+		if kind := classifyLeakedAIKind(p, l.ProcessPath); kind != "" {
+			if _, dup := seen[kind]; !dup {
+				seen[kind] = struct{}{}
+				appKinds = append(appKinds, kind)
+			}
+		}
+	}
+	return count, primaryProc, primaryPath, appKinds
+}
+
+func ipStringsFromSlice(ips []net.IP, maxCount int) []string {
+	if len(ips) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(ips))
+	seen := make(map[string]struct{}, len(ips))
+	for _, ip := range ips {
+		if ip == nil {
+			continue
+		}
+		s := ip.String()
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+		if maxCount > 0 && len(out) >= maxCount {
+			break
+		}
+	}
+	return out
+}
+
+// TestSite checks Smart PAC routing and executes 3 honest checks (OS DNS vs DoH,
+// Direct via OS-resolved IP vs Tunnel, and 403/451/CF Challenge geo-block detection).
 func TestSite(ctx context.Context, rawTarget string, customDomains, bypassHosts []string, proxyPorts ...int) (SiteTestResult, error) {
 	dom, err := config.NormalizeDomain(rawTarget)
 	if err != nil {
@@ -1322,6 +1424,11 @@ func TestSite(ctx context.Context, rawTarget string, customDomains, bypassHosts 
 		res.LatencyMs = 18
 		res.Summary = "Sandbox probe: маршрут Smart PAC определён корректно."
 		res.SuggestAdd = !res.AlreadyProxy
+		if res.AlreadyProxy {
+			res.VerdictCode = "TUNNEL_OK"
+		} else {
+			res.VerdictCode = "DIRECT_OK"
+		}
 		return res, nil
 	}
 
@@ -1330,13 +1437,109 @@ func TestSite(ctx context.Context, rawTarget string, customDomains, bypassHosts 
 		httpProxyPort = proxyPorts[0]
 	}
 
-	ms, pErr := tcpTLSProbe(ctx, net.JoinHostPort(dom, "443"), dom, 4*time.Second)
+	// 1. OS DNS vs DoH lookup in parallel
+	var (
+		osIPs  []net.IP
+		osErr  error
+		dohIPs []net.IP
+		dnsWG  sync.WaitGroup
+	)
+	dnsWG.Add(2)
+	go func() {
+		defer dnsWG.Done()
+		dCtx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+		defer cancel()
+		addrs, err := net.DefaultResolver.LookupIPAddr(dCtx, dom)
+		osErr = err
+		if err == nil {
+			for _, a := range addrs {
+				if a.IP != nil {
+					osIPs = append(osIPs, a.IP)
+				}
+			}
+		}
+	}()
+	go func() {
+		defer dnsWG.Done()
+		dCtx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+		defer cancel()
+		if ips, err := diagDoHResolver().LookupHost(dCtx, dom); err == nil {
+			dohIPs = ips
+		}
+	}()
+	dnsWG.Wait()
+
+	res.OSDNSIPs = ipStringsFromSlice(osIPs, 6)
+	res.DohIPs = ipStringsFromSlice(dohIPs, 6)
+
+	// 2. Direct TLS probe strictly via OS-resolved IP (NOT DoH)
+	var ms int64
+	var pErr error
+	if osErr != nil || len(osIPs) == 0 {
+		if osErr != nil {
+			pErr = fmt.Errorf("OS DNS: %w", osErr)
+		} else {
+			pErr = fmt.Errorf("OS DNS returned no addresses")
+		}
+	} else {
+		var dialIP net.IP
+		for _, ip := range osIPs {
+			if ip == nil {
+				continue
+			}
+			if ip.IsLoopback() || ip.IsUnspecified() {
+				pErr = fmt.Errorf("OS DNS sinkhole IP %s", ip.String())
+				break
+			}
+			if dialIP == nil {
+				dialIP = ip
+			}
+		}
+		if pErr == nil && dialIP != nil {
+			ms, pErr = tcpTLSProbe(ctx, net.JoinHostPort(dialIP.String(), "443"), dom, 4*time.Second)
+		}
+	}
 	res.LatencyMs = ms
+
+	dnsPoisoned, poisonReason := core.DetectDNSPoisoning(dom, osIPs, osErr, dohIPs, false, pErr != nil)
+	res.DNSPoisoned = dnsPoisoned
+
+	// 3. Optional Via-Proxy HTTP check for 403/451/CF Challenge geo-block detection
+	var proxyStatus int
+	var proxyMs int64
+	var proxyGeoBlocked bool
+	var proxyGeoReason string
+	var proxyErr error
+	if httpProxyPort > 0 {
+		proxyMs, proxyStatus, proxyGeoBlocked, proxyGeoReason, proxyErr = httpGetViaProxySiteCheck(ctx, httpProxyPort, "https://"+dom+"/", 4500*time.Millisecond)
+		if proxyGeoBlocked {
+			res.GeoBlockedOnNode = true
+			res.Status = "blocked"
+			res.LatencyMs = proxyMs
+			res.VerdictCode = "GEO_403_NODE"
+			res.RecommendedAction = "switch_node"
+			res.SuggestAdd = false
+			res.Summary = fmt.Sprintf("403 Гео / CF-блок на текущем узле (%s) — смените узел выхода.", proxyGeoReason)
+			return res, nil
+		}
+	}
+
+	if dnsPoisoned && !res.AlreadyProxy {
+		res.Status = "blocked"
+		res.VerdictCode = "DNS_POISONED"
+		res.RecommendedAction = "add_domain"
+		res.SuggestAdd = true
+		res.Summary = fmt.Sprintf("DNS-подмена у провайдера (%s) — добавьте сайт в обход.", poisonReason)
+		return res, nil
+	}
+
 	if pErr == nil {
 		res.Status = "ok"
 		if res.AlreadyProxy {
+			res.VerdictCode = "TUNNEL_OK"
 			res.Summary = fmt.Sprintf("Домен уже в обходе (Smart PAC -> PROXY). Прямой отклик: %d мс.", ms)
 		} else {
+			res.VerdictCode = "DIRECT_OK"
 			res.Summary = fmt.Sprintf("Открывается напрямую (%d мс), маршрут сейчас DIRECT.", ms)
 		}
 		return res, nil
@@ -1344,18 +1547,53 @@ func TestSite(ctx context.Context, rawTarget string, customDomains, bypassHosts 
 
 	if ne, ok := pErr.(net.Error); ok && ne.Timeout() {
 		res.Status = "timeout"
-		res.Summary = "Таймаут прямого TLS-соединения (возможна блокировка провайдера)."
+		res.Summary = "Таймаут прямого TLS-соединения (возможна блокировка ТСПУ)."
 	} else {
 		res.Status = "blocked"
 		res.Summary = fmt.Sprintf("Прямой TLS не прошёл: %v", pErr)
 	}
-	if httpProxyPort > 0 && !res.AlreadyProxy {
-		if pMs, status, pGErr := HTTPGetViaProxy(ctx, httpProxyPort, "https://"+dom+"/", 4500*time.Millisecond); pGErr == nil && status > 0 && status < 500 && status != 403 {
-			res.Summary = fmt.Sprintf("Прямой TLS не прошёл, но через туннель открывается (%d мс, HTTP %d) — добавьте в обход!", pMs, status)
-		}
+	res.VerdictCode = "DIRECT_BLOCKED"
+	if httpProxyPort > 0 && !res.AlreadyProxy && proxyErr == nil && proxyStatus > 0 && proxyStatus < 500 && !proxyGeoBlocked {
+		res.Summary = fmt.Sprintf("Блок ТСПУ напрямую, но через туннель открывается (%d мс, HTTP %d) — добавьте в обход!", proxyMs, proxyStatus)
 	}
-	res.SuggestAdd = !res.AlreadyProxy
+	if !res.AlreadyProxy {
+		res.SuggestAdd = true
+		res.RecommendedAction = "add_domain"
+	}
 	return res, nil
+}
+
+func httpGetViaProxySiteCheck(ctx context.Context, httpProxyPort int, targetURL string, timeout time.Duration) (latencyMs int64, status int, geoBlocked bool, geoReason string, err error) {
+	pCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	pu, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", httpProxyPort))
+	if err != nil {
+		return 0, 0, false, "", err
+	}
+	tr := &http.Transport{
+		Proxy:             http.ProxyURL(pu),
+		DisableKeepAlives: true,
+	}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{
+		Transport: tr,
+		Timeout:   timeout,
+	}
+	start := time.Now()
+	req, err := http.NewRequestWithContext(pCtx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return time.Since(start).Milliseconds(), 0, false, "", err
+	}
+	req.Header.Set("User-Agent", googleTermsChromeUA)
+	resp, err := client.Do(req)
+	elapsed := time.Since(start).Milliseconds()
+	if err != nil {
+		return elapsed, 0, false, "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	geoBlocked, geoReason = core.DetectSiteGeoOrChallenge(resp.StatusCode, resp.Header, body)
+	return elapsed, resp.StatusCode, geoBlocked, geoReason, nil
 }
 
 // HTTPGetViaProxy executes a real bounded HTTPS GET through the local HTTP proxy port and returns latency & status.

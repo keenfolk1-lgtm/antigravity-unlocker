@@ -125,12 +125,12 @@ Usage:
   pixeltunnel <command> [flags]
 
 Commands:
-  start      Start local tunnel, Smart PAC, and loopback status API
+  start      Start local tunnel, Smart PAC (HTTP/PAC :17900, SOCKS5h :17898), and loopback status API
   stop       Stop running daemon and roll back OS proxy settings
   status     Show live tunnel status [--json]
   doctor     Run Diagnostics 3.0 checks [--json] [--symptom full|antigravity|site|ai|tun|telegram] [--host domain]
   env        Print shell proxy exports [--ps]
-  activate   Inspect/note legacy PRO key or pixeltunnel:// URI
+  activate   Legacy no-op alias (all AI & Dev servers are free out of the box)
   version    Show version and platform
   help       Show this help
 `, core.AppVersion, runtime.GOOS, runtime.GOARCH)
@@ -469,6 +469,7 @@ func runCLIDoctor(args []string, stdout, stderr io.Writer) int {
 				CustomDomains:       cfg.CustomDomains,
 				BypassHosts:         app.manager.BypassHosts(),
 				CustomDirectDomains: st.CustomDirectDomains,
+				WSLBridgeEnabled:    cfg.EnableWSLBridge,
 			}
 			rep = diag.RunSymptomProbes(context.Background(), *symptom, *hostFlag, in)
 		} else {
@@ -566,15 +567,9 @@ func runCLIActivate(args []string, stdout io.Writer) int {
 		raw = extractActivationInput(args[0])
 	}
 	if raw == "" {
-		_, _ = fmt.Fprintf(stdout, "PixelTunnel %s: key not required (all AI & Dev servers are free out of the box).\n", core.AppVersion)
+		_, _ = fmt.Fprintf(stdout, "PixelTunnel %s: free mode active — key not required (all AI & Dev servers are free out of the box).\n", core.AppVersion)
 		return 0
 	}
-	pk, err := core.ParseKeyInput(raw)
-	if err == nil && pk != nil {
-		_, _ = fmt.Fprintf(stdout, "PixelTunnel %s: key recognized (%s, host=%s); all AI & Dev servers work free out of the box.\n",
-			core.AppVersion, pk.Format, pk.Host)
-		return 0
-	}
-	_, _ = fmt.Fprintf(stdout, "PixelTunnel %s: free mode active (key %q noted; no PRO key required).\n", core.AppVersion, raw)
+	_, _ = fmt.Fprintf(stdout, "PixelTunnel %s: free mode active (legacy activate command is a no-op; no key required).\n", core.AppVersion)
 	return 0
 }

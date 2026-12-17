@@ -46,6 +46,12 @@ type stubBackend struct {
 	relaunchIDEMsg      string
 	relaunchIDEErr      error
 	relaunchIDEBlock    chan struct{}
+	relaunchCodexCalls  int
+	relaunchCodexMsg    string
+	relaunchCodexErr    error
+	relaunchCodexBlock  chan struct{}
+	blockedDomains      []core.RouteRadarEntry
+	lastAdviceAction    string
 }
 
 func (s *stubBackend) GetStatus() engine.StatusDTO {
@@ -105,6 +111,9 @@ func (s *stubBackend) UpdateSettings(p config.SettingsPatch) (config.PublicConfi
 	if p.AlwaysTray != nil {
 		s.cfg.AlwaysTray = *p.AlwaysTray
 	}
+	if p.EnableWSLBridge != nil {
+		s.cfg.EnableWSLBridge = *p.EnableWSLBridge
+	}
 	return s.cfg, nil
 }
 func (s *stubBackend) OpenTelegramProxy() error {
@@ -143,6 +152,7 @@ func (s *stubBackend) ExecuteAdviceAction(actionID string) (string, error) {
 	doPanic := s.advicePanic
 	aErr := s.adviceErr
 	s.adviceCalls++
+	s.lastAdviceAction = actionID
 	s.mu.Unlock()
 	if blk != nil {
 		<-blk
@@ -226,6 +236,20 @@ func (s *stubBackend) DiscoverSiteDeps(target string) (diag.SiteDepsResult, erro
 		AllToAdd:         []string{target, "api." + target},
 	}, nil
 }
+func (s *stubBackend) RecentBlockedDomains(limit int) []core.RouteRadarEntry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.blockedDomains) == 0 {
+		return nil
+	}
+	n := len(s.blockedDomains)
+	if limit > 0 && n > limit {
+		n = limit
+	}
+	out := make([]core.RouteRadarEntry, n)
+	copy(out, s.blockedDomains[:n])
+	return out
+}
 func (s *stubBackend) RelaunchAntigravity() (string, error) {
 	s.mu.Lock()
 	blk := s.relaunchIDEBlock
@@ -243,6 +267,24 @@ func (s *stubBackend) RelaunchAntigravity() (string, error) {
 		return s.relaunchIDEMsg, nil
 	}
 	return "Antigravity перезапущен в туннеле :17890", nil
+}
+func (s *stubBackend) RelaunchCodex() (string, error) {
+	s.mu.Lock()
+	blk := s.relaunchCodexBlock
+	s.mu.Unlock()
+	if blk != nil {
+		<-blk
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.relaunchCodexCalls++
+	if s.relaunchCodexErr != nil {
+		return "", s.relaunchCodexErr
+	}
+	if s.relaunchCodexMsg != "" {
+		return s.relaunchCodexMsg, nil
+	}
+	return "Codex перезапущен в туннеле :17890", nil
 }
 func (s *stubBackend) StartUpdate() error {
 	s.mu.Lock()
@@ -264,6 +306,7 @@ type stubHooks struct {
 	mu                sync.Mutex
 	editVal           string
 	copied            string
+	openedURL         string
 	savedName         string
 	savedContent      string
 	editVis           bool
@@ -285,8 +328,12 @@ func (h *stubHooks) UpdateTrayTooltip(_ string) {
 	h.trayTooltipCalls++
 	h.mu.Unlock()
 }
-func (h *stubHooks) SyncTimer(_ bool)         {}
-func (h *stubHooks) OpenExternalURL(_ string) {}
+func (h *stubHooks) SyncTimer(_ bool) {}
+func (h *stubHooks) OpenExternalURL(u string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.openedURL = u
+}
 func (h *stubHooks) CopyToClipboard(text string) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -1222,7 +1269,22 @@ func TestDPIScalingBoundsAndNoOverlapAllPanels(t *testing.T) {
 
 			// 4. Domains & Settings (both auto and ip-bypass profiles, asserting <= 448 toast clearance)
 			ctrl.SetPanel("domains")
-			checkFrame("domains", ctrl.RenderLogicalFrame(canvas, scale))
+			domItems := ctrl.RenderLogicalFrame(canvas, scale)
+			checkFrame("domains", domItems)
+			maxAllowedDomY := 448.0*scale + 0.5
+			for _, it := range domItems {
+				if it.Rect.Y+it.Rect.H > maxAllowedDomY {
+					t.Fatalf("[domains @ %.2f] text %q intrudes into toast zone (>%.1f): %+v", scale, it.Text, maxAllowedDomY, it.Rect)
+				}
+			}
+			ctrl.mu.Lock()
+			for _, h := range ctrl.hits {
+				if h.Rect.Y+h.Rect.H > 448.01 {
+					ctrl.mu.Unlock()
+					t.Fatalf("[domains @ %.2f] hit %q intrudes into toast zone (>448): %+v", scale, h.ID, h.Rect)
+				}
+			}
+			ctrl.mu.Unlock()
 
 			for _, prof := range []string{"auto", "ip-bypass"} {
 				ctrl.mu.Lock()
@@ -2283,6 +2345,65 @@ func TestRestartIDEHomeDiagBusyAndUpdateBannerDPILayout(t *testing.T) {
 		}
 	})
 
+	t.Run("Home Restart Codex click runs async with busy state and guards re-entry", func(t *testing.T) {
+		blk := make(chan struct{})
+		b := &stubBackend{
+			status: engine.StatusDTO{
+				State:      "connected",
+				SOCKS5Addr: "127.0.0.1:17898",
+			},
+			cfg:                config.PublicConfigDTO{Mode: "pac", Profile: "auto", Theme: "dark"},
+			relaunchCodexBlock: blk,
+			relaunchCodexMsg:   "Codex перезапущен в туннеле :17890",
+		}
+		ctrl := NewController(b, &stubHooks{})
+		canvas := NewCanvas(BaseWindowWidth, BaseWindowHeight)
+		texts := ctrl.RenderLogicalFrame(canvas, 1.0)
+		if !hasTextContaining(texts, "Codex") {
+			t.Fatalf("expected Home Codex button, got %v", texts)
+		}
+
+		var codexRect rectF
+		found := false
+		ctrl.mu.Lock()
+		for _, h := range ctrl.hits {
+			if h.ID == "home-restart-codex" {
+				codexRect = h.Rect
+				found = true
+				break
+			}
+		}
+		ctrl.mu.Unlock()
+		if !found {
+			t.Fatal("expected home-restart-codex hit target")
+		}
+
+		ctrl.HandleClick(codexRect.X+codexRect.W/2, codexRect.Y+codexRect.H/2)
+		busyTexts := ctrl.RenderLogicalFrame(canvas, 1.0)
+		if !hasTextContaining(busyTexts, "Запуск…") {
+			t.Fatalf("expected busy Запуск… label while Codex relaunch is in flight, got %v", busyTexts)
+		}
+
+		// Second click while busy must be ignored
+		ctrl.HandleClick(codexRect.X+codexRect.W/2, codexRect.Y+codexRect.H/2)
+		close(blk)
+		ctrl.WaitBackground()
+
+		b.mu.Lock()
+		calls := b.relaunchCodexCalls
+		b.mu.Unlock()
+		if calls != 1 {
+			t.Fatalf("expected RelaunchCodex called once with busy guard, got %d", calls)
+		}
+		ctrl.mu.Lock()
+		toast := ctrl.toast
+		tone := ctrl.toastTone
+		ctrl.mu.Unlock()
+		if toast != "Codex перезапущен в туннеле :17890" || tone != "ok" {
+			t.Fatalf("expected ok toast with backend message, got %q (%q)", toast, tone)
+		}
+	})
+
 	t.Run("Home IDE card highlights warm amber on ide_leaked incident and handles errors", func(t *testing.T) {
 		b := &stubBackend{
 			status: engine.StatusDTO{
@@ -2666,4 +2787,471 @@ func TestSmartTUNAndFullVPNControlsAndDPI(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestV44DonatePanelTributeCardAndSignedOverride(t *testing.T) {
+	if DonateURL != "https://t.me/tribute/app?startapp=dU4B" {
+		t.Fatalf("unexpected default DonateURL: %q", DonateURL)
+	}
+	if DonateCard != "2200 1537 7651 3229" {
+		t.Fatalf("unexpected default DonateCard: %q", DonateCard)
+	}
+
+	// 1. Default status (empty manifest DonateURL): Home footer shows Донат -> clicking opens "donate" panel with Tribute + Card.
+	bDef := &stubBackend{
+		status: engine.StatusDTO{State: "connected", ActiveRegion: "Нидерланды (NL)", RTTMs: 35, DonateURL: ""},
+		cfg:    config.PublicConfigDTO{Mode: "pac", StickyRegion: "NL", Theme: "dark"},
+	}
+	hDef := &stubHooks{}
+	ctrl := NewController(bDef, hDef)
+	canvas := NewCanvas(BaseWindowWidth, BaseWindowHeight)
+	homeItems := ctrl.RenderLogicalFrame(canvas, 1.0)
+	if !hasTextContaining(homeItems, "Донат →") {
+		t.Fatal("expected Donate pill visible on Home footer")
+	}
+
+	var donHit *hitAction
+	ctrl.mu.Lock()
+	for i := range ctrl.hits {
+		if ctrl.hits[i].ID == "donate" {
+			cp := ctrl.hits[i]
+			donHit = &cp
+			break
+		}
+	}
+	ctrl.mu.Unlock()
+	if donHit == nil {
+		t.Fatal("expected 'donate' hitbox on Home footer")
+	}
+	ctrl.HandleClick(donHit.Rect.X+donHit.Rect.W*0.5, donHit.Rect.Y+donHit.Rect.H*0.5)
+
+	// Verify donate panel bounds & zero overlaps across all 4 DPI scales.
+	for _, scale := range []float64{1.0, 1.25, 1.5, 2.0} {
+		cw := int(math.Round(float64(BaseWindowWidth) * scale))
+		ch := int(math.Round(float64(BaseWindowHeight) * scale))
+		c := NewCanvas(cw, ch)
+		items := ctrl.RenderLogicalFrame(c, scale)
+		if !hasTextContaining(items, "Telegram Tribute") || !hasTextContaining(items, DonateCard) {
+			t.Fatalf("[scale=%.2f] expected Tribute and card %q on donate panel", scale, DonateCard)
+		}
+		var nonMono []TextItem
+		for _, it := range items {
+			if it.Rect.X < 0 || it.Rect.Y < 0 || it.Rect.X+it.Rect.W > float64(cw)+0.5 || it.Rect.Y+it.Rect.H > float64(ch)+0.5 {
+				t.Fatalf("[scale=%.2f] donate panel text %q out of bounds: %+v", scale, it.Text, it.Rect)
+			}
+			if it.Font != fontMono {
+				nonMono = append(nonMono, it)
+			}
+		}
+		for i := 0; i < len(nonMono); i++ {
+			for j := i + 1; j < len(nonMono); j++ {
+				if rectsOverlap(nonMono[i].Rect, nonMono[j].Rect) {
+					t.Fatalf("[scale=%.2f] overlapping texts on donate panel: %q vs %q", scale, nonMono[i].Text, nonMono[j].Text)
+				}
+			}
+		}
+		ctrl.mu.Lock()
+		for _, h := range ctrl.hits {
+			if h.Rect.Y+h.Rect.H > 448.01 {
+				ctrl.mu.Unlock()
+				t.Fatalf("[scale=%.2f] donate hit %q intrudes into toast zone (>448): %+v", scale, h.ID, h.Rect)
+			}
+		}
+		ctrl.mu.Unlock()
+	}
+
+	// Clicking open opens default Tribute URL; clicking copy copies bank card number.
+	ctrl.RenderLogicalFrame(canvas, 1.0)
+	var openHit, copyHit *hitAction
+	ctrl.mu.Lock()
+	for i := range ctrl.hits {
+		if ctrl.hits[i].ID == "donate-open-url" {
+			cp := ctrl.hits[i]
+			openHit = &cp
+		}
+		if ctrl.hits[i].ID == "donate-copy-card" {
+			cp := ctrl.hits[i]
+			copyHit = &cp
+		}
+	}
+	ctrl.mu.Unlock()
+	if openHit == nil || copyHit == nil {
+		t.Fatalf("missing donate panel buttons: open=%v copy=%v", openHit != nil, copyHit != nil)
+	}
+	ctrl.HandleClick(openHit.Rect.X+openHit.Rect.W*0.5, openHit.Rect.Y+openHit.Rect.H*0.5)
+	if hDef.openedURL != DonateURL {
+		t.Fatalf("expected Tribute URL %q opened, got %q", DonateURL, hDef.openedURL)
+	}
+	ctrl.HandleClick(copyHit.Rect.X+copyHit.Rect.W*0.5, copyHit.Rect.Y+copyHit.Rect.H*0.5)
+	if hDef.copied != DonateCard {
+		t.Fatalf("expected card %q copied, got %q", DonateCard, hDef.copied)
+	}
+
+	// 2. Signed manifest DonateURL overrides default link cleanly.
+	wantOverride := "https://t.me/tribute/app?startapp=override"
+	bDef.mu.Lock()
+	bDef.status.DonateURL = wantOverride
+	bDef.mu.Unlock()
+	ctrl.Refresh()
+	ctrl.RenderLogicalFrame(canvas, 1.0)
+	ctrl.mu.Lock()
+	openHit = nil
+	for i := range ctrl.hits {
+		if ctrl.hits[i].ID == "donate-open-url" {
+			cp := ctrl.hits[i]
+			openHit = &cp
+			break
+		}
+	}
+	ctrl.mu.Unlock()
+	ctrl.HandleClick(openHit.Rect.X+openHit.Rect.W*0.5, openHit.Rect.Y+openHit.Rect.H*0.5)
+	if hDef.openedURL != wantOverride {
+		t.Fatalf("expected signed manifest override %q, got %q", wantOverride, hDef.openedURL)
+	}
+
+	// Esc returns to home.
+	ctrl.HandleEscape()
+	ctrl.mu.Lock()
+	panelAfterEsc := ctrl.activePanel
+	ctrl.mu.Unlock()
+	if panelAfterEsc != "home" {
+		t.Fatalf("expected HandleEscape to return to home, got %q", panelAfterEsc)
+	}
+}
+
+func TestV44MultiExitHomeBadgeAndDiagServiceCards(t *testing.T) {
+	// 1. Single-exit normal mode: Home must NOT show Multi-AI.
+	bSingle := &stubBackend{
+		status: engine.StatusDTO{
+			State:           "connected",
+			ActiveRegion:    "Нидерланды (NL)",
+			ActiveTransport: "PWP-5/phantom-tls",
+			RTTMs:           38,
+			MultiExitActive: false,
+		},
+		cfg: config.PublicConfigDTO{Mode: "pac", StickyRegion: "NL", Theme: "dark"},
+	}
+	ctrlSingle := NewController(bSingle, &stubHooks{})
+	canvas := NewCanvas(BaseWindowWidth, BaseWindowHeight)
+	singleItems := ctrlSingle.RenderLogicalFrame(canvas, 1.0)
+	if hasTextContaining(singleItems, "Multi-AI") {
+		t.Fatal("single-exit mode must render normal region badge, not Multi-AI")
+	}
+	if !hasTextContaining(singleItems, "NL · Phantom-TLS") || !hasTextContaining(singleItems, "Нидерланды") {
+		t.Fatal("single-exit mode must keep NL · Phantom-TLS and Нидерланды")
+	}
+
+	// 2. MultiExitActive == true: Home shows Multi-AI (NL · AT) and Diag shows per-provider exits.
+	bMulti := &stubBackend{
+		status: engine.StatusDTO{
+			State:           "connected",
+			ActiveRegion:    "Нидерланды (NL)",
+			ActiveTransport: "PWP-5/phantom-tls",
+			RTTMs:           38,
+			MultiExitActive: true,
+			ProviderRoutes: map[string]core.ProviderRouteSnapshot{
+				"default": {Region: "NL", Node: "nl-edge", Carrier: "phantom-tls", Status: "ok", RTTMs: 38},
+				"gemini":  {Region: "NL", Node: "nl-edge", Carrier: "phantom-tls", Status: "ok", RTTMs: 38},
+				"claude":  {Region: "AT", Node: "at-edge", Carrier: "phantom-tls", Status: "ok", RTTMs: 44},
+			},
+		},
+		cfg: config.PublicConfigDTO{Mode: "pac", StickyRegion: "auto", Theme: "dark"},
+		report: diag.CausalReport{
+			RootCauseID: "OK_HEALTHY",
+			Severity:    "ok",
+			Headline:    "Всё работает",
+			Services: []diag.ServiceCheck{
+				{Name: "Antigravity IDE", OK: true, LatencyMs: 40, Detail: "HTTP 200"},
+				{Name: "Gemini API", OK: true, LatencyMs: 38, Detail: "HTTP 200"},
+				{Name: "Claude API", OK: true, LatencyMs: 44, Detail: "HTTP 200"},
+				{Name: "Telegram", OK: true, LatencyMs: 39, Detail: "SOCKS5 OK"},
+			},
+		},
+	}
+	ctrlMulti := NewController(bMulti, &stubHooks{})
+	ctrlMulti.diagReport = &bMulti.report
+	for _, scale := range []float64{1.0, 1.25, 1.5, 2.0} {
+		cw := int(math.Round(float64(BaseWindowWidth) * scale))
+		ch := int(math.Round(float64(BaseWindowHeight) * scale))
+		c := NewCanvas(cw, ch)
+		ctrlMulti.SetPanel("home")
+		hItems := ctrlMulti.RenderLogicalFrame(c, scale)
+		if !hasTextContaining(hItems, "Multi-AI (NL · AT)") {
+			t.Fatalf("[scale=%.2f] expected Multi-AI (NL · AT) on Home when MultiExitActive=true", scale)
+		}
+		ctrlMulti.SetPanel("diag")
+		dItems := ctrlMulti.RenderLogicalFrame(c, scale)
+		if !hasTextContaining(dItems, "AT · Phantom-TLS") || !hasTextContaining(dItems, "NL · Phantom-TLS") {
+			t.Fatalf("[scale=%.2f] expected per-provider exits in Diag service cards", scale)
+		}
+		var nonMono []TextItem
+		for _, it := range dItems {
+			if it.Rect.Y+it.Rect.H > 448.0*scale+0.5 {
+				t.Fatalf("[diag @ %.2f] text %q intrudes into toast zone: %+v", scale, it.Text, it.Rect)
+			}
+			if it.Font != fontMono {
+				nonMono = append(nonMono, it)
+			}
+		}
+		for i := 0; i < len(nonMono); i++ {
+			for j := i + 1; j < len(nonMono); j++ {
+				if rectsOverlap(nonMono[i].Rect, nonMono[j].Rect) {
+					t.Fatalf("[diag @ %.2f] overlapping texts: %q vs %q", scale, nonMono[i].Text, nonMono[j].Text)
+				}
+			}
+		}
+	}
+}
+
+func TestV44DomainsSmartVerdictsRouteRadarAndToastClearance(t *testing.T) {
+	b := &stubBackend{
+		status: engine.StatusDTO{State: "connected", ActiveRegion: "NL"},
+		cfg:    config.PublicConfigDTO{Mode: "pac", Theme: "dark"},
+		doms: config.DomainsDTO{
+			CustomDomains: []string{"cursor.com", "claude.ai", "perplexity.ai", "openai.com", "x.ai"},
+			BuiltinCount:  50,
+			DirectCount:   12,
+		},
+		blockedDomains: []core.RouteRadarEntry{
+			{Domain: "blocked1.example", SuspectedBlocked: true, Action: "DIRECT"},
+			{Domain: "blocked2.example", SuspectedBlocked: true, Action: "DIRECT"},
+			{Domain: "blocked3.example", SuspectedBlocked: true, Action: "DIRECT"},
+		},
+	}
+	hooks := &stubHooks{}
+	ctrl := NewController(b, hooks)
+	ctrl.SetPanel("domains")
+	ctrl.WaitBackground()
+
+	// 1. siteDeps == nil renders up to 3 RouteRadar SuspectedBlocked domains with 1-click "+ В обход" & <= 448 clearance.
+	for _, scale := range []float64{1.0, 1.25, 1.5, 2.0} {
+		cw := int(math.Round(float64(BaseWindowWidth) * scale))
+		ch := int(math.Round(float64(BaseWindowHeight) * scale))
+		c := NewCanvas(cw, ch)
+		items := ctrl.RenderLogicalFrame(c, scale)
+		if !hasTextContaining(items, "RouteRadar") || !hasTextContaining(items, "blocked1.example") || !hasTextContaining(items, "blocked3.example") {
+			t.Fatalf("[scale=%.2f] expected RouteRadar blocked list in Domains right column", scale)
+		}
+		var nonMono []TextItem
+		for _, it := range items {
+			if it.Rect.Y+it.Rect.H > 448.0*scale+0.5 {
+				t.Fatalf("[domains radar @ %.2f] text %q intrudes into toast zone (>448): %+v", scale, it.Text, it.Rect)
+			}
+			if it.Font != fontMono {
+				nonMono = append(nonMono, it)
+			}
+		}
+		for i := 0; i < len(nonMono); i++ {
+			for j := i + 1; j < len(nonMono); j++ {
+				if rectsOverlap(nonMono[i].Rect, nonMono[j].Rect) {
+					t.Fatalf("[domains radar @ %.2f] overlapping texts: %q vs %q", scale, nonMono[i].Text, nonMono[j].Text)
+				}
+			}
+		}
+	}
+
+	// Click 1-click "+ В обход" for blocked1.example
+	var radarHit *hitAction
+	ctrl.mu.Lock()
+	for i := range ctrl.hits {
+		if ctrl.hits[i].ID == "dom-radar-blocked1.example" {
+			cp := ctrl.hits[i]
+			radarHit = &cp
+			break
+		}
+	}
+	ctrl.mu.Unlock()
+	if radarHit == nil {
+		t.Fatal("expected 1-click hit dom-radar-blocked1.example")
+	}
+	ctrl.HandleClick(radarHit.Rect.X+2, radarHit.Rect.Y+2)
+	ctrl.WaitBackground()
+	foundAdded := false
+	for _, d := range b.GetDomains().CustomDomains {
+		if d == "blocked1.example" {
+			foundAdded = true
+			break
+		}
+	}
+	if !foundAdded {
+		t.Fatalf("expected blocked1.example added via 1-click radar button, got %v", b.GetDomains().CustomDomains)
+	}
+
+	// 2. Smart verdicts: DNS_POISONED, DIRECT_BLOCKED, GEO_403_NODE (switch_node button).
+	cases := []struct {
+		name      string
+		deps      diag.SiteDepsResult
+		wantBadge string
+		wantHit   string
+	}{
+		{
+			name: "dns_poisoned",
+			deps: diag.SiteDepsResult{
+				Domain: "poisoned.test", PACRoute: "DIRECT", DNSPoisoned: true, VerdictCode: "DNS_POISONED",
+				Summary: "DNS-подмена у провайдера", AllToAdd: []string{"poisoned.test"},
+			},
+			wantBadge: "DNS-подмена",
+			wantHit:   "dom-batch",
+		},
+		{
+			name: "direct_blocked",
+			deps: diag.SiteDepsResult{
+				Domain: "tspu.test", PACRoute: "DIRECT", VerdictCode: "DIRECT_BLOCKED",
+				Summary: "Блок ТСПУ напрямую", AllToAdd: []string{"tspu.test", "api.tspu.test"},
+			},
+			wantBadge: "Блок ТСПУ",
+			wantHit:   "dom-batch",
+		},
+		{
+			name: "geo_403_switch_node",
+			deps: diag.SiteDepsResult{
+				Domain: "geo.test", PACRoute: "PROXY", GeoBlockedOnNode: true, VerdictCode: "GEO_403_NODE",
+				RecommendedAction: "switch_node", Summary: "403 Гео на узле NL",
+			},
+			wantBadge: "403 Гео на узле",
+			wantHit:   "dom-switch-node",
+		},
+	}
+	canvas := NewCanvas(BaseWindowWidth, BaseWindowHeight)
+	for _, tc := range cases {
+		cp := tc.deps
+		ctrl.mu.Lock()
+		ctrl.siteDeps = &cp
+		ctrl.mu.Unlock()
+		items := ctrl.RenderLogicalFrame(canvas, 1.0)
+		if !hasTextContaining(items, tc.wantBadge) {
+			t.Fatalf("[%s] expected badge %q in Domains panel", tc.name, tc.wantBadge)
+		}
+		var hitFound *hitAction
+		ctrl.mu.Lock()
+		for i := range ctrl.hits {
+			if ctrl.hits[i].ID == tc.wantHit {
+				hcp := ctrl.hits[i]
+				hitFound = &hcp
+				break
+			}
+		}
+		ctrl.mu.Unlock()
+		if hitFound == nil {
+			t.Fatalf("[%s] expected hit %q", tc.name, tc.wantHit)
+		}
+		if hitFound.Rect.Y+hitFound.Rect.H > 448 {
+			t.Fatalf("[%s] hit %q overlaps toast zone: %+v", tc.name, tc.wantHit, hitFound.Rect)
+		}
+		if tc.wantHit == "dom-switch-node" {
+			ctrl.HandleClick(hitFound.Rect.X+4, hitFound.Rect.Y+4)
+			ctrl.WaitBackground()
+			if b.lastAdviceAction != "switch_node" {
+				t.Fatalf("expected switch_node button to invoke ExecuteAdviceAction(switch_node), got %q", b.lastAdviceAction)
+			}
+		}
+	}
+}
+
+func TestV44SettingsWSLBridgeAndRegionLabels(t *testing.T) {
+	if got := shortRegionLabel("US"); got != "США" {
+		t.Fatalf("shortRegionLabel(US) = %q, want США", got)
+	}
+	b := &stubBackend{
+		status: engine.StatusDTO{
+			State:             "connected",
+			HTTPAddr:          "127.0.0.1:17890",
+			SOCKS5Addr:        "127.0.0.1:17891",
+			WSLBridgeIP:       "172.24.16.1",
+			WSLNetworkingMode: "nat",
+		},
+		cfg: config.PublicConfigDTO{
+			Mode:            "pac",
+			Profile:         "auto",
+			Theme:           "dark",
+			EnableWSLBridge: false,
+		},
+	}
+	hooks := &stubHooks{}
+	ctrl := NewController(b, hooks)
+	ctrl.SetPanel("settings")
+
+	checkSettingsDPI := func(label string) {
+		t.Helper()
+		ctrl.mu.Lock()
+		ctrl.toast = ""
+		ctrl.toastTone = ""
+		ctrl.mu.Unlock()
+		for _, scale := range []float64{1.0, 1.25, 1.5, 2.0} {
+			cw := int(math.Round(float64(BaseWindowWidth) * scale))
+			ch := int(math.Round(float64(BaseWindowHeight) * scale))
+			c := NewCanvas(cw, ch)
+			items := ctrl.RenderLogicalFrame(c, scale)
+			var nonMono []TextItem
+			for _, it := range items {
+				if it.Rect.Y+it.Rect.H > 448.0*scale+0.5 {
+					t.Fatalf("[%s @ %.2f] text %q intrudes into toast zone (>448): %+v", label, scale, it.Text, it.Rect)
+				}
+				if it.Font != fontMono {
+					nonMono = append(nonMono, it)
+				}
+			}
+			for i := 0; i < len(nonMono); i++ {
+				for j := i + 1; j < len(nonMono); j++ {
+					if rectsOverlap(nonMono[i].Rect, nonMono[j].Rect) {
+						t.Fatalf("[%s @ %.2f] overlapping texts: %q %+v vs %q %+v",
+							label, scale, nonMono[i].Text, nonMono[i].Rect, nonMono[j].Text, nonMono[j].Rect)
+					}
+				}
+			}
+			ctrl.mu.Lock()
+			for _, h := range ctrl.hits {
+				if h.Rect.Y+h.Rect.H > 448.01 {
+					ctrl.mu.Unlock()
+					t.Fatalf("[%s @ %.2f] hit %q intrudes into toast zone (>448): %+v", label, scale, h.ID, h.Rect)
+				}
+			}
+			ctrl.mu.Unlock()
+		}
+	}
+
+	// Verify Settings stays clean: no BYO-VPS card and no WSL2 toggle cluttering Settings.
+	checkSettingsDPI("settings-clean")
+	canvas := NewCanvas(BaseWindowWidth, BaseWindowHeight)
+	items := ctrl.RenderLogicalFrame(canvas, 1.0)
+	if hasTextContaining(items, "BYO-VPS") || hasTextContaining(items, "Свой сервер") {
+		t.Fatal("expected BYO-VPS card removed from Settings")
+	}
+	if hasTextContaining(items, "WSL2") || hasTextContaining(items, "vEthernet") {
+		t.Fatal("expected WSL2 toggle removed from Settings")
+	}
+}
+
+func TestV44EngineManagerDonateFilterAndOAuthCollapse(t *testing.T) {
+	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "1")
+	dir := t.TempDir()
+	core.SetStateDir(dir)
+	t.Cleanup(func() { core.SetStateDir("") })
+
+	store, err := config.NewStore(filepath.Join(dir, "config.json"))
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	if store.Snapshot().EnableWSLBridge {
+		t.Fatal("expected default EnableWSLBridge=false")
+	}
+
+	mgr := engine.NewManager(store)
+	defer func() { _, _ = mgr.Stop() }()
+
+	st := mgr.Status()
+	// Verify retired dead donate URL never leaks into StatusDTO.
+	if strings.Contains(st.DonateURL, "ai.pixelstore.space/donate") {
+		t.Fatalf("retired dead donate URL must be filtered out, got %q", st.DonateURL)
+	}
+
+	// Start/Stop OAuth window cleanly without races.
+	stOAuth := mgr.StartOAuthWindow()
+	if !stOAuth.OAuthActive || stOAuth.OAuthRemainingSec <= 0 {
+		t.Fatalf("expected active OAuth window, got %+v", stOAuth)
+	}
+	stOAuthStop := mgr.StopOAuthWindow()
+	if stOAuthStop.OAuthActive {
+		t.Fatalf("expected OAuth window stopped")
+	}
 }

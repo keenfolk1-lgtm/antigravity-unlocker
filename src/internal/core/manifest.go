@@ -50,13 +50,60 @@ type PlatformAsset struct {
 // V5TransportEntry describes a PWP-5 carrier transport endpoint (uses "endpoint", never "host",
 // so legacy v2.2.x regex node parsers ignore it cleanly).
 type V5TransportEntry struct {
-	ID       string   `json:"id"`
-	Carrier  string   `json:"carrier"`
-	Endpoint string   `json:"endpoint"`
-	SNI      string   `json:"sni,omitempty"`
-	Pub      string   `json:"pub,omitempty"`
-	Region   string   `json:"region,omitempty"`
-	Roles    []string `json:"roles,omitempty"`
+	ID          string   `json:"id"`
+	Carrier     string   `json:"carrier"`
+	Endpoint    string   `json:"endpoint"`
+	SNI         string   `json:"sni,omitempty"`
+	SNIs        []string `json:"snis,omitempty"`
+	Pub         string   `json:"pub,omitempty"`
+	Secret      string   `json:"secret,omitempty"`
+	Region      string   `json:"region,omitempty"`
+	Roles       []string `json:"roles,omitempty"`
+	Emergency   bool     `json:"emergency,omitempty"`
+	CDNHost     string   `json:"cdn_host,omitempty"`
+	CDNProvider string   `json:"cdn_provider,omitempty"`
+	SyncPath    string   `json:"sync_path,omitempty"`
+	AnycastIPs  []string `json:"anycast_ips,omitempty"`
+	Pins        []string `json:"pins,omitempty"`
+}
+
+func cloneV5TransportEntry(vt V5TransportEntry) V5TransportEntry {
+	if len(vt.SNIs) > 0 {
+		vt.SNIs = append([]string(nil), vt.SNIs...)
+	}
+	if len(vt.Roles) > 0 {
+		vt.Roles = append([]string(nil), vt.Roles...)
+	}
+	if len(vt.AnycastIPs) > 0 {
+		vt.AnycastIPs = append([]string(nil), vt.AnycastIPs...)
+	}
+	if len(vt.Pins) > 0 {
+		vt.Pins = append([]string(nil), vt.Pins...)
+	}
+	return vt
+}
+
+// DonorSNIs returns the deduplicated, ordered list of donor SNIs (primary SNI first, then fallback SNIs).
+func (vt V5TransportEntry) DonorSNIs() []string {
+	seen := make(map[string]struct{}, 1+len(vt.SNIs))
+	out := make([]string, 0, 1+len(vt.SNIs))
+	add := func(raw string) {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			return
+		}
+		k := strings.ToLower(s)
+		if _, ok := seen[k]; ok {
+			return
+		}
+		seen[k] = struct{}{}
+		out = append(out, s)
+	}
+	add(vt.SNI)
+	for _, s := range vt.SNIs {
+		add(s)
+	}
+	return out
 }
 
 // ManifestDocument mirrors PixelStore signed manifest JSON v2/v3 payload.
@@ -107,6 +154,11 @@ func (d *ManifestDocument) normalize() {
 		for i := range d.Nodes {
 			if strings.TrimSpace(d.Nodes[i].Secret) == "" {
 				d.Nodes[i].Secret = topSecret
+			}
+		}
+		for i := range d.V5Transports {
+			if strings.TrimSpace(d.V5Transports[i].Secret) == "" {
+				d.V5Transports[i].Secret = topSecret
 			}
 		}
 	}
@@ -400,10 +452,7 @@ func ApplyManifestToConfig(cfg *EngineConfig, doc *ManifestDocument) {
 	if len(doc.V5Transports) > 0 {
 		cfg.V5Transports = make([]V5TransportEntry, len(doc.V5Transports))
 		for i, vt := range doc.V5Transports {
-			cfg.V5Transports[i] = vt
-			if len(vt.Roles) > 0 {
-				cfg.V5Transports[i].Roles = append([]string(nil), vt.Roles...)
-			}
+			cfg.V5Transports[i] = cloneV5TransportEntry(vt)
 		}
 	}
 
@@ -411,7 +460,9 @@ func ApplyManifestToConfig(cfg *EngineConfig, doc *ManifestDocument) {
 	doc.Nodes = filterRetiredManifestNodes(doc.Nodes)
 
 	nodes := make([]NodeConfig, len(doc.Nodes))
-	copy(nodes, doc.Nodes)
+	for i, n := range doc.Nodes {
+		nodes[i] = cloneNodeConfig(n)
+	}
 	for i := range nodes {
 		if nodes[i].UUID == "" {
 			nodes[i].UUID = cfg.ClientUUID
@@ -428,6 +479,12 @@ func ApplyManifestToConfig(cfg *EngineConfig, doc *ManifestDocument) {
 
 	if len(nodes) > 0 {
 		chosen := nodes[0]
+		for _, n := range nodes {
+			if !n.Emergency {
+				chosen = n
+				break
+			}
+		}
 		if cfg.PreferredRegion != "" && !strings.EqualFold(cfg.PreferredRegion, "auto") {
 			for _, n := range nodes {
 				if strings.EqualFold(n.Region, cfg.PreferredRegion) || strings.EqualFold(n.Name, cfg.PreferredRegion) {
@@ -437,7 +494,7 @@ func ApplyManifestToConfig(cfg *EngineConfig, doc *ManifestDocument) {
 			}
 		} else if cfg.ActiveNode.Host != "" {
 			for _, n := range nodes {
-				if n.Host == cfg.ActiveNode.Host && n.Port == cfg.ActiveNode.Port {
+				if !n.Emergency && n.Host == cfg.ActiveNode.Host && n.Port == cfg.ActiveNode.Port {
 					chosen = n
 					break
 				}
@@ -446,9 +503,133 @@ func ApplyManifestToConfig(cfg *EngineConfig, doc *ManifestDocument) {
 		if chosen.UUID == "" {
 			chosen.UUID = cfg.ClientUUID
 		}
-		cfg.ActiveNode = chosen
+		cfg.ActiveNode = cloneNodeConfig(chosen)
 		cfg.RebuildEffectiveRules()
 	}
+}
+
+// DefaultPrivateNodesPath returns the path to the optional local private/emergency nodes overlay JSON.
+func DefaultPrivateNodesPath() string {
+	return filepath.Join(DefaultStateDir(), "private_nodes.json")
+}
+
+func cloneManifestDoc(doc *ManifestDocument) *ManifestDocument {
+	if doc == nil {
+		return nil
+	}
+	cp := *doc
+	cp.SPKISHA256 = append([]string(nil), doc.SPKISHA256...)
+	cp.CertPins = append([]string(nil), doc.CertPins...)
+	cp.EdgeSNIs = append([]string(nil), doc.EdgeSNIs...)
+	cp.DecoySNIs = append([]string(nil), doc.DecoySNIs...)
+	if len(doc.PlatformAssets) > 0 {
+		cp.PlatformAssets = make(map[string]PlatformAsset, len(doc.PlatformAssets))
+		for k, v := range doc.PlatformAssets {
+			cp.PlatformAssets[k] = v
+		}
+	}
+	if len(doc.Nodes) > 0 {
+		cp.Nodes = make([]NodeConfig, len(doc.Nodes))
+		for i, n := range doc.Nodes {
+			cp.Nodes[i] = cloneNodeConfig(n)
+		}
+	}
+	if len(doc.V5Transports) > 0 {
+		cp.V5Transports = make([]V5TransportEntry, len(doc.V5Transports))
+		for i, vt := range doc.V5Transports {
+			cp.V5Transports[i] = cloneV5TransportEntry(vt)
+		}
+	}
+	return &cp
+}
+
+// WithPrivateNodesOverlay clones doc and merges any local private_nodes.json entries on top
+// without modifying doc.Ver or cached public manifest state.
+func WithPrivateNodesOverlay(doc *ManifestDocument, overlayPath string) *ManifestDocument {
+	path := strings.TrimSpace(overlayPath)
+	if path == "" {
+		path = DefaultPrivateNodesPath()
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
+		return doc
+	}
+	var overlay ManifestDocument
+	if err := json.Unmarshal(raw, &overlay); err != nil {
+		return doc
+	}
+	overlay.normalize()
+	if len(overlay.Nodes) == 0 && len(overlay.V5Transports) == 0 && len(overlay.SPKISHA256) == 0 && len(overlay.CertPins) == 0 {
+		return doc
+	}
+
+	out := cloneManifestDoc(doc)
+	if out == nil {
+		out = &ManifestDocument{}
+	}
+
+	appendUniqueStrings := func(base []string, extra []string) []string {
+		seen := make(map[string]struct{}, len(base))
+		for _, s := range base {
+			seen[strings.ToLower(strings.TrimSpace(s))] = struct{}{}
+		}
+		for _, s := range extra {
+			k := strings.ToLower(strings.TrimSpace(s))
+			if k == "" {
+				continue
+			}
+			if _, ok := seen[k]; ok {
+				continue
+			}
+			seen[k] = struct{}{}
+			base = append(base, strings.TrimSpace(s))
+		}
+		return base
+	}
+
+	out.SPKISHA256 = appendUniqueStrings(out.SPKISHA256, overlay.SPKISHA256)
+	out.CertPins = appendUniqueStrings(out.CertPins, overlay.CertPins)
+
+	for _, vt := range overlay.V5Transports {
+		if strings.TrimSpace(vt.Endpoint) == "" {
+			continue
+		}
+		vt = cloneV5TransportEntry(vt)
+		replaced := false
+		vtID := strings.ToLower(strings.TrimSpace(vt.ID))
+		for i := range out.V5Transports {
+			if vtID != "" && strings.ToLower(strings.TrimSpace(out.V5Transports[i].ID)) == vtID {
+				out.V5Transports[i] = vt
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			out.V5Transports = append(out.V5Transports, vt)
+		}
+	}
+
+	for _, n := range overlay.Nodes {
+		if strings.TrimSpace(n.Host) == "" {
+			continue
+		}
+		n = cloneNodeConfig(n)
+		replaced := false
+		nName := strings.ToLower(strings.TrimSpace(n.Name))
+		for i := range out.Nodes {
+			cur := out.Nodes[i]
+			if (nName != "" && strings.ToLower(strings.TrimSpace(cur.Name)) == nName) ||
+				(strings.EqualFold(strings.TrimSpace(cur.Host), strings.TrimSpace(n.Host)) && cur.Port == n.Port) {
+				out.Nodes[i] = n
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			out.Nodes = append(out.Nodes, n)
+		}
+	}
+	return out
 }
 
 func manifestHasUsableSecret(doc *ManifestDocument) bool {

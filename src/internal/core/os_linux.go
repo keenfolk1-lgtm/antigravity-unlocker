@@ -22,6 +22,11 @@ func FindWSLBridgeIP() (string, error) {
 	return "", nil
 }
 
+// ReadWSLConfigNetworkingMode returns empty on non-Windows hosts.
+func ReadWSLConfigNetworkingMode() (mode string, autoProxy bool) {
+	return "", false
+}
+
 // ListActiveTCPSockets reads /proc/net/tcp and maps socket inodes via /proc/<pid>/fd -> comm.
 func ListActiveTCPSockets() []SocketProcessInfo {
 	inodeToPID := make(map[string]int)

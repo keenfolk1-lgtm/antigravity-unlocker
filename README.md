@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest"><strong>Скачать билд (v4.2.10)</strong></a>
+  <a href="https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest"><strong>Скачать билд (v4.4.0)</strong></a>
   &nbsp;&middot;&nbsp;
   <a href="https://keenfolk1-lgtm.github.io/antigravity-unlocker/"><strong>Сайт проекта</strong></a>
   &nbsp;&middot;&nbsp;
@@ -32,12 +32,12 @@
 
 ---
 
-**PixelTunnel v4.2** — бесплатный open-source split-tunneling прокси и region unlocker для Windows, macOS и Linux. Он отправляет через туннель только запросы к AI-инструментам, IDE и выбранным сайтам, оставляя российские сервисы, банки и локальную сеть в прямом подключении (`DIRECT`).
+**PixelTunnel v4.4** — бесплатный open-source split-tunneling прокси и region unlocker для Windows, macOS и Linux. Он отправляет через туннель только запросы к AI-инструментам, IDE и выбранным сайтам, оставляя российские сервисы, банки и локальную сеть в прямом подключении (`DIRECT`).
 
-На Windows это один файл `PixelTunnel_v4.exe` (~13 МБ) на чистом Go с нативным интерфейсом Win32 GDI + ClearType: без .NET, без Node.js и без WebView2. На macOS и Linux клиент работает как автономный CLI-сервис (`HTTP/PAC :17890`, `SOCKS5h :17891`).
+На Windows это один файл `PixelTunnel_v4.exe` (~13 МБ) на чистом Go с нативным интерфейсом Win32 GDI + ClearType: без .NET, без Node.js и без WebView2. На macOS и Linux клиент работает как автономный CLI-сервис (`HTTP/PAC :17900`, `SOCKS5h :17898`).
 
 > **Страница проекта с интерактивным инспектором маршрутов Smart PAC:** [keenfolk1-lgtm.github.io/antigravity-unlocker](https://keenfolk1-lgtm.github.io/antigravity-unlocker/)
-> **Поддержка и обновления:** [Telegram · PixelTunnel](https://t.me/+DLRXwh4-IphlOTFi) · [Статус на pixelstore.space](https://pixelstore.space/) · [Поддержать бесплатные серверы](https://ai.pixelstore.space/donate)
+> **Поддержка и обновления:** [Telegram · PixelTunnel](https://t.me/+DLRXwh4-IphlOTFi) · [Статус на pixelstore.space](https://pixelstore.space/)
 
 ## Интерфейс
 
@@ -68,8 +68,8 @@
 ### Windows (x64)
 
 1. Скачайте `PixelTunnel_v4.exe` на странице [GitHub Releases](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest).
-2. Запустите файл и нажмите **«Запустить туннель»**. Все основные AI-сервисы и IDE работают бесплатно без ключа.
-3. Если вы ранее активировали ключ в v3.1.0, программа подхватит его из старого профиля автоматически.
+2. Запустите файл и нажмите **«Запустить туннель»**. Все AI-сервисы и IDE работают бесплатно без ключей и регистрации.
+3. Пользовательские домены из старого профиля v3.1.0 подхватываются в режиме чтения автоматически.
 
 ### macOS (Apple Silicon / Intel) и Linux (x64 / ARM64)
 
@@ -82,18 +82,17 @@ curl -fsSL https://raw.githubusercontent.com/keenfolk1-lgtm/antigravity-unlocker
 Основные команды:
 
 ```sh
-pixeltunnel start            # запускает туннель, HTTP/PAC (:17890) и SOCKS5h (:17891)
+pixeltunnel start            # запускает туннель, HTTP/PAC (:17900) и SOCKS5h (:17898)
 pixeltunnel status           # показывает активный узел, транспорт и задержку
 pixeltunnel doctor           # запускает проверку сети, ТСПУ и доступности AI API
 eval "$(pixeltunnel env)"    # задаёт HTTP_PROXY/HTTPS_PROXY/ALL_PROXY и AG_LS_PROXY в текущей оболочке
-pixeltunnel activate <ключ>  # активирует старый PRO-ключ, если он у вас есть
 ```
 
 ## Какие ошибки и задачи решает
 
 - **Ошибки региона в Google Antigravity 2.0 / IDE, Google AI Studio и Gemini CLI:** `Your current account is not eligible`, `User location is not supported for the API use`, `HTTP 403`, зависания OAuth2-входа и сбои MCP-серверов.
 - **IDE, веб-сервисы и терминальные агенты:** Cursor, Claude Code, Codex CLI, Windsurf, ChatGPT, Claude, Copilot, Perplexity, Midjourney, Suno и ElevenLabs без перевода всего системного трафика через зарубежный IP.
-- **Telegram Desktop и соцсети:** встроенный локальный SOCKS5-прокси `127.0.0.1:17891` с кнопкой быстрой настройки, а также доступ к Spotify, X, Instagram, LinkedIn и Canva.
+- **Telegram Desktop и соцсети:** встроенный локальный SOCKS5-прокси `127.0.0.1:17898` с кнопкой быстрой настройки, а также доступ к Spotify, X, Instagram, LinkedIn и Canva.
 - **Борьба с 16 КБ блокировкой ТСПУ на Cloudflare:** адаптивный движок PWP-5 автоматически переключается между `Phantom-TLS` (Chrome uTLS) и `Hydra-16` с разбивкой запросов на мелкие кадры.
 - **Совместимость с `Zapret` (`winws.exe`) и `GoodbyeDPI`:** домены YouTube и Discord идут напрямую (`DIRECT`), а при обнаружении WinDivert клиент отключает повторное дробление TLS (`No-Split`).
 
@@ -109,14 +108,14 @@ pixeltunnel activate <ключ>  # активирует старый PRO-клю�
 
 | Режим | Платформы | Область действия | Ключевые особенности |
 | --- | --- | --- | --- |
-| **Точечный (Smart PAC)** *(по умолчанию)* | Windows, macOS, Linux | AI-сервисы, IDE, Telegram, свои домены | Zero-DNS PAC на `127.0.0.1:17890/proxy.pac` (без `dnsResolve`), авто-синхронизация `AG_LS_PROXY` для открытой Antigravity IDE, `.ru`/`.рф`/`.su`/`.by` и `192.168.0.0/16` идут напрямую |
-| **Весь ПК (Wintun TUN)** | Windows 10/11 | Весь трафик IPv4 TCP/DNS (кроме РФ/LAN) | Для утилит и дочерних процессов, игнорирующих системный PAC; 4-шаговое самовосстановление драйвера Wintun при сбоях инициализации |
-| **CLI + WSL2** | macOS, Linux, WSL2 | Терминал и локальная подсеть WSL2 | `HTTP/PAC :17890`, `SOCKS5h :17891` и `eval "$(pixeltunnel env)"` на Unix; на Windows мост для WSL2 автоматически слушает `vEthernet (WSL)` (`172.16.0.0/12`), не открывая порты на `0.0.0.0` |
+| **Точечный (Smart PAC)** *(по умолчанию)* | Windows, macOS, Linux | AI-сервисы, IDE, Telegram, свои домены | Zero-DNS PAC на `127.0.0.1:17900/proxy.pac` (без `dnsResolve`), авто-синхронизация `AG_LS_PROXY` для открытой Antigravity IDE, `.ru`/`.рф`/`.su`/`.by` и `192.168.0.0/16` идут напрямую |
+| **Точечный / Весь ПК (Wintun TUN)** | Windows 10/11 | Точечно AI/IDE или весь IPv4 TCP/DNS (кроме РФ/LAN) | Для утилит и дочерних процессов, игнорирующих системный PAC; 4-шаговое самовосстановление драйвера Wintun при сбоях инициализации |
+| **CLI + WSL2** | macOS, Linux, WSL2 | Терминал и локальная подсеть WSL2 | `HTTP/PAC :17900`, `SOCKS5h :17898` и `eval "$(pixeltunnel env)"` на Unix; на Windows мост для WSL2 автоматически слушает `vEthernet (WSL)` (`172.16.0.0/12`), не открывая порты на `0.0.0.0` |
 
 ## Что изменилось в v4.2
 
 - **Linux CLI, гео-диагностика Google Terms и кросс-платформенное обновление (v4.2.10):** реализован полноценный Linux CLI (`start`/`stop`/`status`/`doctor`/`env`/`activate`), кросс-сборка `pixeltunnel-linux-amd64` и `pixeltunnel-linux-arm64` с проверкой ELF при обновлении, проверка реальной геолокации Google Terms в диагностике и перевод узла по умолчанию на `FI` (`78.17.144.143`).
-- **Точечный TUN по умолчанию (v4.2.9):** режим `Точечный (TUN)` стал режимом по умолчанию с переключателем «Весь ПК (VPN)», исправлением SNI для CLI-утилит и живым сбросом DNS-кэша.
+- **Точечный TUN и переключатель «Весь ПК» (v4.2.9):** добавлен режим `Точечный (TUN)` (`FullTUN=false`) с отдельным переключателем «Весь ПК (VPN)», исправлением SNI для CLI-утилит и живым сбросом DNS-кэша (при первом запуске по умолчанию используется `Smart PAC`, без требования UAC).
 - **Рестарт Antigravity 2.0 в 1 клик и управляемое обновление (v4.2.8):** добавлена кнопка «Рестарт IDE» (главный экран, диагностика, трей) с поддержкой Antigravity 2.0 (`resources\bin\language_server.exe`, `AG_LS_PROXY`, `inexigible_tiers`, `--proxy-server`, `--disable-quic`); тихое авто-обновление заменено на интерактивную плашку «Доступна версия …» с кнопками «Обновить» / «×» и авто-переподключением (`--connect`); исправлены диагностика `language_server.log` / `CAUSE_IDE_LAUNCHED_BEFORE_TUNNEL` и UAC-перезапуск TUN (`-replace`).
 - **Точное отображение версии в интерфейсе и актуальный пул узлов (v4.2.7):** плашка версии в шапке и подсказка трея теперь динамически отображают полную версию `core.AppVersion` (`v4.2.7`), а встроенный манифест `embedded_nodes_v3.enc` обновлён до `v179606023` (`NL`, `AT`, `FI`).
 - **Многорядные регионы, анти-обрыв PWP-5 и авто-подхват новых серверов (v4.2.6):** снят лимит в 3 региона в сетке стран выхода (`AUTO`, `NL`, `AT`, `SE`, `FI`); мягкая деградация в PWP-5 переведена на `10 с` цикл с проверкой прогресса ACK и защитой последней живой сессии от закрытия; добавлены фильтрация DNS-алиасов с деградировавшими IP, 36 КБ-гейт MBB `PWP5-Mux`, `60 с`/`90 с` таймауты plain-HTTP long-poll и живой Make-Before-Break переход на новые более быстрые серверы (`ReevaluateManifestUpdate`).
@@ -131,9 +130,9 @@ pixeltunnel activate <ключ>  # активирует старый PRO-клю�
 
 ## Частые вопросы
 
-### Бесплатные серверы и старые PRO-ключи
+### Бесплатные серверы без ключей
 
-Выдача новых платных ключей закрыта, а бесплатные серверы работают без ограничений по времени для всех пользователей из коробки. Если у вас остался действующий PRO-ключ от прошлых версий, его можно ввести в настройках или передать в `pixeltunnel activate <ключ>`. Поддержать аренду серверов можно на [ai.pixelstore.space/donate](https://ai.pixelstore.space/donate).
+PixelTunnel полностью бесплатен и работает из коробки без ключей, подписок и регистрации. Обновления и новости сообщества публикуются в [Telegram · PixelTunnel](https://t.me/+DLRXwh4-IphlOTFi) и на [pixelstore.space](https://pixelstore.space/).
 
 ### Конфликтует ли с Zapret или GoodbyeDPI
 
@@ -141,13 +140,13 @@ pixeltunnel activate <ключ>  # активирует старый PRO-клю�
 
 ### Как пустить через туннель Claude Code, Gemini CLI или WSL2
 
-Запустите PixelTunnel, чтобы локальный прокси слушал `:17890` (HTTP) и `:17891` (SOCKS5), и задайте переменные окружения:
+Запустите PixelTunnel, чтобы локальный прокси слушал `:17900` (HTTP/PAC) и `:17898` (SOCKS5), и задайте переменные окружения:
 
 ```powershell
 # PowerShell
-$env:HTTP_PROXY="http://127.0.0.1:17890"
-$env:HTTPS_PROXY="http://127.0.0.1:17890"
-$env:ALL_PROXY="socks5h://127.0.0.1:17891"
+$env:HTTP_PROXY="http://127.0.0.1:17900"
+$env:HTTPS_PROXY="http://127.0.0.1:17900"
+$env:ALL_PROXY="socks5h://127.0.0.1:17898"
 ```
 
 На macOS и Linux для этого достаточно выполнить `eval "$(pixeltunnel env)"`. Для WSL2 мост автоматически привязывается к подсети виртуального адаптера `vEthernet (WSL)` (`172.16.0.0/12`), не открывая порты наружу на `0.0.0.0`.
@@ -181,3 +180,10 @@ PIXEL_TEST_LOCAL_SANDBOX=1 go test -v ./...
 - Весь код открыт и находится в `src/` (`main.go`, `app.go`, `internal/core/`, `internal/engine/`, `internal/diag/`, `internal/pac/`, `internal/config/`, `internal/ui/`).
 - Подписанный манифест узлов (`manifest/nodes_v3.enc` и встроенный `src/internal/core/embedded_nodes_v3.enc`) проверяется по подписи ECDSA P-256 и хэшу SHA-256 с защитой от отката версии.
 - Скрипт [build.ps1](build.ps1) и рабочий процесс [GitHub Actions](.github/workflows/build.yml) запускают `go vet ./...`, офлайн-тесты Go, собирают бинарник, генерируют `SHA256SUMS.txt` и прогоняют `--selftest`.
+
+## Поддержать проект
+
+Серверы обхода и обновления бесплатны. Если проект экономит вам время, можно поддержать оплату VPS:
+
+- **Telegram Tribute:** [t.me/tribute/app?startapp=dU4B](https://t.me/tribute/app?startapp=dU4B)
+- **Карта (МИР):** `2200 1537 7651 3229`

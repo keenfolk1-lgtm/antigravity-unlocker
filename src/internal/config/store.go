@@ -33,7 +33,8 @@ type AppConfig struct {
 	ApplySystemProxy bool     `json:"apply_system_proxy"`
 	Autostart        bool     `json:"autostart"`
 	AlwaysTray       bool     `json:"always_tray"`
-	Theme            string   `json:"theme"` // "system" | "light" | "dark"
+	Theme                   string   `json:"theme"` // "system" | "light" | "dark"
+	EnableWSLBridge         bool     `json:"enable_wsl_bridge,omitempty"`
 	CustomDomains           []string `json:"custom_domains,omitempty"`
 	LegacyKeyRetired        bool     `json:"legacy_key_retired,omitempty"`
 	ProfileAutoMigratedV422 bool     `json:"profile_auto_migrated_v422,omitempty"`
@@ -54,6 +55,7 @@ type PublicConfigDTO struct {
 	Autostart        bool   `json:"autostart"`
 	AlwaysTray       bool   `json:"always_tray"`
 	Theme            string `json:"theme"`
+	EnableWSLBridge  bool   `json:"enable_wsl_bridge"`
 	ConfigPath       string `json:"config_path"`
 }
 
@@ -66,6 +68,7 @@ type SettingsPatch struct {
 	ApplySystemProxy *bool   `json:"apply_system_proxy,omitempty"`
 	Autostart        *bool   `json:"autostart,omitempty"`
 	AlwaysTray       *bool   `json:"always_tray,omitempty"`
+	EnableWSLBridge  *bool   `json:"enable_wsl_bridge,omitempty"`
 }
 
 // DomainsDTO is returned to the Domains management screen.
@@ -106,6 +109,7 @@ func DefaultAppConfig() AppConfig {
 		Autostart:        false,
 		AlwaysTray:       true,
 		Theme:                   "system",
+		EnableWSLBridge:         false,
 		CustomDomains:           []string{},
 		ProfileAutoMigratedV422: true,
 	}
@@ -273,6 +277,7 @@ func publicDTOFromConfig(cfg *AppConfig, path string) PublicConfigDTO {
 		Autostart:        cfg.Autostart,
 		AlwaysTray:       cfg.AlwaysTray,
 		Theme:            cfg.Theme,
+		EnableWSLBridge:  cfg.EnableWSLBridge,
 		ConfigPath:       path,
 	}
 }
@@ -356,6 +361,9 @@ func (s *Store) UpdateSettings(patch SettingsPatch) (PublicConfigDTO, error) {
 	}
 	if patch.AlwaysTray != nil {
 		s.cfg.AlwaysTray = *patch.AlwaysTray
+	}
+	if patch.EnableWSLBridge != nil {
+		s.cfg.EnableWSLBridge = *patch.EnableWSLBridge
 	}
 	s.cfg.ProfileAutoMigratedV422 = true
 	if err := s.saveLocked(); err != nil {

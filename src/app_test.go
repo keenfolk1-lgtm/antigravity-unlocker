@@ -716,6 +716,65 @@ func TestAppRelaunchAntigravityAndRestartIDEAction(t *testing.T) {
 	}
 }
 
+func TestAppRelaunchCodexAndRestartCodexAction(t *testing.T) {
+	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "1")
+
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	rawCfg, _ := json.Marshal(map[string]any{
+		"mode":               "pac",
+		"pac_port":           0,
+		"http_proxy_port":    0,
+		"socks_port":         0,
+		"apply_system_proxy": false,
+	})
+	if err := os.WriteFile(cfgPath, rawCfg, 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	app, err := NewApp(cfgPath)
+	if err != nil {
+		t.Fatalf("NewApp: %v", err)
+	}
+	defer func() { _, _ = app.Disconnect() }()
+
+	var gotPort int
+	var calls int
+	app.relaunchCodexHook = func(httpPort int) (core.CodexRelaunchResult, error) {
+		calls++
+		gotPort = httpPort
+		return core.CodexRelaunchResult{
+			LaunchKind: "msix",
+			ProxyURL:   fmt.Sprintf("http://127.0.0.1:%d", httpPort),
+		}, nil
+	}
+
+	msg, err := app.RelaunchCodex()
+	if err != nil {
+		t.Fatalf("RelaunchCodex: %v", err)
+	}
+	actualPort, _ := app.manager.ActualPorts()
+	if calls != 1 || gotPort <= 0 || gotPort != actualPort {
+		t.Fatalf("expected hook called once with active port %d, got calls=%d port=%d", actualPort, calls, gotPort)
+	}
+	wantMsg := fmt.Sprintf("Codex перезапущен в туннеле :%d", actualPort)
+	if msg != wantMsg {
+		t.Fatalf("msg = %q, want %q", msg, wantMsg)
+	}
+
+	msg2, err := app.ExecuteAdviceAction("restart_codex")
+	if err != nil || msg2 != wantMsg || calls != 2 {
+		t.Fatalf("ExecuteAdviceAction(restart_codex): msg=%q err=%v calls=%d", msg2, err, calls)
+	}
+
+	boom := errors.New("Codex Desktop не найден")
+	app.relaunchCodexHook = func(int) (core.CodexRelaunchResult, error) {
+		return core.CodexRelaunchResult{}, boom
+	}
+	if _, err := app.ExecuteAdviceAction("restart_codex"); !errors.Is(err, boom) {
+		t.Fatalf("expected hook error to propagate, got %v", err)
+	}
+}
+
 func TestAppManualUpdateMethods(t *testing.T) {
 	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "1")
 	cfgPath := filepath.Join(t.TempDir(), "config.json")

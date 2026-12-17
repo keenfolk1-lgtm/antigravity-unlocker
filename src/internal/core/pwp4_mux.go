@@ -573,12 +573,23 @@ type MuxManager struct {
 	pwp5BulkSess           *PWP5Session
 	pwp5BulkHydra          *Hydra16ClientCarrier
 	pwp5BulkLabel          string
-	pwp5BulkOriginHost     string
-	pwp5BulkMigrating      atomic.Bool
-	pwp5BulkLastUsedNano   atomic.Int64
-	pwp5StreamPingGrace    time.Duration
-	pwp5UpgradeRunning     atomic.Bool
-	pwp5LastUpgradeTryNano atomic.Int64
+	pwp5BulkOriginHost         string
+	pwp5BulkMigrating          atomic.Bool
+	pwp5BulkLastUsedNano       atomic.Int64
+	pwp5Aux                    *pwp5AuxSlot
+	pwp5AuxSFMu                sync.Mutex
+	pwp5AuxInflight            map[AIProvider]*auxDialCall
+	pwp5AuxCooldown            map[AIProvider]time.Time
+	oauthActive                atomic.Bool
+	auxCooldownOverride        time.Duration
+	auxIdleReapPhantomOverride time.Duration
+	auxIdleReapHydraOverride   time.Duration
+	pwp5StreamPingGrace        time.Duration
+	pwp5UpgradeRunning      atomic.Bool
+	pwp5LastUpgradeTryNano  atomic.Int64
+	pwp5LastAIPulseCheckNs  atomic.Int64
+	pwp5AIPulseInterval     time.Duration
+	pwp5DialFreshOverride   func(ctx context.Context, role string, allowHydra16 bool, isBulk bool, opts pwp5DialOpts) (*PWP5Session, *Hydra16ClientCarrier, string, string, string, error)
 	drainingPWP5           []*PWP5Session
 	retiredBytesUp         atomic.Uint64
 	retiredBytesDown       atomic.Uint64
@@ -858,6 +869,9 @@ func (m *MuxManager) WarmConnect(ctx context.Context) error {
 		} else if errors.Is(p5Err, ErrRegionUnavailable) || errors.Is(p5Err, ErrLicenseRejected) {
 			return p5Err
 		} else if allowHydra && clamped16 && !m.hasDirectNonCFNode() {
+			if emErr := m.tryEmergencyWarmConnect(ctx, cfg); emErr == nil {
+				return nil
+			}
 			return p5Err
 		}
 	}
@@ -888,7 +902,62 @@ func (m *MuxManager) WarmConnect(ctx context.Context) error {
 			return nil
 		}
 	}
+	if override == nil && !errors.Is(err, ErrLicenseRejected) && !errors.Is(err, ErrRegionUnavailable) {
+		if emErr := m.tryEmergencyWarmConnect(ctx, cfg); emErr == nil {
+			return nil
+		}
+	}
 	return err
+}
+
+func isAutoRegionConfig(cfg *EngineConfig) bool {
+	if cfg == nil {
+		return true
+	}
+	pref := strings.TrimSpace(cfg.PreferredRegion)
+	return pref == "" || strings.EqualFold(pref, "auto")
+}
+
+func (m *MuxManager) tryEmergencyWarmConnect(ctx context.Context, cfg *EngineConfig) error {
+	if m == nil || cfg == nil || !isAutoRegionConfig(cfg) || !hasEmergencyFallbackConfigured(cfg) {
+		return errors.New("emergency fallback unavailable")
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	emCtx := ctx
+	var cancel context.CancelFunc
+	if emCtx == nil || emCtx == context.Background() {
+		emCtx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+	} else if dl, ok := emCtx.Deadline(); !ok || time.Until(dl) < 5*time.Second {
+		base := m.stopCtx
+		if base == nil {
+			base = context.Background()
+		}
+		emCtx, cancel = context.WithTimeout(base, 8*time.Second)
+		defer cancel()
+	}
+	if hasPWP5Configured(cfg) {
+		if _, _, p5Err := m.getOrConnectPWP5SessionForSlotWithOpts(emCtx, "ai", true, false, pwp5DialOpts{emergencyOnly: true}); p5Err == nil {
+			return nil
+		}
+	}
+	if _, p4Err := m.dialEmergencyRole(emCtx, "ai"); p4Err == nil {
+		return nil
+	}
+	return errors.New("emergency fallback failed")
+}
+
+func (m *MuxManager) dialEmergencyRole(ctx context.Context, role string) (*ClientMuxSession, error) {
+	m.mu.Lock()
+	cands := m.selectCandidateNodesLockedFiltered(role, true)
+	gen := m.connectGen.Load()
+	m.mu.Unlock()
+	if len(cands) == 0 {
+		return nil, errors.New("no emergency pwp4 nodes configured")
+	}
+	return m.dialRoleSlow(ctx, role, gen, cands)
 }
 
 // OpenStream opens a proxied TCP stream using role routing ("ai" / "media") with
@@ -964,6 +1033,9 @@ func (m *MuxManager) OpenStreamWithPayload(ctx context.Context, role, targetHost
 			} else if p5Err != nil && errors.Is(p5Err, ErrRegionUnavailable) {
 				return nil, nodeUsed, p5Err
 			} else if clamped16 && !m.hasDirectNonCFNode() {
+				if conn, fbNode, fbErr, handledEm := m.tryEmergencyOpenStream(ctx, cfg, role, targetHost, targetPort, initialData); handledEm && fbErr == nil && conn != nil {
+					return conn, fbNode, nil
+				}
 				if p5Err == nil {
 					p5Err = errors.New("hydra-16 stream unavailable on 16kb-clamped network")
 				}
@@ -1006,7 +1078,40 @@ func (m *MuxManager) OpenStreamWithPayload(ctx context.Context, role, targetHost
 			}
 		}
 	}
+	if override == nil && pwp5Override == nil &&
+		!errors.Is(err, ErrLicenseRejected) &&
+		!errors.Is(err, ErrRegionUnavailable) &&
+		!errors.Is(err, ErrMuxStreamReset) {
+		if conn, fbNode, emErr, okEm := m.tryEmergencyOpenStream(ctx, cfg, role, targetHost, targetPort, initialData); okEm && emErr == nil && conn != nil {
+			return conn, fbNode, nil
+		}
+	}
 	return nil, nodeUsed, err
+}
+
+func (m *MuxManager) tryEmergencyOpenStream(ctx context.Context, cfg *EngineConfig, role, targetHost string, targetPort int, initialData []byte) (net.Conn, string, error, bool) {
+	if m == nil || cfg == nil || !isAutoRegionConfig(cfg) || !hasEmergencyFallbackConfigured(cfg) {
+		return nil, "", nil, false
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, "", ctx.Err(), false
+	}
+	emCtx, cancel := m.deriveHydraFallbackContext(ctx)
+	defer cancel()
+	if hasPWP5Configured(cfg) {
+		if conn, fbNode, pErr, handled := m.openPWP5StreamIfEnabledWithOpts(emCtx, role, targetHost, targetPort, initialData, true, pwp5DialOpts{emergencyOnly: true}); handled && pErr == nil && conn != nil {
+			return conn, fbNode, nil, true
+		}
+	}
+	sess, dErr := m.dialEmergencyRole(emCtx, role)
+	if dErr != nil || sess == nil {
+		return nil, "", dErr, false
+	}
+	st, serr := openLegacyStreamWithInitialData(sess, targetHost, targetPort, initialData, 4*time.Second)
+	if serr != nil {
+		return nil, "", serr, false
+	}
+	return st, sess.Node().Name, nil, true
 }
 
 func (m *MuxManager) openMuxClientStream(ctx context.Context, role, targetHost string, targetPort int, initialData []byte) (*ClientMuxStream, string, error) {
@@ -1407,6 +1512,7 @@ func (m *MuxManager) TriggerInstantWake(reason string) (failoverMs int64, err er
 	isRouteReset := reason == "key_activated" || reason == "network_change" || netChanged || reason == "power_resume" || reason == "clock_jump"
 	if isRouteReset {
 		m.clearPhantomNegCache(true)
+		m.resetAuxCooldowns()
 		clearV5PhantomRTTCache()
 		if m.netProfiles != nil {
 			curFP := m.currentNetFingerprint()
@@ -2088,6 +2194,10 @@ func (m *MuxManager) ensureStandby(ctx context.Context) {
 }
 
 func (m *MuxManager) selectCandidateNodesLocked(role string) []NodeConfig {
+	return m.selectCandidateNodesLockedFiltered(role, false)
+}
+
+func (m *MuxManager) selectCandidateNodesLockedFiltered(role string, emergencyOnly bool) []NodeConfig {
 	if m.cfg == nil {
 		return nil
 	}
@@ -2116,6 +2226,15 @@ func (m *MuxManager) selectCandidateNodesLocked(role string) []NodeConfig {
 			addUnique(&roleMatched, n)
 		} else {
 			addUnique(&general, n)
+		}
+	}
+	if isAutoRegionConfig(m.cfg) {
+		if emergencyOnly {
+			roleMatched = filterEmergencyNodes(roleMatched, true)
+			general = filterEmergencyNodes(general, true)
+		} else if hasNonEmergencyV5OrNodes(nil, roleMatched) || hasNonEmergencyV5OrNodes(nil, general) {
+			roleMatched = filterEmergencyNodes(roleMatched, false)
+			general = filterEmergencyNodes(general, false)
 		}
 	}
 	prefRegion := ""
@@ -2768,24 +2887,21 @@ func (m *MuxManager) dialSessionWithFallback(ctx context.Context, node NodeConfi
 		if cfg.V2.DPIProfile > 0 {
 			dpiProf = DPIProfile(cfg.V2.DPIProfile)
 		}
-		pins = append(pins, cfg.PinnedSPKI...)
 		decoySNIs = append(decoySNIs, cfg.DecoySNIs...)
 	}
+	pins = nodeEffectivePins(node, cfg)
 
 	port := node.Port
 	if port <= 0 {
 		port = 443
 	}
-	sni := node.SNI
-	if sni == "" {
-		sni = DefaultSNI
-	}
+	sni := nodeEffectiveSNI(node, DefaultSNI)
 	tuner := m.getAutoTuner()
 	netFP := m.currentNetFingerprint()
 	isDomainNode := net.ParseIP(strings.TrimSpace(node.Host)) == nil
 	allowDecoy := !isWSHost(node) && len(pins) > 0 && !insecure
-	// B2 fix: apply SPKI pinning ONLY for raw-IP or MaskedDecoySNI connections.
-	requirePin := len(pins) > 0 && rootCAs == nil && !insecure && !isDomainNode
+	// B2 fix: apply SPKI pinning for raw-IP and MaskedDecoySNI connections.
+	requirePin := nodeRequirePin(node, pins, rootCAs, insecure, false)
 
 	if isWSHost(node) && isDomainNode {
 		candidates, cachedEnt, hasCached, cerr := m.collectWSCandidateIPs(ctx, node.Host, netFP, rootCAs != nil, insecure, fallbackOverride)
@@ -3015,6 +3131,8 @@ type MuxManagerSnapshot struct {
 	Hydra16PreDialHits int64
 	Hydra16Errs        int64
 	Hydra16Unclamped   bool
+	ProviderRoutes     map[string]ProviderRouteSnapshot
+	MultiExitActive    bool
 	Nodes              []NodeProbeStatus
 }
 
@@ -3044,11 +3162,19 @@ func (m *MuxManager) Snapshot() MuxManagerSnapshot {
 	m.pwp5Mu.Lock()
 	hydraAI := m.pwp5Hydra
 	hydraBulk := m.pwp5BulkHydra
+	aiOrigin := m.pwp5OriginHost
+	auxSnap := m.pwp5Aux
+	var hydraAux *Hydra16ClientCarrier
+	var auxSess *PWP5Session
+	if auxSnap != nil && auxSnap.sess != nil && !auxSnap.sess.Closed() && !auxSnap.sess.IsDraining() {
+		auxSess = auxSnap.sess
+		hydraAux = auxSnap.hydra
+	}
 	draining := append([]*PWP5Session(nil), m.drainingPWP5...)
 	m.pwp5Mu.Unlock()
 	retiredUp := int64(m.retiredBytesUp.Load())
 	retiredDown := int64(m.retiredBytesDown.Load())
-	for _, hc := range []*Hydra16ClientCarrier{hydraAI, hydraBulk} {
+	for _, hc := range []*Hydra16ClientCarrier{hydraAI, hydraBulk, hydraAux} {
 		if hc == nil {
 			continue
 		}
@@ -3082,7 +3208,7 @@ func (m *MuxManager) Snapshot() MuxManagerSnapshot {
 			DevicesUsed: -1,
 			DevicesMax:  -1,
 		}
-		for _, p5 := range []*PWP5Session{aiSess, bulkSess} {
+		for _, p5 := range []*PWP5Session{aiSess, bulkSess, auxSess} {
 			if p5 == nil {
 				continue
 			}
@@ -3119,6 +3245,7 @@ func (m *MuxManager) Snapshot() MuxManagerSnapshot {
 			snap.PingMs = m.selector.NodeEWMA(s.Node())
 		}
 	}
+	snap.ProviderRoutes, snap.MultiExitActive = m.buildProviderRoutesSnapshot(m.cfg, aiSess, aiLabel, aiOrigin, auxSnap, m.sessions["ai"])
 	if m.standby != nil && !m.standby.IsClosed() {
 		snap.StandbyReady = true
 		snap.StandbyNode = m.standby.Node().Name
@@ -3468,8 +3595,10 @@ func (m *MuxManager) standbyMaintenanceLoop() {
 			is10sTick := tick%4 == 0
 			aiSess, _ := m.ActivePWP5Session()
 			bulkSess, _ := m.ActivePWP5BulkSession()
-			if aiSess != nil || bulkSess != nil {
+			auxSess, _, _, _ := m.ActivePWP5AuxSession()
+			if aiSess != nil || bulkSess != nil || auxSess != nil {
 				now := time.Now()
+				m.maintainAuxSlot(now)
 				if aiSess != nil && (aiSess.IsReliableStream() || is10sTick) {
 					m.checkPWP5SessionWatchdogWithTick(aiSess, "ai", false, now, is10sTick)
 				}
@@ -3494,6 +3623,25 @@ func (m *MuxManager) standbyMaintenanceLoop() {
 						}
 					} else if lastUsed := m.pwp5BulkLastUsedNano.Load(); lastUsed > 0 && now.Sub(time.Unix(0, lastUsed)) > 3*time.Minute {
 						m.closePWP5BulkSession()
+					}
+				}
+				if is10sTick && aiSess != nil && !aiSess.Closed() && !aiSess.IsDraining() && m.selector != nil {
+					pulseEvery := m.pwp5AIPulseInterval
+					if pulseEvery <= 0 {
+						pulseEvery = 60 * time.Second
+					}
+					nowNs := now.UnixNano()
+					lastCheck := m.pwp5LastAIPulseCheckNs.Load()
+					if (lastCheck == 0 || nowNs-lastCheck >= int64(pulseEvery)) && m.aiMigrateRunning.CompareAndSwap(false, true) {
+						m.pwp5LastAIPulseCheckNs.Store(nowNs)
+						migCtx := m.stopCtx
+						if migCtx == nil {
+							migCtx = context.Background()
+						}
+						go func() {
+							defer m.aiMigrateRunning.Store(false)
+							m.checkAndMigratePWP5AI(migCtx)
+						}()
 					}
 				}
 				continue

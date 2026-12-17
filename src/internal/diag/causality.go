@@ -2,6 +2,7 @@ package diag
 
 import (
 	"fmt"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -122,6 +123,12 @@ type SignalSnapshot struct {
 	AVMitmIssuer          string
 	IDELeakedCount        int
 	IDELeakedProc         string
+	IDELeakedProcPath     string
+	LeakedAIApps          []string
+	WSLBridgeEnabled      bool
+	WSLBridgeIP           string
+	WSLNetworkingMode     string
+	WSLAutoProxy          bool
 	TelegramSOCKSOK       bool
 	TelegramSOCKSChecked  bool
 	AntigravityFailed     bool
@@ -215,6 +222,20 @@ func EvaluateCausality(s SignalSnapshot) CausalReport {
 	}
 	if s.IDELeakedCount > 0 {
 		sysInfo["ide_leaked_sockets"] = fmt.Sprintf("%d (%s)", s.IDELeakedCount, s.IDELeakedProc)
+	}
+	if len(s.LeakedAIApps) > 0 {
+		sysInfo["leaked_ai_apps"] = strings.Join(s.LeakedAIApps, ", ")
+	}
+	wslMode := strings.ToLower(strings.TrimSpace(s.WSLNetworkingMode))
+	if wslMode != "" {
+		sysInfo["wsl_networking_mode"] = wslMode
+		sysInfo["wsl_auto_proxy"] = fmt.Sprintf("%v", s.WSLAutoProxy)
+	}
+	if s.WSLBridgeEnabled {
+		sysInfo["wsl_bridge_enabled"] = "true"
+	}
+	if wip := strings.TrimSpace(s.WSLBridgeIP); wip != "" {
+		sysInfo["wsl_bridge_ip"] = wip
 	}
 	if s.TUNProbeRan {
 		sysInfo["tun_adapter_up"] = fmt.Sprintf("%v", s.TUNAdapterUp)
@@ -495,22 +516,81 @@ func EvaluateCausality(s SignalSnapshot) CausalReport {
 				External:    false,
 			})
 	}
+	appendUniqueAction := func(card AdviceCard) {
+		if len(rep.Actions) >= 4 {
+			return
+		}
+		for _, ex := range rep.Actions {
+			if ex.ID == card.ID {
+				return
+			}
+		}
+		rep.Actions = append(rep.Actions, card)
+	}
+
 	if shouldFlagCLILeak(s) {
 		procLbl := strings.TrimSpace(s.IDELeakedProc)
 		if procLbl == "" {
 			procLbl = "AI CLI"
 		}
+		if strings.Contains(strings.ToLower(procLbl), "language_server") && isWindsurfPath(s.IDELeakedProcPath) {
+			procLbl = "Windsurf (language_server)"
+		}
+		port := s.PACPort
+		if port <= 0 {
+			port = 17890
+		}
 		addCause("CAUSE_CLI_NEEDS_TUN", "warn",
 			fmt.Sprintf("%s не поддерживает Smart PAC (%d сок.)", procLbl, s.IDELeakedCount),
-			"Приложение игнорирует PAC-файл Windows и ходит в сеть напрямую с РФ IP. Включите «Точечный (TUN)» — через туннель пойдут только AI и выбранные домены, а обычный трафик останется напрямую.",
+			"Приложение игнорирует PAC-файл Windows и ходит в сеть напрямую с РФ IP. Включите «Точечный (TUN)» или используйте недеструктивный запуск/env без правки settings.json.",
 			&AdviceCard{
 				ID:          "switch_smart_tun",
 				Severity:    "warn",
 				Title:       "Включить Точечный (TUN)",
-				Detail:      "Перехватит трафик Codex, Claude и других CLI/IDE без перенаправления остального трафика ПК.",
+				Detail:      "Перехватит трафик Codex, Claude, Cursor, Windsurf и других CLI/IDE без перенаправления остального трафика ПК.",
 				ButtonLabel: "Точечный TUN",
 				Action:      "switch_smart_tun",
 			})
+		for _, kind := range leakedAIAppKinds(s) {
+			switch kind {
+			case "codex":
+				appendUniqueAction(AdviceCard{
+					ID:          "restart_codex_in_tunnel",
+					Severity:    "warn",
+					Title:       "Перезапустить Codex Desktop в прокси",
+					Detail:      "Перезапустит Codex Desktop через локальный прокси — работает и в режиме PAC без TUN.",
+					ButtonLabel: "Рестарт Codex",
+					Action:      "restart_codex",
+				})
+			case "claude", "gemini":
+				appendUniqueAction(AdviceCard{
+					ID:          "copy_cli_proxy_env",
+					Severity:    "warn",
+					Title:       "Скопировать переменные прокси для CLI",
+					Detail:      fmt.Sprintf("Скопирует HTTP_PROXY/HTTPS_PROXY=http://127.0.0.1:%d и NO_PROXY (127.0.0.1, .ru) без изменения файлов конфигурации.", port),
+					ButtonLabel: "Скопировать env",
+					Action:      "copy_cli_proxy_env",
+				})
+			case "cursor":
+				appendUniqueAction(AdviceCard{
+					ID:          "relaunch_cursor_proxy",
+					Severity:    "warn",
+					Title:       "Перезапустить Cursor с --proxy-server",
+					Detail:      fmt.Sprintf("Запустит Cursor с --proxy-server=http://127.0.0.1:%d --disable-quic без правки User/settings.json.", port),
+					ButtonLabel: "Рестарт Cursor",
+					Action:      "relaunch_cursor",
+				})
+			case "windsurf":
+				appendUniqueAction(AdviceCard{
+					ID:          "relaunch_windsurf_proxy",
+					Severity:    "warn",
+					Title:       "Перезапустить Windsurf с --proxy-server",
+					Detail:      fmt.Sprintf("Запустит Windsurf с --proxy-server=http://127.0.0.1:%d --disable-quic без правки User/settings.json.", port),
+					ButtonLabel: "Рестарт Windsurf",
+					Action:      "relaunch_windsurf",
+				})
+			}
+		}
 	} else if shouldFlagIDELeak(s) {
 		procLbl := s.IDELeakedProc
 		if procLbl == "" {
@@ -782,6 +862,54 @@ func EvaluateCausality(s SignalSnapshot) CausalReport {
 			})
 	}
 
+	// Honest WSL2 networking diagnostics (never report false green OK for NAT without firewall verification).
+	wslPort := s.PACPort
+	if wslPort <= 0 {
+		wslPort = 17890
+	}
+	if wslMode == "mirrored" {
+		sysInfo["wsl_status"] = fmt.Sprintf("mirrored: 127.0.0.1:%d работает напрямую из WSL2", wslPort)
+		if s.WSLBridgeEnabled && !isDisconnected {
+			appendUniqueAction(AdviceCard{
+				ID:          "wsl_mirrored_direct",
+				Severity:    "info",
+				Title:       "WSL2 (mirrored): 127.0.0.1 работает напрямую",
+				Detail:      fmt.Sprintf("В .wslconfig включён networkingMode=mirrored — WSL2 подключается к http://127.0.0.1:%d напрямую без моста 172.16.x.x.", wslPort),
+				ButtonLabel: "Скопировать env",
+				Action:      "copy_wsl_proxy_env",
+			})
+		}
+	} else if s.WSLBridgeEnabled && !isDisconnected {
+		wip := strings.TrimSpace(s.WSLBridgeIP)
+		if wip != "" {
+			sysInfo["wsl_status"] = fmt.Sprintf("NAT (%s:%d) — проверьте входящее правило Windows Firewall", wip, wslPort)
+			addCause("CAUSE_WSL_NAT_FIREWALL", "warn",
+				fmt.Sprintf("Мост WSL2 (NAT %s): проверьте Windows Firewall", wip),
+				fmt.Sprintf("WSL2 работает в режиме NAT. Мост слушает %s:%d, но Windows Firewall может блокировать входящие подключения к 172.16.x.x из WSL2 — разрешите входящий TCP на %s:%d или включите networkingMode=mirrored в .wslconfig.", wip, wslPort, wip, wslPort),
+				&AdviceCard{
+					ID:          "wsl_nat_firewall",
+					Severity:    "warn",
+					Title:       "Проверьте Windows Firewall для WSL2 (172.16.x.x)",
+					Detail:      fmt.Sprintf("В режиме NAT брандмауэр Windows может блокировать входящий трафик из WSL2 на %s:%d. Разрешите порт или переключите .wslconfig в networkingMode=mirrored.", wip, wslPort),
+					ButtonLabel: "Скопировать env",
+					Action:      "copy_wsl_proxy_env",
+				})
+		} else {
+			sysInfo["wsl_status"] = "NAT: адаптер vEthernet (WSL) 172.16.x.x не найден"
+			addCause("CAUSE_WSL_BRIDGE_UNBOUND", "warn",
+				"Мост WSL2 включён (NAT), но адаптер 172.16.x.x не найден",
+				"Мост WSL2 привязывается строго к интерфейсу vEthernet (WSL) 172.16.0.0/12. Запустите WSL2 и убедитесь, что Windows Firewall разрешает входящие подключения к 172.16.x.x, либо задайте networkingMode=mirrored в .wslconfig.",
+				&AdviceCard{
+					ID:          "wsl_nat_unbound",
+					Severity:    "warn",
+					Title:       "Запустите WSL2 и проверьте Windows Firewall",
+					Detail:      "Адаптер vEthernet (WSL) 172.16.x.x не найден. После запуска WSL2 проверьте разрешение входящего трафика в брандмауэре Windows.",
+					ButtonLabel: "Скопировать env",
+					Action:      "copy_wsl_proxy_env",
+				})
+		}
+	}
+
 	if rep.RootCauseID == "" {
 		rep.RootCauseID = "OK_HEALTHY"
 		rep.Severity = "ok"
@@ -925,6 +1053,83 @@ func buildPACNode(s SignalSnapshot) NodeStatus {
 	return NodeStatus{ID: "pac", Label: "Маршрут", State: "fail", Summary: "Не отвечает"}
 }
 
+// BuildCLIProxyEnvCommand returns a non-destructive shell command setting HTTP_PROXY, HTTPS_PROXY,
+// and NO_PROXY (bypassing loopback and .ru domains) on the active local proxy port.
+func BuildCLIProxyEnvCommand(httpPort int) string {
+	if httpPort <= 0 {
+		httpPort = 17890
+	}
+	proxyURL := fmt.Sprintf("http://127.0.0.1:%d", httpPort)
+	if runtime.GOOS == "windows" {
+		return fmt.Sprintf(`$env:HTTP_PROXY=%q; $env:HTTPS_PROXY=%q; $env:NO_PROXY="127.0.0.1,localhost,.ru,.su,.local"`, proxyURL, proxyURL)
+	}
+	return fmt.Sprintf("export HTTP_PROXY=%s HTTPS_PROXY=%s NO_PROXY=127.0.0.1,localhost,.ru,.su,.local", proxyURL, proxyURL)
+}
+
+// BuildWSLProxyEnvCommand returns a ready-to-paste bash export command for WSL2 terminals.
+// In mirrored mode (or when bridge IP is empty), it targets 127.0.0.1 directly; in NAT mode it targets wslIP.
+func BuildWSLProxyEnvCommand(wslIP string, httpPort int, mirrored bool) string {
+	if httpPort <= 0 {
+		httpPort = 17890
+	}
+	host := strings.TrimSpace(wslIP)
+	if mirrored || host == "" {
+		host = "127.0.0.1"
+	}
+	return fmt.Sprintf("export HTTP_PROXY=http://%s:%d HTTPS_PROXY=http://%s:%d NO_PROXY=127.0.0.1,localhost,.ru,.su,.local", host, httpPort, host, httpPort)
+}
+
+func isWindsurfPath(path string) bool {
+	p := strings.ToLower(strings.TrimSpace(path))
+	return strings.Contains(p, `\windsurf\`) || strings.Contains(p, `/windsurf/`)
+}
+
+func classifyLeakedAIKind(proc, procPath string) string {
+	p := strings.ToLower(strings.TrimSpace(proc))
+	if p == "" {
+		return ""
+	}
+	switch {
+	case strings.Contains(p, "codex"):
+		return "codex"
+	case strings.Contains(p, "claude"):
+		return "claude"
+	case strings.Contains(p, "gemini"):
+		return "gemini"
+	case strings.Contains(p, "cursor"):
+		return "cursor"
+	case strings.Contains(p, "windsurf"):
+		return "windsurf"
+	case strings.Contains(p, "language_server") && isWindsurfPath(procPath):
+		return "windsurf"
+	case strings.Contains(p, "antigravity") || strings.Contains(p, "language_server"):
+		return "antigravity"
+	default:
+		return ""
+	}
+}
+
+func leakedAIAppKinds(s SignalSnapshot) []string {
+	var out []string
+	seen := make(map[string]struct{}, 4)
+	add := func(k string) {
+		k = strings.ToLower(strings.TrimSpace(k))
+		if k == "" {
+			return
+		}
+		if _, dup := seen[k]; dup {
+			return
+		}
+		seen[k] = struct{}{}
+		out = append(out, k)
+	}
+	add(classifyLeakedAIKind(s.IDELeakedProc, s.IDELeakedProcPath))
+	for _, app := range s.LeakedAIApps {
+		add(app)
+	}
+	return out
+}
+
 func isNonPACCLIProcess(proc string) bool {
 	p := strings.ToLower(strings.TrimSpace(proc))
 	if p == "" {
@@ -938,8 +1143,29 @@ func isNonPACCLIProcess(proc string) bool {
 	return false
 }
 
+func isNonPACCLIProcessWithPath(proc, procPath string) bool {
+	if isNonPACCLIProcess(proc) {
+		return true
+	}
+	p := strings.ToLower(strings.TrimSpace(proc))
+	return strings.Contains(p, "language_server") && isWindsurfPath(procPath)
+}
+
+func hasNonPACCLIKind(apps []string) bool {
+	for _, app := range apps {
+		switch strings.ToLower(strings.TrimSpace(app)) {
+		case "codex", "claude", "gemini", "cursor", "windsurf":
+			return true
+		}
+	}
+	return false
+}
+
 func shouldFlagCLILeak(s SignalSnapshot) bool {
-	return s.IDELeakedCount > 0 && !s.TUNActive && isNonPACCLIProcess(s.IDELeakedProc)
+	if s.IDELeakedCount <= 0 || s.TUNActive {
+		return false
+	}
+	return isNonPACCLIProcessWithPath(s.IDELeakedProc, s.IDELeakedProcPath) || hasNonPACCLIKind(s.LeakedAIApps)
 }
 
 func shouldFlagIDELeak(s SignalSnapshot) bool {
@@ -981,6 +1207,9 @@ func buildAccountHygieneNode(s SignalSnapshot) NodeStatus {
 	}
 	if len(s.HostsAnomalies) > 0 {
 		return NodeStatus{ID: "hygiene", Label: "Система", State: "warn", Summary: "hosts изменён"}
+	}
+	if s.WSLBridgeEnabled && !strings.EqualFold(strings.TrimSpace(s.WSLNetworkingMode), "mirrored") && s.EngineState != "disconnected" {
+		return NodeStatus{ID: "hygiene", Label: "Система", State: "warn", Summary: "WSL2 NAT/FW"}
 	}
 	return NodeStatus{ID: "hygiene", Label: "Система", State: "ok", Summary: "Чисто"}
 }
@@ -1031,6 +1260,10 @@ func formatPlainPassport(rep CausalReport, s SignalSnapshot) string {
 	b.WriteString(fmt.Sprintf("Ports: %s | Mode: %s | Desync: %s\n", rep.SystemInfo["ports"], rep.SystemInfo["mode"], rep.SystemInfo["external_desync"]))
 	b.WriteString(fmt.Sprintf("Registry AutoConfigURL: %s\n", rep.SystemInfo["pac_registry"]))
 	b.WriteString(fmt.Sprintf("AG_LS_PROXY: %s\n", rep.SystemInfo["ag_ls_proxy"]))
+	if strings.TrimSpace(s.WSLNetworkingMode) != "" || s.WSLBridgeEnabled {
+		b.WriteString(fmt.Sprintf("WSL2: mode=%s | bridge_enabled=%v | bridge_ip=%s | auto_proxy=%v\n",
+			nonEmptyStr(s.WSLNetworkingMode, "nat"), s.WSLBridgeEnabled, nonEmptyStr(s.WSLBridgeIP, "none"), s.WSLAutoProxy))
+	}
 	if strings.EqualFold(s.Mode, "tun") || s.TUNActive || strings.TrimSpace(s.TUNLastError) != "" {
 		directIP := s.TUNDirectIP
 		if directIP == "" {

@@ -22,6 +22,11 @@ func FindWSLBridgeIP() (string, error) {
 	return "", nil
 }
 
+// ReadWSLConfigNetworkingMode returns empty on non-Windows hosts.
+func ReadWSLConfigNetworkingMode() (mode string, autoProxy bool) {
+	return "", false
+}
+
 // ListActiveTCPSockets parses lsof -nP -iTCP -F pcn on macOS.
 func ListActiveTCPSockets() []SocketProcessInfo {
 	cmd := exec.Command("lsof", "-nP", "-iTCP", "-sTCP:ESTABLISHED", "-F", "pcn")

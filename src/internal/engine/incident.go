@@ -166,13 +166,19 @@ func (d *IncidentDetector) Evaluate(in IncidentInput) *IncidentDTO {
 		}
 		id := "ide_leaked:" + strings.ToLower(procLbl)
 		if !d.isDismissedLocked(id, now) {
+			actionLabel := "Диагностика"
+			actionID := "open_diag"
+			if strings.Contains(strings.ToLower(procLbl), "codex") {
+				actionLabel = "Рестарт Codex"
+				actionID = "restart_codex"
+			}
 			return &IncidentDTO{
 				ID:          id,
 				Kind:        "ide_leaked",
 				Severity:    "warn",
 				Title:       fmt.Sprintf("%s запущен в обход прокси (%d)", procLbl, leakCnt),
-				ActionLabel: "Диагностика",
-				ActionID:    "open_diag",
+				ActionLabel: actionLabel,
+				ActionID:    actionID,
 			}
 		}
 	}

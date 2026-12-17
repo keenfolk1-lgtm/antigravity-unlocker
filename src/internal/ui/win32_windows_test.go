@@ -161,3 +161,22 @@ func TestTrayCommandRestartIDETriggersBackend(t *testing.T) {
 		t.Fatalf("expected tray menuRestartIDEID to invoke RelaunchAntigravity once, got %d", calls)
 	}
 }
+
+func TestTrayCommandRestartCodexTriggersBackend(t *testing.T) {
+	if trayRestartCodexLabel != "Перезапустить Codex в туннеле" {
+		t.Fatalf("unexpected trayRestartCodexLabel: %q", trayRestartCodexLabel)
+	}
+	b := &stubBackend{}
+	ctrl := NewController(b, &stubHooks{})
+	w := &nativeWindow{ctrl: ctrl}
+
+	w.handleTrayCommand(0, menuRestartCodexID)
+	ctrl.WaitBackground()
+
+	b.mu.Lock()
+	calls := b.relaunchCodexCalls
+	b.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("expected tray menuRestartCodexID to invoke RelaunchCodex once, got %d", calls)
+	}
+}

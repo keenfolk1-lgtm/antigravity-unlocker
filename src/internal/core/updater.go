@@ -27,7 +27,7 @@ import (
 
 const (
 	// AppVersion is the canonical PixelTunnel_v4 application semver tag.
-	AppVersion = "v4.2.10"
+	AppVersion = "v4.4.0"
 
 	// PlatformAssetKeyWindowsV4AMD64 is the manifest platform_assets key for PixelTunnel_v4 Windows amd64 builds.
 	PlatformAssetKeyWindowsV4AMD64 = "windows_v4_amd64"

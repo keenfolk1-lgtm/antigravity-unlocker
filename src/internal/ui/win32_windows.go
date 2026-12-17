@@ -239,15 +239,17 @@ const (
 	tpmBottomAl = 0x0020
 	tpmRightAl  = 0x0008
 
-	menuShowID       = 1001
-	menuToggleID     = 1002
-	menuExitID       = 1003
-	menuRestartIDEID = 1004
+	menuShowID         = 1001
+	menuToggleID       = 1002
+	menuExitID         = 1003
+	menuRestartIDEID   = 1004
+	menuRestartCodexID = 1005
 
 	elevatedTUNLaunchParams      = "-mode=tun -connect -replace"
 	elevatedSmartTUNLaunchParams = "-mode=smart-tun -connect -replace"
 	elevatedFullTUNLaunchParams  = "-mode=full-tun -connect -replace"
 	trayRestartIDELabel          = "Перезапустить Antigravity в туннеле"
+	trayRestartCodexLabel        = "Перезапустить Codex в туннеле"
 
 	dwmUseImmersiveDarkMode   = 20
 	dwmWindowCornerPreference = 33
@@ -1696,16 +1698,19 @@ func (w *nativeWindow) showTrayMenu() {
 	s1 := safeUTF16Ptr("Показать окно")
 	s2 := safeUTF16Ptr(toggleLabel)
 	sRestart := safeUTF16Ptr(trayRestartIDELabel)
+	sRestartCodex := safeUTF16Ptr(trayRestartCodexLabel)
 	s3 := safeUTF16Ptr("Выход")
 
 	procAppendMenuW.Call(menu, mfString, menuShowID, uintptr(unsafe.Pointer(s1)))
 	procAppendMenuW.Call(menu, mfString, menuToggleID, uintptr(unsafe.Pointer(s2)))
 	procAppendMenuW.Call(menu, mfString, menuRestartIDEID, uintptr(unsafe.Pointer(sRestart)))
+	procAppendMenuW.Call(menu, mfString, menuRestartCodexID, uintptr(unsafe.Pointer(sRestartCodex)))
 	procAppendMenuW.Call(menu, mfSeparator, 0, 0)
 	procAppendMenuW.Call(menu, mfString, menuExitID, uintptr(unsafe.Pointer(s3)))
 	runtime.KeepAlive(s1)
 	runtime.KeepAlive(s2)
 	runtime.KeepAlive(sRestart)
+	runtime.KeepAlive(sRestartCodex)
 	runtime.KeepAlive(s3)
 
 	var pt pointWin
@@ -1727,6 +1732,10 @@ func (w *nativeWindow) handleTrayCommand(hwnd uintptr, cmdID uintptr) {
 	case menuRestartIDEID:
 		if w.ctrl != nil {
 			w.ctrl.TriggerRestartIDE()
+		}
+	case menuRestartCodexID:
+		if w.ctrl != nil {
+			w.ctrl.TriggerRestartCodex()
 		}
 	case menuExitID:
 		w.beginQuit(hwnd)

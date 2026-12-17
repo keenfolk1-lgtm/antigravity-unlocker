@@ -2,9 +2,12 @@ package ui
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -114,7 +117,8 @@ type RunOptions struct {
 const (
 	BaseWindowWidth  = 720
 	BaseWindowHeight = 492
-	DonateURL        = "https://ai.pixelstore.space/donate"
+	DonateURL        = "https://t.me/tribute/app?startapp=dU4B"
+	DonateCard       = "2200 1537 7651 3229"
 	ChannelURL       = "https://t.me/+DLRXwh4-IphlOTFi"
 )
 
@@ -143,7 +147,9 @@ type Backend interface {
 	AddCustomDomainsBatch(domains []string) (config.DomainsDTO, error)
 	RemoveCustomDomain(domain string) (config.DomainsDTO, error)
 	DiscoverSiteDeps(target string) (diag.SiteDepsResult, error)
+	RecentBlockedDomains(limit int) []core.RouteRadarEntry
 	RelaunchAntigravity() (string, error)
+	RelaunchCodex() (string, error)
 	StartUpdate() error
 	DismissUpdate()
 	Shutdown()
@@ -234,6 +240,7 @@ type Controller struct {
 	busyAutoFix          bool
 	lastAutoFixFailed    bool
 	siteDeps             *diag.SiteDepsResult
+	blockedDomains       []core.RouteRadarEntry
 	hoverID              string
 	busyLifecycle        bool
 	busyConnect          bool
@@ -245,6 +252,7 @@ type Controller struct {
 	busyDomains          bool
 	busyUpdate           bool
 	busyRestartIDE       bool
+	busyRestartCodex     bool
 	lastProfileSwitchErr bool
 	prevRX               int64
 	prevTX               int64
@@ -271,20 +279,22 @@ func NewController(b Backend, hooks HostHooks) *Controller {
 	st := b.GetStatus()
 	cfg := b.GetConfig()
 	doms := b.GetDomains()
+	blocked := b.RecentBlockedDomains(3)
 	dark := true
 	if strings.EqualFold(cfg.Theme, "light") {
 		dark = false
 	}
 	return &Controller{
-		backend:      b,
-		hooks:        hooks,
-		activePanel:  "home",
-		dark:         dark,
-		status:       st,
-		cfg:          cfg,
-		domains:      doms,
-		prevSampleAt: time.Now(),
-		prismTime:    1.85,
+		backend:        b,
+		hooks:          hooks,
+		activePanel:    "home",
+		dark:           dark,
+		status:         st,
+		cfg:            cfg,
+		domains:        doms,
+		blockedDomains: blocked,
+		prevSampleAt:   time.Now(),
+		prismTime:      1.85,
 	}
 }
 
@@ -398,6 +408,7 @@ func (c *Controller) SetPanel(panel string) {
 		c.diagStatusMsg = ""
 	}
 	needDiag := panel == "diag" && c.diagReport == nil && !c.busyDiag
+	needBlockedRefresh := panel == "domains"
 	c.mu.Unlock()
 
 	if c.hooks != nil {
@@ -406,6 +417,9 @@ func (c *Controller) SetPanel(panel string) {
 	}
 	if needDiag {
 		c.TriggerDiagnostics()
+	}
+	if needBlockedRefresh {
+		c.RefreshBlockedDomainsAsync()
 	}
 }
 
@@ -507,6 +521,7 @@ func (c *Controller) Refresh() {
 	st := c.backend.GetStatus()
 	cfg := c.backend.GetConfig()
 	doms := c.backend.GetDomains()
+	blocked := c.backend.RecentBlockedDomains(3)
 	now := time.Now()
 
 	c.mu.Lock()
@@ -538,6 +553,7 @@ func (c *Controller) Refresh() {
 	c.status = st
 	c.cfg = cfg
 	c.domains = doms
+	c.blockedDomains = blocked
 	if c.toast != "" && !c.toastUntil.IsZero() && now.After(c.toastUntil) {
 		c.toast = ""
 		c.toastTone = ""
@@ -844,6 +860,9 @@ func (c *Controller) ToggleSettingBool(key string) {
 	case "tray":
 		v := !cfg.AlwaysTray
 		patch.AlwaysTray = &v
+	case "wsl":
+		v := !cfg.EnableWSLBridge
+		patch.EnableWSLBridge = &v
 	default:
 		return
 	}
@@ -1023,6 +1042,9 @@ func (c *Controller) TriggerAdviceAction(action string) {
 	case "restart_ide":
 		c.TriggerRestartIDE()
 		return
+	case "restart_codex":
+		c.TriggerRestartCodex()
+		return
 	case "switch_smart_tun":
 		c.SetMode("tun", false)
 		return
@@ -1043,8 +1065,9 @@ func (c *Controller) TriggerAdviceAction(action string) {
 		return
 	}
 	isAddDomain := strings.HasPrefix(act, "add_domain:")
-	isNonMutatingOS := act == "open_telegram" || act == "open_hosts_dir" || act == "reveal_exe"
-	isProfileOrRegion := act == "set_auto_profile" || act == "set_stealth" || act == "set_ip_bypass" || strings.HasPrefix(act, "switch_region:")
+	isClipboardEnv := act == "copy_cli_proxy_env" || act == "copy_wsl_proxy_env"
+	isNonMutatingOS := act == "open_telegram" || act == "open_hosts_dir" || act == "reveal_exe" || isClipboardEnv || act == "relaunch_cursor" || act == "relaunch_windsurf"
+	isProfileOrRegion := act == "set_auto_profile" || act == "set_stealth" || act == "set_ip_bypass" || act == "switch_node" || strings.HasPrefix(act, "switch_region:")
 
 	if isAddDomain {
 		c.mu.Lock()
@@ -1083,6 +1106,23 @@ func (c *Controller) TriggerAdviceAction(action string) {
 		}
 
 		msg, err := c.backend.ExecuteAdviceAction(act)
+		if isClipboardEnv && err == nil && c.hooks != nil {
+			c.mu.Lock()
+			stSnap := c.status
+			c.mu.Unlock()
+			httpPort := parseAddrPort(stSnap.HTTPAddr, config.DefaultHTTPProxyPort)
+			var clipText string
+			if act == "copy_cli_proxy_env" {
+				clipText = diag.BuildCLIProxyEnvCommand(httpPort)
+			} else {
+				mirrored := strings.EqualFold(strings.TrimSpace(stSnap.WSLNetworkingMode), "mirrored")
+				clipText = diag.BuildWSLProxyEnvCommand(stSnap.WSLBridgeIP, httpPort, mirrored)
+			}
+			if copyErr := c.hooks.CopyToClipboard(clipText); copyErr != nil {
+				c.setToast("Не удалось скопировать: "+copyErr.Error(), "err")
+				return
+			}
+		}
 		if isNonMutatingOS {
 			if err != nil {
 				c.setToast("Ошибка действия: "+err.Error(), "err")
@@ -1232,6 +1272,96 @@ func (c *Controller) TriggerRestartIDE() {
 			c.setToast(strings.TrimSpace(msg), "ok")
 		} else {
 			c.setToast("Antigravity перезапущен в туннеле", "ok")
+		}
+		if c.hooks != nil {
+			c.hooks.UpdateTrayTooltip(c.TrayTooltip())
+			c.hooks.SyncTimer(c.ShouldRunTimer())
+			c.hooks.RequestRender()
+		}
+
+		if rerunDiag {
+			defer func() {
+				c.mu.Lock()
+				c.busyDiag = false
+				c.mu.Unlock()
+				if c.hooks != nil {
+					c.hooks.RequestRender()
+				}
+			}()
+			rep, dErr := c.backend.RunDiagnosticsForSymptom(sym, "")
+			st2 := c.backend.GetStatus()
+			c.mu.Lock()
+			c.status = st2
+			if dErr == nil {
+				repCopy := rep
+				c.diagReport = &repCopy
+				c.diagStatusMsg = fmt.Sprintf("Проверено в %s: %s", time.Now().Format("15:04:05"), rep.Headline)
+			} else {
+				c.diagStatusMsg = "Ошибка проверки: " + dErr.Error()
+			}
+			c.mu.Unlock()
+			if c.hooks != nil {
+				c.hooks.UpdateTrayTooltip(c.TrayTooltip())
+				c.hooks.RequestRender()
+			}
+		}
+	})
+}
+
+// TriggerRestartCodex restarts OpenAI Codex Desktop inside the active tunnel proxy asynchronously.
+func (c *Controller) TriggerRestartCodex() {
+	c.mu.Lock()
+	if c.busyRestartCodex || c.busyAutoFix {
+		c.mu.Unlock()
+		return
+	}
+	c.busyRestartCodex = true
+	inDiag := c.activePanel == "diag"
+	if inDiag {
+		c.diagStatusMsg = "Перезапускаю Codex в туннеле…"
+	}
+	c.mu.Unlock()
+	c.setToast("Перезапускаю Codex в туннеле…", "info")
+
+	c.goRun("RelaunchCodex", func() {
+		defer func() {
+			c.mu.Lock()
+			c.busyRestartCodex = false
+			c.mu.Unlock()
+			if c.hooks != nil {
+				c.hooks.RequestRender()
+			}
+		}()
+
+		msg, err := c.backend.RelaunchCodex()
+		st := c.backend.GetStatus()
+
+		var rerunDiag bool
+		var sym string
+		c.mu.Lock()
+		c.status = st
+		if err != nil {
+			if c.activePanel == "diag" {
+				c.diagStatusMsg = "Ошибка рестарта Codex: " + err.Error()
+			}
+		} else if c.activePanel == "diag" && !c.busyDiag && !c.busyAutoFix {
+			rerunDiag = true
+			c.busyDiag = true
+			c.diagReport = nil
+			c.diagStatusMsg = "Codex перезапущен — обновляю диагностику…"
+			sym = strings.TrimSpace(c.diagSymptom)
+			if sym == "" {
+				sym = "full"
+			}
+		}
+		c.mu.Unlock()
+
+		if err != nil {
+			c.setToast("Ошибка рестарта Codex: "+err.Error(), "err")
+		} else if strings.TrimSpace(msg) != "" {
+			c.setToast(strings.TrimSpace(msg), "ok")
+		} else {
+			c.setToast("Codex перезапущен в туннеле", "ok")
 		}
 		if c.hooks != nil {
 			c.hooks.UpdateTrayTooltip(c.TrayTooltip())
@@ -1423,12 +1553,79 @@ func (c *Controller) TriggerAddDomain() {
 			return
 		}
 		c.hooks.ClearDomainInput()
+		blocked := c.backend.RecentBlockedDomains(3)
 		c.mu.Lock()
 		c.domains = doms
+		c.blockedDomains = blocked
 		c.siteDeps = nil
 		c.mu.Unlock()
 		c.setToast("Домен добавлен и применён на лету", "ok")
 	})
+}
+
+// RefreshBlockedDomainsAsync refreshes the recent RouteRadar SuspectedBlocked list off the UI thread.
+func (c *Controller) RefreshBlockedDomainsAsync() {
+	c.goRun("RefreshBlockedDomains", func() {
+		blocked := c.backend.RecentBlockedDomains(3)
+		c.mu.Lock()
+		c.blockedDomains = blocked
+		c.mu.Unlock()
+		if c.hooks != nil {
+			c.hooks.RequestRender()
+		}
+	})
+}
+
+// TriggerAddQuickDomain adds a single domain (e.g. from RouteRadar SuspectedBlocked list) in 1 click.
+func (c *Controller) TriggerAddQuickDomain(domain string) {
+	dom := strings.TrimSpace(domain)
+	if dom == "" {
+		return
+	}
+	c.mu.Lock()
+	if c.busyDomains {
+		c.mu.Unlock()
+		return
+	}
+	c.busyDomains = true
+	c.mu.Unlock()
+
+	c.goRun("AddQuickDomain", func() {
+		defer func() {
+			c.mu.Lock()
+			c.busyDomains = false
+			c.mu.Unlock()
+		}()
+		doms, err := c.backend.AddCustomDomain(dom)
+		if err != nil {
+			c.setToast("Не добавлено: "+err.Error(), "err")
+			return
+		}
+		blocked := c.backend.RecentBlockedDomains(3)
+		c.mu.Lock()
+		c.domains = doms
+		c.blockedDomains = blocked
+		c.mu.Unlock()
+		c.setToast("Добавлено в обход: "+dom, "ok")
+	})
+}
+
+// CopyWSLProxyEnv copies the ready-to-paste bash export line for WSL2 to the clipboard.
+func (c *Controller) CopyWSLProxyEnv() {
+	if c.hooks == nil {
+		return
+	}
+	c.mu.Lock()
+	st := c.status
+	c.mu.Unlock()
+	httpPort := parseAddrPort(st.HTTPAddr, config.DefaultHTTPProxyPort)
+	mirrored := strings.EqualFold(strings.TrimSpace(st.WSLNetworkingMode), "mirrored")
+	cmd := diag.BuildWSLProxyEnvCommand(st.WSLBridgeIP, httpPort, mirrored)
+	if err := c.hooks.CopyToClipboard(cmd); err != nil {
+		c.setToast("Не удалось скопировать: "+err.Error(), "err")
+		return
+	}
+	c.setToast("Команда export для WSL2 скопирована", "ok")
 }
 
 // TriggerRemoveDomain removes a domain from custom rules asynchronously.
@@ -1533,8 +1730,10 @@ func (c *Controller) TriggerAddBatchDomains() {
 		if c.hooks != nil {
 			c.hooks.ClearDomainInput()
 		}
+		blocked := c.backend.RecentBlockedDomains(3)
 		c.mu.Lock()
 		c.domains = doms
+		c.blockedDomains = blocked
 		c.siteDeps = nil
 		c.mu.Unlock()
 		c.setToast(fmt.Sprintf("Добавлено доменов: %d", len(allToAdd)), "ok")
@@ -1647,9 +1846,11 @@ func (c *Controller) RenderLogicalFrame(canvas *Canvas, dpiScale float64) []Text
 	fixSteps := append([]diag.FixStepResult(nil), c.autoFixSteps...)
 	busyAutoFix := c.busyAutoFix
 	busyRestartIDE := c.busyRestartIDE
+	busyRestartCodex := c.busyRestartCodex
 	busyUpdate := c.busyUpdate
 	lastFixFailed := c.lastAutoFixFailed
 	siteDeps := c.siteDeps
+	blockedDomains := append([]core.RouteRadarEntry(nil), c.blockedDomains...)
 	hoverID := c.hoverID
 	rxBps := c.rxBps
 	txBps := c.txBps
@@ -1703,13 +1904,15 @@ func (c *Controller) RenderLogicalFrame(canvas *Canvas, dpiScale float64) []Text
 
 	switch panel {
 	case "diag":
-		c.renderDiagPanel(canvas, th, s, hoverID, st, diagSym, diagRep, diagMsg, fixSteps, busyAutoFix, busyRestartIDE, lastFixFailed, addText, addHit)
+		c.renderDiagPanel(canvas, th, s, hoverID, st, diagSym, diagRep, diagMsg, fixSteps, busyAutoFix, busyRestartIDE, busyRestartCodex, lastFixFailed, addText, addHit)
 	case "domains":
-		domainEditVisible, domainEditRect = c.renderDomainsPanel(canvas, th, s, hoverID, doms, domPage, siteDeps, addText, addHit)
+		domainEditVisible, domainEditRect = c.renderDomainsPanel(canvas, th, s, hoverID, doms, domPage, siteDeps, blockedDomains, addText, addHit)
 	case "settings":
 		c.renderSettingsPanel(canvas, th, s, hoverID, st, cfg, addText, addHit)
+	case "donate":
+		c.renderDonatePanel(canvas, th, s, hoverID, st, addText, addHit)
 	default:
-		c.renderHomePanel(canvas, th, s, dark, hoverID, st, cfg, doms, diagRep, busyRestartIDE, busyUpdate, rxBps, txBps, spark, pTime, ptrActive, ptrX, ptrY, addText, addHit)
+		c.renderHomePanel(canvas, th, s, dark, hoverID, st, cfg, doms, diagRep, busyRestartIDE, busyRestartCodex, busyUpdate, rxBps, txBps, spark, pTime, ptrActive, ptrX, ptrY, addText, addHit)
 	}
 
 	// Floating bottom toast notification
@@ -1841,6 +2044,8 @@ func (c *Controller) drawPrismChamberContent(
 	if st.State == "connected" {
 		if st.OAuthActive && st.OAuthRemainingSec > 0 {
 			badgeTxt = fmt.Sprintf("%s · OAuth %d:%02d", regCode, st.OAuthRemainingSec/60, st.OAuthRemainingSec%60)
+		} else if st.MultiExitActive {
+			badgeTxt = multiExitBadgeSummary(st, regCode)
 		} else if st.TUNActive {
 			if st.FullTUN {
 				badgeTxt = regCode + " · Весь ПК TUN"
@@ -1853,7 +2058,7 @@ func (c *Controller) drawPrismChamberContent(
 	} else if st.State == "connecting" {
 		badgeTxt = "PWP-5 · " + regCode
 	}
-	badgeW := mathClamp(float64(len([]rune(badgeTxt)))*6.4+16, 78, 166)
+	badgeW := mathClamp(float64(len([]rune(badgeTxt)))*6.4+16, 78, 184)
 	badgeR := rectF{pr.X + 8, pr.Y + pr.H - 23, badgeW, 17}
 	canvas.DrawCard(px(badgeR.X), px(badgeR.Y), px(badgeR.W), px(badgeR.H), px(5), px(1), th.StatusCardBg, th.Border)
 	addText(badgeTxt, badgeR, th.Muted, fontSmall, alignCenter, true)
@@ -1951,6 +2156,7 @@ func (c *Controller) renderHomePanel(
 	doms config.DomainsDTO,
 	diagRep *diag.CausalReport,
 	busyRestartIDE bool,
+	busyRestartCodex bool,
 	busyUpdate bool,
 	rxBps float64,
 	txBps float64,
@@ -2026,6 +2232,8 @@ func (c *Controller) renderHomePanel(
 		if isTUNActive {
 			if st.FullTUN {
 				subTxt = "Весь трафик Windows (TUN)"
+			} else if n := len(doms.CustomDomains); n > 0 {
+				subTxt = fmt.Sprintf("Точечный (TUN) · AI, CLI и +%d %s", n, pluralDomainWord(n))
 			} else {
 				subTxt = "Точечный обход · AI и CLI (TUN)"
 			}
@@ -2097,6 +2305,9 @@ func (c *Controller) renderHomePanel(
 		}
 	}
 	regVal := conciseRegionLabel(st.ActiveRegion, cfg.StickyRegion, isConnected)
+	if isConnected && st.MultiExitActive {
+		regVal = multiExitBadgeSummary(st, extractRegionCode(st.ActiveRegion, cfg.StickyRegion))
+	}
 	addText("Режим", rectF{leftX + 12, 338, 122, 16}, th.Faint, fontSmall, alignLeft, true)
 	addText(modeVal, rectF{leftX + 12, 356, 122, 20}, modeInk, fontBodyBold, alignLeft, true)
 	addText("Выход", rectF{leftX + 138, 338, 118, 16}, th.Faint, fontSmall, alignRight, true)
@@ -2442,8 +2653,9 @@ func (c *Controller) renderHomePanel(
 	addText("Настроить в TG ↗", tgBtn, tgBtnInk, fontBadge, alignCenter, true)
 	addHit("tg-open", tgBtn, func() { c.TriggerTelegram() })
 
-	// 3b. Antigravity IDE Restart Quick-Action Card
+	// 3b. Antigravity IDE + Codex Desktop Restart Quick-Action Card
 	ideWarn := isIDELeakWarning(st, diagRep)
+	codexWarn := isCodexLeakWarning(st, diagRep)
 	ideCard := rectF{rightX, tgY + qaCardH + qaGap, rightW, qaCardH}
 	ideCardFill, ideCardBrd := th.Surface, th.Border
 	ideIconCol := th.Muted
@@ -2453,7 +2665,7 @@ func (c *Controller) renderHomePanel(
 		ideSub = "Перезапуск с прокси и патчем"
 		ideSubCol = th.Muted
 	}
-	if ideWarn {
+	if ideWarn || codexWarn {
 		ideCardFill, ideCardBrd = th.WarnSoft, th.WarnBorder
 		ideIconCol = th.Warn
 		ideSub = "Обход прокси · нужен перезапуск"
@@ -2462,15 +2674,38 @@ func (c *Controller) renderHomePanel(
 	if busyRestartIDE {
 		ideSub = "Перезапускаю IDE в туннеле…"
 		ideSubCol = th.Accent
+	} else if busyRestartCodex {
+		ideSub = "Перезапускаю Codex в туннеле…"
+		ideSubCol = th.Accent
 	}
 	canvas.DrawCard(px(ideCard.X), px(ideCard.Y), px(ideCard.W), px(ideCard.H), px(10), px(1), ideCardFill, ideCardBrd)
 	DrawIcon(canvas, "refresh", px(ideCard.X+14), px(ideCard.Y+iconOffY), px(16), ideIconCol)
-	addText("Antigravity IDE", rectF{ideCard.X + 38, ideCard.Y + titleOffY, rightW - 180, titleH}, th.Ink, fontBodyBold, alignLeft, true)
-	addText(ideSub, rectF{ideCard.X + 38, ideCard.Y + subOffY, rightW - 180, subH}, ideSubCol, fontSmall, alignLeft, true)
+	addText("Antigravity IDE · Codex", rectF{ideCard.X + 38, ideCard.Y + titleOffY, rightW - 224, titleH}, th.Ink, fontBodyBold, alignLeft, true)
+	addText(ideSub, rectF{ideCard.X + 38, ideCard.Y + subOffY, rightW - 224, subH}, ideSubCol, fontSmall, alignLeft, true)
 
-	ideBtn := rectF{ideCard.X + rightW - 132, ideCard.Y + btnOffY, 120, 28}
+	codexBtn := rectF{ideCard.X + rightW - 180, ideCard.Y + btnOffY, 68, 28}
+	codexBtnFill, codexBtnBrd, codexBtnInk := th.Well, th.BorderStrong, th.Ink
+	if codexWarn {
+		codexBtnFill, codexBtnBrd, codexBtnInk = Mix(th.WarnSoft, th.Warn, 0.16), th.WarnBorder, th.Warn
+		if hoverID == "home-restart-codex" {
+			codexBtnFill = Mix(th.WarnSoft, th.Warn, 0.28)
+		}
+	} else if busyRestartCodex {
+		codexBtnFill, codexBtnBrd, codexBtnInk = th.AccentSoft, th.AccentBorder, th.Accent
+	} else if hoverID == "home-restart-codex" {
+		codexBtnFill = th.SurfaceHover
+	}
+	canvas.DrawCard(px(codexBtn.X), px(codexBtn.Y), px(codexBtn.W), px(codexBtn.H), px(7), px(1), codexBtnFill, codexBtnBrd)
+	codexBtnLbl := "Codex"
+	if busyRestartCodex {
+		codexBtnLbl = "Запуск…"
+	}
+	addText(codexBtnLbl, codexBtn, codexBtnInk, fontBadge, alignCenter, true)
+	addHit("home-restart-codex", codexBtn, func() { c.TriggerRestartCodex() })
+
+	ideBtn := rectF{ideCard.X + rightW - 106, ideCard.Y + btnOffY, 94, 28}
 	ideBtnFill, ideBtnBrd, ideBtnInk := th.Well, th.BorderStrong, th.Ink
-	if ideWarn {
+	if ideWarn && !codexWarn {
 		ideBtnFill, ideBtnBrd, ideBtnInk = Mix(th.WarnSoft, th.Warn, 0.16), th.WarnBorder, th.Warn
 		if hoverID == "home-restart-ide" {
 			ideBtnFill = Mix(th.WarnSoft, th.Warn, 0.28)
@@ -2636,18 +2871,35 @@ func (c *Controller) renderHomePanel(
 		}
 	})
 
-	donBtn := rectF{float64(BaseWindowWidth) - pad - 220, 460, 220, 24}
-	if hoverID == "donate" {
-		canvas.DrawCard(px(donBtn.X), px(donBtn.Y), px(donBtn.W), px(donBtn.H), px(6), px(1), th.SurfaceHover, th.Border)
+	donateURL := strings.TrimSpace(st.DonateURL)
+	if donateURL == "" {
+		donateURL = strings.TrimSpace(DonateURL)
 	}
-	addText("Серверы бесплатны ·", rectF{donBtn.X + 6, donBtn.Y + 3, 114, 18}, th.Faint, fontSmall, alignRight, true)
-	DrawIcon(canvas, "heart", px(donBtn.X+126), px(donBtn.Y+6), px(13), th.Warn)
-	addText("Донат →", rectF{donBtn.X + 143, donBtn.Y + 3, 70, 18}, th.Warn, fontBadge, alignRight, true)
-	addHit("donate", donBtn, func() {
-		if c.hooks != nil {
-			c.hooks.OpenExternalURL(DonateURL)
+	if donateURL != "" || strings.TrimSpace(DonateCard) != "" {
+		donBtn := rectF{float64(BaseWindowWidth) - pad - 220, 460, 220, 24}
+		if hoverID == "donate" {
+			canvas.DrawCard(px(donBtn.X), px(donBtn.Y), px(donBtn.W), px(donBtn.H), px(6), px(1), th.SurfaceHover, th.Border)
 		}
-	})
+		addText("Серверы бесплатны ·", rectF{donBtn.X + 6, donBtn.Y + 3, 114, 18}, th.Faint, fontSmall, alignRight, true)
+		DrawIcon(canvas, "heart", px(donBtn.X+126), px(donBtn.Y+6), px(13), th.Warn)
+		addText("Донат →", rectF{donBtn.X + 143, donBtn.Y + 3, 70, 18}, th.Warn, fontBadge, alignRight, true)
+		addHit("donate", donBtn, func() {
+			c.SetPanel("donate")
+		})
+	}
+}
+
+// CopyDonateCard copies the support bank card number to the clipboard and shows a confirmation toast.
+func (c *Controller) CopyDonateCard() {
+	card := strings.TrimSpace(DonateCard)
+	if card == "" || c.hooks == nil {
+		return
+	}
+	if err := c.hooks.CopyToClipboard(card); err != nil {
+		c.setToast("Не удалось скопировать номер карты", "err")
+		return
+	}
+	c.setToast("Номер карты скопирован: "+card, "ok")
 }
 
 func isActiveUpdateState(state string) bool {
@@ -2667,6 +2919,24 @@ func isIDELeakWarning(st engine.StatusDTO, diagRep *diag.CausalReport) bool {
 		switch diagRep.RootCauseID {
 		case "CAUSE_IDE_LAUNCHED_BEFORE_TUNNEL", "CAUSE_AG_ENV_MISSING", "CAUSE_INELIGIBLE_TIERS":
 			return true
+		}
+	}
+	return false
+}
+
+func isCodexLeakWarning(st engine.StatusDTO, diagRep *diag.CausalReport) bool {
+	if st.ActiveIncident != nil && st.ActiveIncident.Kind == "ide_leaked" {
+		if strings.Contains(strings.ToLower(st.ActiveIncident.ID), "codex") ||
+			strings.Contains(strings.ToLower(st.ActiveIncident.Title), "codex") ||
+			st.ActiveIncident.ActionID == "restart_codex" {
+			return true
+		}
+	}
+	if diagRep != nil {
+		for _, a := range diagRep.Actions {
+			if a.Action == "restart_codex" {
+				return true
+			}
 		}
 	}
 	return false
@@ -2712,6 +2982,16 @@ func shortRegionLabel(code string) string {
 		return "Германия"
 	case "FI":
 		return "Финляндия"
+	case "US":
+		return "США"
+	case "GB", "UK":
+		return "Британия"
+	case "CH":
+		return "Швейцария"
+	case "PL":
+		return "Польша"
+	case "FR":
+		return "Франция"
 	default:
 		return strings.ToUpper(code)
 	}
@@ -2848,6 +3128,53 @@ func formatBytesShort(b int64) string {
 	}
 	mb := kb / 1024.0
 	return fmt.Sprintf("%.1f МБ", mb)
+}
+
+func multiExitBadgeSummary(st engine.StatusDTO, fallbackCode string) string {
+	seen := make(map[string]struct{}, 4)
+	codes := make([]string, 0, 4)
+	addCode := func(raw string) {
+		c := strings.ToUpper(strings.TrimSpace(raw))
+		if len(c) != 2 || c == "EU" {
+			return
+		}
+		if _, dup := seen[c]; dup {
+			return
+		}
+		seen[c] = struct{}{}
+		codes = append(codes, c)
+	}
+	if fb := strings.ToUpper(strings.TrimSpace(fallbackCode)); len(fb) == 2 {
+		addCode(fb)
+	}
+	if def, ok := st.ProviderRoutes["default"]; ok {
+		addCode(def.Region)
+	}
+	keys := make([]string, 0, len(st.ProviderRoutes))
+	for k := range st.ProviderRoutes {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		addCode(st.ProviderRoutes[k].Region)
+	}
+	if len(codes) >= 2 {
+		if len(codes) > 2 {
+			return fmt.Sprintf("Multi-AI (%s · %s)", codes[0], codes[1])
+		}
+		return fmt.Sprintf("Multi-AI (%s · %s)", codes[0], codes[1])
+	}
+	return "Multi-AI"
+}
+
+func parseAddrPort(addr string, fallback int) int {
+	_, portStr, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err == nil {
+		if p, pErr := strconv.Atoi(portStr); pErr == nil && p > 0 && p <= 65535 {
+			return p
+		}
+	}
+	return fallback
 }
 
 func mathClamp(v, lo, hi float64) float64 {

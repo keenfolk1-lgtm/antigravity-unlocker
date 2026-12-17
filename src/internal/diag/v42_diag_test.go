@@ -816,6 +816,14 @@ func TestEvaluateCausalityCLINeedsTUNAndPassportScope(t *testing.T) {
 			if len(rep.Actions) == 0 || rep.Actions[0].Action != "switch_smart_tun" || rep.Actions[0].ButtonLabel != "Точечный TUN" {
 				t.Fatalf("expected switch_smart_tun AdviceCard, got %+v", rep.Actions)
 			}
+			isCodex := strings.Contains(strings.ToLower(proc), "codex")
+			hasRestartCodex := len(rep.Actions) > 1 && rep.Actions[1].Action == "restart_codex"
+			if isCodex && !hasRestartCodex {
+				t.Fatalf("expected second AdviceCard restart_codex for %q, got %+v", proc, rep.Actions)
+			}
+			if !isCodex && hasRestartCodex {
+				t.Fatalf("did not expect restart_codex AdviceCard for %q, got %+v", proc, rep.Actions)
+			}
 			if rep.Nodes[3].ID != "hygiene" || rep.Nodes[3].Summary != "CLI без TUN" || rep.Nodes[3].State != "warn" {
 				t.Fatalf("unexpected hygiene node: %+v", rep.Nodes[3])
 			}

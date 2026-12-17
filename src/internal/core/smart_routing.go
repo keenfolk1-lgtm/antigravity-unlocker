@@ -2,6 +2,7 @@ package core
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -21,6 +22,38 @@ import (
 	"time"
 )
 
+// AIProvider identifies an AI service family for per-provider pulse telemetry and lazy multi-exit routing.
+type AIProvider string
+
+const (
+	AIProviderGemini  AIProvider = "gemini"
+	AIProviderClaude  AIProvider = "claude"
+	AIProviderOpenAI  AIProvider = "openai"
+	AIProviderDefault AIProvider = "default"
+)
+
+var trackedAIProviders = []AIProvider{
+	AIProviderGemini,
+	AIProviderClaude,
+	AIProviderOpenAI,
+}
+
+type providerTelemetry struct {
+	state     string
+	httpCode  int
+	latencyMs int64
+	checkedAt time.Time
+}
+
+// ProviderTelemetrySnapshot is an immutable snapshot of one AI provider's pulse state on a node.
+type ProviderTelemetrySnapshot struct {
+	State     string    `json:"state"`
+	HTTPCode  int       `json:"http_code,omitempty"`
+	LatencyMs int64     `json:"latency_ms,omitempty"`
+	CheckedAt time.Time `json:"checked_at,omitempty"`
+	Degraded  bool      `json:"degraded"`
+}
+
 type nodeTelemetry struct {
 	ewmaRTTMs   int64
 	probedRTT   bool
@@ -28,6 +61,7 @@ type nodeTelemetry struct {
 	online      bool
 	aiDegraded  bool
 	lastChecked time.Time
+	providers   map[AIProvider]providerTelemetry
 }
 
 // SmartNodeSelector ranks upstream nodes using per-endpoint EWMA RTT, AI provider pulse
@@ -84,6 +118,9 @@ func cloneNodeConfig(n NodeConfig) NodeConfig {
 	if len(n.Roles) > 0 {
 		n.Roles = append([]string(nil), n.Roles...)
 	}
+	if len(n.Pins) > 0 {
+		n.Pins = append([]string(nil), n.Pins...)
+	}
 	return n
 }
 
@@ -91,13 +128,52 @@ func isMediaRole(role string) bool {
 	return strings.EqualFold(strings.TrimSpace(role), "media")
 }
 
+func normalizeAIProvider(raw string) (AIProvider, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case string(AIProviderGemini):
+		return AIProviderGemini, true
+	case string(AIProviderClaude):
+		return AIProviderClaude, true
+	case string(AIProviderOpenAI):
+		return AIProviderOpenAI, true
+	default:
+		return AIProviderDefault, false
+	}
+}
+
+func isProviderPulseDegraded(p AIProviderPulse) bool {
+	st := strings.ToLower(strings.TrimSpace(p.Status))
+	return st == "down" || st == "geo_blocked" || st == "challenge" ||
+		p.HTTPCode == 403 || p.HTTPCode == 451 || p.HTTPCode == 429
+}
+
+func isProviderTelemetryDegraded(pt providerTelemetry) bool {
+	st := strings.ToLower(strings.TrimSpace(pt.state))
+	return st == "down" || st == "geo_blocked" || st == "challenge" ||
+		pt.httpCode == 403 || pt.httpCode == 451 || pt.httpCode == 429
+}
+
+func normalizeProviderPulseState(p AIProviderPulse) string {
+	st := strings.ToLower(strings.TrimSpace(p.Status))
+	if st == "" || (st == "ok" && isProviderPulseDegraded(p)) {
+		switch p.HTTPCode {
+		case 403, 451:
+			return "geo_blocked"
+		case 429:
+			return "challenge"
+		default:
+			if st == "" {
+				return "unknown"
+			}
+		}
+	}
+	return st
+}
+
 func isAIPulseDegraded(pulse AIPulseResponse) bool {
 	for k, p := range pulse.Providers {
-		switch strings.ToLower(strings.TrimSpace(k)) {
-		case "claude", "openai", "gemini":
-			if strings.EqualFold(strings.TrimSpace(p.Status), "down") || p.HTTPCode == 403 || p.HTTPCode == 429 {
-				return true
-			}
+		if _, ok := normalizeAIProvider(k); ok && isProviderPulseDegraded(p) {
+			return true
 		}
 	}
 	return false
@@ -160,6 +236,343 @@ func (s *SmartNodeSelector) RecordAIPulse(node NodeConfig, pulse AIPulseResponse
 	}
 	st.aiDegraded = degraded
 	st.lastChecked = now
+	if len(pulse.Providers) > 0 {
+		if st.providers == nil {
+			st.providers = make(map[AIProvider]providerTelemetry, len(pulse.Providers))
+		}
+		for k, p := range pulse.Providers {
+			prov, ok := normalizeAIProvider(k)
+			if !ok {
+				continue
+			}
+			st.providers[prov] = providerTelemetry{
+				state:     normalizeProviderPulseState(p),
+				httpCode:  p.HTTPCode,
+				latencyMs: p.LatencyMs,
+				checkedAt: now,
+			}
+		}
+	}
+}
+
+const aiDegradedCooldown = 10 * time.Minute
+
+func hostFromStatsKey(k string) string {
+	kh, _, err := net.SplitHostPort(k)
+	if err != nil {
+		kh = k
+	}
+	return strings.ToLower(strings.TrimSpace(kh))
+}
+
+// IsHostAIDegraded reports whether host recently reported an AI geo-block/degraded pulse.
+func (s *SmartNodeSelector) IsHostAIDegraded(host string) bool {
+	if s == nil {
+		return false
+	}
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" {
+		return false
+	}
+	now := time.Now()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for k, st := range s.stats {
+		if st == nil || !st.aiDegraded {
+			continue
+		}
+		if !st.lastChecked.IsZero() && now.Sub(st.lastChecked) > aiDegradedCooldown {
+			continue
+		}
+		if strings.EqualFold(hostFromStatsKey(k), h) {
+			return true
+		}
+	}
+	return false
+}
+
+// ProviderStateForHost returns the freshest non-expired (10m TTL) pulse telemetry for (host, prov).
+func (s *SmartNodeSelector) ProviderStateForHost(host string, prov AIProvider) (ProviderTelemetrySnapshot, bool) {
+	if s == nil {
+		return ProviderTelemetrySnapshot{}, false
+	}
+	normProv, ok := normalizeAIProvider(string(prov))
+	if !ok {
+		return ProviderTelemetrySnapshot{}, false
+	}
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" {
+		return ProviderTelemetrySnapshot{}, false
+	}
+	now := time.Now()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.providerStateForHostLocked(h, normProv, now)
+}
+
+func (s *SmartNodeSelector) providerStateForHostLocked(normHost string, prov AIProvider, now time.Time) (ProviderTelemetrySnapshot, bool) {
+	var best providerTelemetry
+	found := false
+	for k, st := range s.stats {
+		if st == nil || len(st.providers) == 0 {
+			continue
+		}
+		if !strings.EqualFold(hostFromStatsKey(k), normHost) {
+			continue
+		}
+		pt, ok := st.providers[prov]
+		if !ok {
+			continue
+		}
+		if !pt.checkedAt.IsZero() && now.Sub(pt.checkedAt) > aiDegradedCooldown {
+			continue
+		}
+		if !found || pt.checkedAt.After(best.checkedAt) {
+			best = pt
+			found = true
+		}
+	}
+	if !found {
+		return ProviderTelemetrySnapshot{}, false
+	}
+	return ProviderTelemetrySnapshot{
+		State:     best.state,
+		HTTPCode:  best.httpCode,
+		LatencyMs: best.latencyMs,
+		CheckedAt: best.checkedAt,
+		Degraded:  isProviderTelemetryDegraded(best),
+	}, true
+}
+
+// IsHostProviderDegraded reports whether host is currently degraded specifically for prov.
+// When prov is empty or "default", it falls back to IsHostAIDegraded for backward compatibility.
+func (s *SmartNodeSelector) IsHostProviderDegraded(host string, prov AIProvider) bool {
+	if s == nil {
+		return false
+	}
+	if prov == "" || prov == AIProviderDefault {
+		return s.IsHostAIDegraded(host)
+	}
+	snap, ok := s.ProviderStateForHost(host, prov)
+	return ok && snap.Degraded
+}
+
+// ProviderCountsForHost partitions tracked AI providers on host into degraded and healthy slices (10m TTL).
+func (s *SmartNodeSelector) ProviderCountsForHost(host string) (degraded []AIProvider, healthy []AIProvider) {
+	if s == nil {
+		return nil, nil
+	}
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" {
+		return nil, nil
+	}
+	now := time.Now()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, prov := range trackedAIProviders {
+		snap, ok := s.providerStateForHostLocked(h, prov, now)
+		if !ok {
+			continue
+		}
+		if snap.Degraded {
+			degraded = append(degraded, prov)
+		} else {
+			healthy = append(healthy, prov)
+		}
+	}
+	return degraded, healthy
+}
+
+// BestCandidateForProvider selects the highest-ranked candidate node that is NOT excluded,
+// NOT known offline, and NOT degraded for prov (allowing partially-healthy nodes where a
+// different AI provider is degraded).
+func (s *SmartNodeSelector) BestCandidateForProvider(prov AIProvider, candidates []NodeConfig, excludeHosts []string) (NodeConfig, bool) {
+	if len(candidates) == 0 {
+		return NodeConfig{}, false
+	}
+	normProv, isTracked := normalizeAIProvider(string(prov))
+	excludeSet := make(map[string]struct{}, len(excludeHosts))
+	for _, h := range excludeHosts {
+		nh := strings.ToLower(strings.TrimSpace(h))
+		if kh, _, err := net.SplitHostPort(nh); err == nil {
+			nh = strings.ToLower(strings.TrimSpace(kh))
+		}
+		if nh != "" {
+			excludeSet[nh] = struct{}{}
+		}
+	}
+
+	type candRank struct {
+		node        NodeConfig
+		tier        int // 0=known healthy for prov, 1=unknown & globally clean, 2=unknown & other prov degraded
+		rttGroup    int // 0=probed RTT, 1=unprobed
+		ewmaRTTMs   int64
+		provLatMs   int64
+		origIdx     int
+	}
+
+	now := time.Now()
+	var ranked []candRank
+	if s != nil {
+		s.mu.RLock()
+	}
+	for i, c := range candidates {
+		h := strings.ToLower(strings.TrimSpace(c.Host))
+		if h == "" {
+			continue
+		}
+		if _, excluded := excludeSet[h]; excluded {
+			continue
+		}
+		var st *nodeTelemetry
+		if s != nil {
+			st = s.stats[nodeEndpointKey(c)]
+		}
+		if st != nil && st.probeKnown && !st.online {
+			continue
+		}
+
+		tier := 1
+		var provLat int64
+		if s != nil && isTracked {
+			if pSnap, ok := s.providerStateForHostLocked(h, normProv, now); ok {
+				if pSnap.Degraded {
+					continue
+				}
+				tier = 0
+				provLat = pSnap.LatencyMs
+			} else if st != nil && st.aiDegraded && (st.lastChecked.IsZero() || now.Sub(st.lastChecked) <= aiDegradedCooldown) {
+				tier = 2
+			}
+		} else if s != nil && st != nil && st.aiDegraded && (st.lastChecked.IsZero() || now.Sub(st.lastChecked) <= aiDegradedCooldown) {
+			continue
+		}
+
+		rttGroup := 1
+		var ewma int64
+		if st != nil && st.probedRTT && st.ewmaRTTMs > 0 {
+			rttGroup = 0
+			ewma = st.ewmaRTTMs
+		}
+		ranked = append(ranked, candRank{
+			node:      cloneNodeConfig(c),
+			tier:      tier,
+			rttGroup:  rttGroup,
+			ewmaRTTMs: ewma,
+			provLatMs: provLat,
+			origIdx:   i,
+		})
+	}
+	if s != nil {
+		s.mu.RUnlock()
+	}
+	if len(ranked) == 0 {
+		return NodeConfig{}, false
+	}
+
+	sort.SliceStable(ranked, func(i, j int) bool {
+		a, b := ranked[i], ranked[j]
+		if a.tier != b.tier {
+			return a.tier < b.tier
+		}
+		if a.rttGroup != b.rttGroup {
+			return a.rttGroup < b.rttGroup
+		}
+		if a.rttGroup == 0 && a.ewmaRTTMs != b.ewmaRTTMs {
+			return a.ewmaRTTMs < b.ewmaRTTMs
+		}
+		if a.provLatMs > 0 && b.provLatMs > 0 && a.provLatMs != b.provLatMs {
+			return a.provLatMs < b.provLatMs
+		}
+		return a.origIdx < b.origIdx
+	})
+	return ranked[0].node, true
+}
+
+// ProviderHealthSnapshot returns a defensive deep copy of non-expired per-host AI provider health.
+func (s *SmartNodeSelector) ProviderHealthSnapshot() map[string]map[AIProvider]ProviderTelemetrySnapshot {
+	if s == nil {
+		return nil
+	}
+	now := time.Now()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string]map[AIProvider]ProviderTelemetrySnapshot)
+	for k, st := range s.stats {
+		if st == nil || len(st.providers) == 0 {
+			continue
+		}
+		host := hostFromStatsKey(k)
+		if host == "" {
+			continue
+		}
+		for prov, pt := range st.providers {
+			if !pt.checkedAt.IsZero() && now.Sub(pt.checkedAt) > aiDegradedCooldown {
+				continue
+			}
+			hostMap := out[host]
+			if hostMap == nil {
+				hostMap = make(map[AIProvider]ProviderTelemetrySnapshot, len(st.providers))
+				out[host] = hostMap
+			}
+			if prev, exists := hostMap[prov]; !exists || pt.checkedAt.After(prev.CheckedAt) {
+				hostMap[prov] = ProviderTelemetrySnapshot{
+					State:     pt.state,
+					HTTPCode:  pt.httpCode,
+					LatencyMs: pt.latencyMs,
+					CheckedAt: pt.checkedAt,
+					Degraded:  isProviderTelemetryDegraded(pt),
+				}
+			}
+		}
+	}
+	return out
+}
+
+// ProbePWP5SessionAIPulse queries diag.internal.pixel:443 AI_PULSE in-band over an active PWP-5 session
+// and records the resulting AI provider health in SmartNodeSelector.
+func (s *SmartNodeSelector) ProbePWP5SessionAIPulse(ctx context.Context, sess *PWP5Session, node NodeConfig) (AIPulseResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return AIPulseResponse{}, err
+	}
+	if sess == nil || sess.Closed() {
+		return AIPulseResponse{}, errors.New("ai-pulse: pwp5 session closed")
+	}
+	pCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+
+	st, err := sess.OpenStream(pCtx, "diag.internal.pixel:443", []byte("AI_PULSE\n"))
+	if err != nil {
+		return AIPulseResponse{}, fmt.Errorf("ai-pulse pwp5 open: %w", err)
+	}
+	defer st.Close()
+	stopAbort := context.AfterFunc(pCtx, func() { _ = st.Close() })
+	defer stopAbort()
+
+	dl := time.Now().Add(4 * time.Second)
+	if cdl, ok := pCtx.Deadline(); ok && cdl.Before(dl) {
+		dl = cdl
+	}
+	_ = st.SetDeadline(dl)
+
+	body, rErr := io.ReadAll(io.LimitReader(st, 64*1024))
+	if rErr != nil && len(body) == 0 {
+		return AIPulseResponse{}, fmt.Errorf("ai-pulse pwp5 read: %w", rErr)
+	}
+	var parsed AIPulseResponse
+	if uErr := json.Unmarshal(bytes.TrimSpace(body), &parsed); uErr != nil || len(parsed.Providers) == 0 {
+		return AIPulseResponse{}, fmt.Errorf("ai-pulse pwp5 invalid json: %v", uErr)
+	}
+	if parsed.Node == "" {
+		parsed.Node = node.Name
+	}
+	if s != nil {
+		s.RecordAIPulse(node, parsed)
+	}
+	return parsed, nil
 }
 
 // NodeEWMA returns the smoothed EWMA RTT in milliseconds for node if probed, or 0 if unknown.
@@ -575,28 +988,33 @@ func (s *SmartNodeSelector) probeHTTPNodeAIPulse(ctx context.Context, node NodeC
 	if port <= 0 {
 		port = 443
 	}
-	sni := strings.TrimSpace(node.SNI)
-	if sni == "" {
-		sni = DefaultSNI
-	}
-
-	utlsProfile := ""
-	var pins []string
-	if cfg != nil {
-		utlsProfile = cfg.V2.UTLSProfile
-		pins = cfg.PinnedSPKI
-	}
-	secret := node.Secret
-	if secret == "" && cfg != nil {
+	resolvedNode := cloneNodeConfig(node)
+	if cfg != nil && (len(resolvedNode.Pins) == 0 || strings.TrimSpace(resolvedNode.Secret) == "") {
 		for _, n := range cfg.Nodes {
-			if sameEndpoint(n, node) && n.Secret != "" {
-				secret = n.Secret
+			if sameEndpoint(n, resolvedNode) {
+				if len(resolvedNode.Pins) == 0 && len(n.Pins) > 0 {
+					resolvedNode.Pins = append([]string(nil), n.Pins...)
+				}
+				if strings.TrimSpace(resolvedNode.Secret) == "" && strings.TrimSpace(n.Secret) != "" {
+					resolvedNode.Secret = strings.TrimSpace(n.Secret)
+				}
+				if strings.TrimSpace(resolvedNode.SNI) == "" && strings.TrimSpace(n.SNI) != "" {
+					resolvedNode.SNI = strings.TrimSpace(n.SNI)
+				}
 				break
 			}
 		}
-		if secret == "" {
-			secret = cfg.ActiveNode.Secret
-		}
+	}
+
+	sni := nodeEffectiveSNI(resolvedNode, DefaultSNI)
+	utlsProfile := ""
+	if cfg != nil {
+		utlsProfile = cfg.V2.UTLSProfile
+	}
+	pins := nodeEffectivePins(resolvedNode, cfg)
+	secret := nodeEffectiveSecret(resolvedNode, "")
+	if secret == "" && cfg != nil {
+		secret = cfg.ActiveNode.Secret
 	}
 
 	var lastErr error

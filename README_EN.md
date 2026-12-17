@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest"><strong>Download (v4.2.10)</strong></a>
+  <a href="https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest"><strong>Download (v4.4.0)</strong></a>
   &nbsp;&middot;&nbsp;
   <a href="https://keenfolk1-lgtm.github.io/antigravity-unlocker/"><strong>Project Website</strong></a>
   &nbsp;&middot;&nbsp;
@@ -32,12 +32,12 @@
 
 ---
 
-**PixelTunnel v4.2** is a cross-platform open-source split-tunneling proxy and region unlocker for Windows, macOS, and Linux. It routes traffic for AI IDEs, coding CLI agents, and selected websites through a Go Chrome uTLS tunnel while keeping local networks and domestic sites direct.
+**PixelTunnel v4.4** is a cross-platform open-source split-tunneling proxy and region unlocker for Windows, macOS, and Linux. It routes traffic for AI IDEs, coding CLI agents, and selected websites through a Go Chrome uTLS tunnel while keeping local networks and domestic sites direct.
 
-On Windows, the entire app compiles into a single ~13 MB pure-Go Win32 GDI executable (`PixelTunnel_v4.exe`) with zero runtime dependencies (no .NET Framework, no Node.js, and no WebView2). On macOS and Linux, it runs as a standalone CLI daemon (`HTTP/PAC :17890`, `SOCKS5h :17891`).
+On Windows, the entire app compiles into a single ~13 MB pure-Go Win32 GDI executable (`PixelTunnel_v4.exe`) with zero runtime dependencies (no .NET Framework, no Node.js, and no WebView2). On macOS and Linux, it runs as a standalone CLI daemon (`HTTP/PAC :17900`, `SOCKS5h :17898`).
 
 > **Interactive Project Website (Smart PAC Inspector & Live Prism):** [keenfolk1-lgtm.github.io/antigravity-unlocker](https://keenfolk1-lgtm.github.io/antigravity-unlocker/)
-> **Updates & Support:** [Telegram · PixelTunnel](https://t.me/+DLRXwh4-IphlOTFi) · [pixelstore.space](https://pixelstore.space/) · [Donate to keep free servers running](https://ai.pixelstore.space/donate)
+> **Updates & Support:** [Telegram · PixelTunnel](https://t.me/+DLRXwh4-IphlOTFi) · [pixelstore.space](https://pixelstore.space/)
 
 ## Interface
 
@@ -68,8 +68,8 @@ On Windows, the entire app compiles into a single ~13 MB pure-Go Win32 GDI execu
 ### Windows (x64)
 
 1. Download `PixelTunnel_v4.exe` from [GitHub Releases](https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest).
-2. Run the executable and click the start button. Free servers work out of the box with no license key required.
-3. Existing v3.1.0 PRO keys and custom domains are imported automatically in read-only mode.
+2. Run the executable and click the start button. All AI tools and IDEs work free out of the box with no license key required.
+3. Existing v3.1.0 custom domains are imported automatically in read-only mode.
 
 ### macOS (Apple Silicon / Intel) and Linux (x64 / ARM64)
 
@@ -80,7 +80,7 @@ curl -fsSL https://raw.githubusercontent.com/keenfolk1-lgtm/antigravity-unlocker
 Common commands:
 
 ```sh
-pixeltunnel start            # start the tunnel, HTTP/PAC (:17890), and SOCKS5h (:17891)
+pixeltunnel start            # start the tunnel, HTTP/PAC (:17900), and SOCKS5h (:17898)
 pixeltunnel status           # show active exit node, transport, and latency
 pixeltunnel doctor           # run network, DPI/TSPU, and AI API checks
 eval "$(pixeltunnel env)"    # export HTTP_PROXY/HTTPS_PROXY/ALL_PROXY and AG_LS_PROXY for CLI agents
@@ -90,7 +90,7 @@ eval "$(pixeltunnel env)"    # export HTTP_PROXY/HTTPS_PROXY/ALL_PROXY and AG_LS
 
 - **Google Antigravity 2.0 / IDE, Google AI Studio, and Gemini CLI:** fixes `Your current account is not eligible`, `User location is not supported for the API use`, `HTTP 403`, Google OAuth2 sign-in timeouts, and MCP registry failures.
 - **Coding agents and desktop AI tools:** Cursor, Claude Code, Codex CLI, Windsurf, ChatGPT, Claude, GitHub Copilot, Perplexity, Midjourney, Suno, and ElevenLabs.
-- **Telegram Desktop & social apps:** built-in local SOCKS5 proxy (`127.0.0.1:17891`) with one-click Telegram Desktop setup, plus optional routing for Spotify, X, Instagram, LinkedIn, and Canva.
+- **Telegram Desktop & social apps:** built-in local SOCKS5 proxy (`127.0.0.1:17898`) with one-click Telegram Desktop setup, plus optional routing for Spotify, X, Instagram, LinkedIn, and Canva.
 - **16KB DPI/TSPU throttling on Cloudflare:** adaptive PWP-5 switches between `Phantom-TLS` and short chunked `Hydra-16` framing automatically.
 - **Coexistence with `Zapret` (`winws.exe`) and `GoodbyeDPI`:** YouTube and Discord stay `DIRECT` by default, and local TLS splitting turns off automatically (`No-Split`) when WinDivert is detected.
 
@@ -106,14 +106,14 @@ eval "$(pixeltunnel env)"    # export HTTP_PROXY/HTTPS_PROXY/ALL_PROXY and AG_LS
 
 | Mode | Platforms | Scope | Key Highlights |
 | --- | --- | --- | --- |
-| **Smart PAC** *(default)* | Windows, macOS, Linux | AI APIs, IDEs, Telegram, custom domains | Zero-DNS PAC on `http://127.0.0.1:17890/proxy.pac`, syncs `AG_LS_PROXY` for running Antigravity `language_server` without restart, bypasses LAN & `.ru`/`.рф`/`.su`/`.by` |
-| **Full PC (Wintun TUN)** | Windows 10/11 | System-wide IPv4 TCP/DNS (LAN bypassed) | Captures CLI tools and child processes that ignore WinINet PAC rules; includes 4-step Wintun self-healing |
-| **CLI + WSL2** | macOS, Linux, WSL2 | Terminal & WSL2 bridge | `HTTP/PAC :17890`, `SOCKS5h :17891`, and `eval "$(pixeltunnel env)"` on Unix; binds to `vEthernet (WSL)` (`172.16.0.0/12`) on Windows without exposing `0.0.0.0` |
+| **Smart PAC** *(default)* | Windows, macOS, Linux | AI APIs, IDEs, Telegram, custom domains | Zero-DNS PAC on `http://127.0.0.1:17900/proxy.pac`, syncs `AG_LS_PROXY` for running Antigravity `language_server` without restart, bypasses LAN & `.ru`/`.рф`/`.su`/`.by` |
+| **Smart / Full PC (Wintun TUN)** | Windows 10/11 | Selective AI/IDE or system-wide IPv4 TCP/DNS (LAN bypassed) | Captures CLI tools and child processes that ignore WinINet PAC rules; includes 4-step Wintun self-healing |
+| **CLI + WSL2** | macOS, Linux, WSL2 | Terminal & WSL2 bridge | `HTTP/PAC :17900`, `SOCKS5h :17898`, and `eval "$(pixeltunnel env)"` on Unix; binds to `vEthernet (WSL)` (`172.16.0.0/12`) on Windows without exposing `0.0.0.0` |
 
 ## What Changed in v4.2
 
 - **Linux CLI, Google Terms Geo Probe & Cross-Platform Updater (v4.2.10):** added native Linux CLI commands (`start`/`stop`/`status`/`doctor`/`env`/`activate`), release binaries for `linux/amd64` and `linux/arm64` with ELF/Mach-O update verification, Google Terms region-block diagnostics, and updated default cluster routing to `FI` (`78.17.144.143`).
-- **Smart Selective TUN by Default (v4.2.9):** enabled Smart TUN (`FullTUN=false`) by default with a «Full PC (VPN)» toggle, fixed CLI SNI peeking, and added live DNS cache flushing.
+- **Smart Selective TUN & «Full PC (VPN)» Toggle (v4.2.9):** added Smart TUN (`FullTUN=false`) with a «Full PC (VPN)» toggle, fixed CLI SNI peeking, and added live DNS cache flushing (`Smart PAC` remains the zero-UAC default on fresh installs).
 - **1-Click Antigravity 2.0 IDE Restart & Controlled Updates (v4.2.8):** added a «Restart IDE» action (Home, Diagnostics, system tray) with full Antigravity 2.0 support (`resources\bin\language_server.exe`, `AG_LS_PROXY`, `inexigible_tiers`, `--proxy-server`, `--disable-quic`); replaced silent auto-updates with an interactive «Update available …» banner («Update» / «×») that auto-reconnects (`--connect`) after manual upgrade; fixed Antigravity 2.0 `language_server.log` diagnostics (`CAUSE_IDE_LAUNCHED_BEFORE_TUNNEL`) and TUN UAC relaunch (`-replace`).
 - **Dynamic UI Version Badge & Updated Node Pool (v4.2.7):** header version badge and tray tooltip now render `core.AppVersion` (`v4.2.7`) dynamically instead of a hardcoded `v4.2` label, with embedded manifest `embedded_nodes_v3.enc` updated to `v179606023` (`NL`, `AT`, `FI`).
 - **Multi-Row Regions, Anti-Drop PWP-5 Stability & Live Node Adoption (v4.2.6):** lifted the 3-region cap in the UI grid (`AUTO`, `NL`, `AT`, `SE`, `FI`); moved `errPWP5SoftDegradation` to a 10s cadence with ACK-progress guards while keeping the last surviving live session open when no healthy alternative is reachable; filtered DNS aliases resolving to degraded IPs, added 36 KB gating for MBB `PWP5-Mux`, `60s`/`90s` plain-HTTP idle deadlines, and automatic Make-Before-Break adoption of faster newly added servers (`ReevaluateManifestUpdate`).
@@ -142,3 +142,10 @@ Run Go unit tests on any OS:
 cd src
 PIXEL_TEST_LOCAL_SANDBOX=1 go test -v ./...
 ```
+
+## Support the Project
+
+All bypass servers and updates are free. If PixelTunnel helps you, you can support VPS hosting costs:
+
+- **Telegram Tribute:** [t.me/tribute/app?startapp=dU4B](https://t.me/tribute/app?startapp=dU4B)
+- **Card (MIR):** `2200 1537 7651 3229`

@@ -1,20 +1,21 @@
-# PixelTunnel v4.2.10
+# PixelTunnel v4.4.0
 - Скачать: https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest
 - Open-source split-tunneling прокси (Go): AI/IDE/TG/свои домены->туннель; .ru/.рф/.su/.by/банки/LAN->DIRECT.
-- Без ключа (продажа закрыта, донат https://ai.pixelstore.space/donate). Legacy PRO v3.1.0: Win берет сам (поля ключа в UI нет); CLI `pixeltunnel activate <key>` лишь отмечает.
+- Без ключа (серверы бесплатны). Поддержка проекта (кнопка "Донат" в футере): Telegram Tribute https://t.me/tribute/app?startapp=dU4B или карта МИР 2200 1537 7651 3229.
 
 ## Windows (PixelTunnel_v4.exe)
 - 1 EXE (~13МБ, Go Win32 GDI, без .NET/WebView2); SmartScreen: SHA256SUMS.txt.
-- Шапка: v4.2.10, "Диагностика", "Настройки", тема, × (трей; выход: "Выйти из PixelTunnel"/трей->"Выход").
-- Главный: "Запустить туннель"/"Остановить туннель"; плашка "Доступна версия" ("Обновить"/"×").
+- Шапка: v4.4.0, "Диагностика", "Настройки", тема, × (трей; выход: "Выйти из PixelTunnel"/трей->"Выход").
+- Главный: "Запустить туннель"/"Остановить туннель"; плашка "Доступна версия" ("Обновить"/"×"); футер: Telegram-канал + "Донат ->" (экран "Поддержать проект": Tribute и копирование карты).
 - Режимы: "Точечный (PAC)" (дефолт, :17890/proxy.pac, "Свои домены") | "Точечный (TUN)" (TUN-дефолт: AI/Codex/Claude/IDE, UAC) + "Весь ПК (VPN): Выкл/Вкл"->"Весь ПК (TUN)" (IPv4 кроме РФ/LAN, сброс DNS).
-- "Страна выхода": до 8 чипов (AUTO, FI, NL, AT, SE..., обн. 5м).
-- Быстрые действия: "Telegram · SOCKS5" (:17891, "Настроить в TG"); "Рестарт IDE" (гл./Диагностика/трей: Antigravity 2.0, --proxy-server, --disable-quic, AG_LS_PROXY, language_server.exe).
-- "Домены и трафик": "Добавить", "Проверить сайт"->"+ Добавить всё".
-- "Диагностика" (3.0): 5 узлов, 4 сервиса (Antigravity/Gemini/Claude/TG), "Проверить заново", "Починить автоматически" (AutoFix), "Отчёт .txt" (без секретов).
-- "Настройки": сис.прокси, Fail-closed, автозапуск, трей, тема; "Профиль обхода DPI": "Авто" (Phantom-TLS), "Анти-16КБ" (Hydra-16/stealth), "Резерв CF" (ip-bypass).
+- "Страна выхода": до 8 чипов (AUTO, FI Финляндия, SE Швеция, NL Нидерланды, US США и др., обн. 5м).
+- Multi-Exit по AI-провайдерам: при 403/гео-блоке одного провайдера (Gemini/Claude/OpenAI) клиент сам открывает доп. выход на чистом узле для него; в окне "Чистый вход (OAuth)" сворачивает всё на 1 IP; при Fail-closed границы страны не нарушаются.
+- Быстрые действия: "Telegram · SOCKS5" (:17891, "Настроить в TG"); "Рестарт IDE" (Antigravity 2.0, --proxy-server, --disable-quic, AG_LS_PROXY, без http.proxyStrictSSL=false); "Рестарт Codex" (Codex Desktop через PAC, Standalone + MSIX).
+- "Домены и трафик": "Добавить", умная "Проверить сайт" (DNS-подмена vs DoH, блок ТСПУ DIRECT_BLOCKED, 403 гео-блок GEO_403_NODE->"Сменить узел", связанные CDN/Auth->"+ В обход") и авто-блок "Заблокированы (RouteRadar)" с добавлением в 1 клик.
+- "Диагностика" (3.0): 5 узлов, 4 сервиса (Antigravity/Gemini/Claude/TG), IPv6-проверка утечек (AF_INET6), пассивные советы для Claude/Cursor/Windsurf/Gemini, "Проверить заново", "Починить автоматически" (AutoFix), "Отчёт .txt" (без секретов).
+- "Настройки": 4 тумблера (сис.прокси, Fail-closed, автозапуск, трей), тема; "Профиль обхода DPI": "Авто" (Phantom-TLS Multi-SNI), "Анти-16КБ" (Hydra-16/stealth, быстрый 1.2с детектор 16КБ), "Резерв CF" (ip-bypass).
 - Zapret/GoodbyeDPI: PAC->YouTube/Discord DIRECT + авто No-Split (winws.exe/WinDivert); с TUN конфликт->PAC.
-- WSL2/CLI: vEthernet (WSL) 172.16.0.0/12; PS: "Точечный (TUN)" или HTTP_PROXY/HTTPS_PROXY=http://127.0.0.1:17890, ALL_PROXY=socks5h://127.0.0.1:17891.
+- CLI на Windows: "Точечный (TUN)", "Рестарт Codex" (для Codex Desktop), или HTTP_PROXY/HTTPS_PROXY=http://127.0.0.1:17890, ALL_PROXY=socks5h://127.0.0.1:17891.
 
 ## macOS и Linux (только CLI)
 - Установка: `curl -fsSL https://raw.githubusercontent.com/keenfolk1-lgtm/antigravity-unlocker/main/install.sh | sh` (~/.local/bin/pixeltunnel, SHA256SUMS.txt).
@@ -32,10 +33,10 @@
 - CAUSE_TUN_ZAPRET_CONFLICT: PAC; CAUSE_TUN_ADMIN_REQUIRED: UAC/PAC; CAUSE_TUN_INACTIVE/CAUSE_TUN_ADAPTER_DOWN: AutoFix/wintun.dll в искл. АВ/PAC; CAUSE_TUN_IPV6_LEAK: PAC/откл. IPv6.
 - CAUSE_AV_SSL_MITM (SSL АВ): PixelTunnel_v4.exe в искл.; CAUSE_HOSTS_OVERRIDE (etc\hosts): убрать AI.
 - CAUSE_AG_ENV_MISSING (AG_LS_PROXY), CAUSE_IDE_LAUNCHED_BEFORE_TUNNEL: "Рестарт IDE" (Win)/рестарт IDE + `eval "$(pixeltunnel env)"` (Unix).
-- CAUSE_CLI_NEEDS_TUN (codex/claude/gemini/cursor/windsurf): "Точечный (TUN)" (Win)/`eval "$(pixeltunnel env)"` (Unix).
+- CAUSE_CLI_NEEDS_TUN (codex/claude/gemini/cursor/windsurf): "Точечный (TUN)" или "Рестарт Codex" (Win)/`eval "$(pixeltunnel env)"` (Unix).
 - CAUSE_GOOGLE_TERMS_DIRECT_BYPASS (google.com в custom_direct): убрать в "Домены".
 - CAUSE_AI_GEOBLOCK_403 (403/Google Terms): сменить "Страну выхода"/AutoFix.
-- CAUSE_SITE_BLOCKED (DIRECT/нет CDN): "Домены"->"Проверить сайт"->"+ Добавить всё".
+- CAUSE_SITE_BLOCKED (DIRECT/нет CDN): "Домены"->"Проверить сайт"->"+ В обход" (или RouteRadar).
 - CAUSE_TSPU_16KB: "Анти-16КБ"/"Резерв CF"; залип Hydra-16 (HEALTHY/CF_ONLY_16KB)->"Авто".
 - CAUSE_INELIGIBLE_TIERS: "Рестарт IDE"+"Чистый вход" (--disable-quic).
 - CAUSE_TELEGRAM_SOCKS: туннель вкл? "Настроить в TG" (порт). CAUSE_IDLE: "Запустить туннель"/`pixeltunnel start`.

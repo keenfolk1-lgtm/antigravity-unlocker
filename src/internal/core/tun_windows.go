@@ -775,28 +775,29 @@ func (c *TUNController) handleRelayTCPConn(ctx context.Context, pktProc *TUNPack
 			latMs = snap.PingMs
 		}
 	}
+	action := strings.ToUpper(strings.TrimSpace(decision.Action))
+	if action == "" {
+		action = "DIRECT"
+	}
 	var radarSeq uint64
 	if c.opts.Radar != nil {
 		errStr := ""
 		if err != nil {
 			errStr = err.Error()
 		}
-		action := strings.ToUpper(strings.TrimSpace(decision.Action))
-		if action == "" {
-			action = "DIRECT"
-		}
 		radarSeq = c.opts.Radar.Record(RouteRadarEntry{
-			PID:     pid,
-			Process: proc,
-			Domain:  radarDomain,
-			Port:    port,
-			Proto:   "TUN-TCP",
-			Action:  action,
-			Rule:    decision.Rule,
-			Node:    nodeUsed,
-			Role:    decision.Role,
-			PingMs:  latMs,
-			Error:   errStr,
+			PID:              pid,
+			Process:          proc,
+			Domain:           radarDomain,
+			Port:             port,
+			Proto:            "TUN-TCP",
+			Action:           action,
+			Rule:             decision.Rule,
+			Node:             nodeUsed,
+			Role:             decision.Role,
+			PingMs:           latMs,
+			Error:            errStr,
+			SuspectedBlocked: isSuspectedBlockError(action, radarDomain, errStr),
 		})
 	}
 	if err != nil || upstream == nil {
@@ -809,29 +810,7 @@ func (c *TUNController) handleRelayTCPConn(ctx context.Context, pktProc *TUNPack
 	})
 	defer stopCloseUpstream()
 
-	var upBytes, downBytes atomic.Int64
-	var copyWg sync.WaitGroup
-	copyWg.Add(2)
-	go func() {
-		defer copyWg.Done()
-		n, _ := io.Copy(upstream, clientConn)
-		upBytes.Store(n)
-		if cw, ok := upstream.(interface{ CloseWrite() error }); ok {
-			_ = cw.CloseWrite()
-		}
-	}()
-	go func() {
-		defer copyWg.Done()
-		n, _ := io.Copy(clientConn, upstream)
-		downBytes.Store(n)
-		if cw, ok := clientConn.(interface{ CloseWrite() error }); ok {
-			_ = cw.CloseWrite()
-		}
-	}()
-	copyWg.Wait()
-	if c.opts.Radar != nil && radarSeq != 0 {
-		c.opts.Radar.UpdateTraffic(radarSeq, upBytes.Load(), downBytes.Load(), "")
-	}
+	relayTUNBidirectionalWithBlockCheck(clientConn, upstream, c.opts.Radar, radarSeq, action, radarDomain)
 }
 
 func resolveWintunBinDir() (string, error) {

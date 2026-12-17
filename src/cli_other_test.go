@@ -27,7 +27,7 @@ func TestCLIVersionAndHelp(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("version exit = %d, stderr=%s", code, errBuf.String())
 	}
-	wantVer := "PixelTunnel " + "v4.2.10 (" + runtime.GOOS + "/" + runtime.GOARCH + ")"
+	wantVer := "PixelTunnel " + "v4.4.0 (" + runtime.GOOS + "/" + runtime.GOARCH + ")"
 	if !strings.Contains(out.String(), wantVer) {
 		t.Fatalf("version output = %q, want %q", out.String(), wantVer)
 	}

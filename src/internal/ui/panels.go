@@ -50,6 +50,7 @@ func (c *Controller) renderDiagPanel(
 	autoFixSteps []diag.FixStepResult,
 	busyAutoFix bool,
 	busyRestartIDE bool,
+	busyRestartCodex bool,
 	lastAutoFixFailed bool,
 	addText func(string, rectF, Color, fontRole, textAlign, bool),
 	addHit func(string, rectF, func()),
@@ -203,8 +204,9 @@ func (c *Controller) renderDiagPanel(
 					bFill, bBrd, bInk := th.Well, th.BorderStrong, th.Ink
 					hitID := "advice-" + card.ID
 					btnLbl := card.ButtonLabel
-					if card.Action == "restart_ide" {
-						if busyRestartIDE {
+					if card.Action == "restart_ide" || card.Action == "restart_codex" {
+						isBusy := (card.Action == "restart_ide" && busyRestartIDE) || (card.Action == "restart_codex" && busyRestartCodex)
+						if isBusy {
 							btnLbl = "Перезапуск…"
 							bFill, bBrd, bInk = th.AccentSoft, th.AccentBorder, th.Accent
 						} else if card.Severity == "warn" || card.Severity == "critical" {
@@ -277,6 +279,13 @@ func (c *Controller) renderDiagPanel(
 		addText(sc.Name, rectF{r.X + 12, r.Y + 6, 192, 17}, th.Ink, fontBodyBold, alignLeft, true)
 		addText(stTxt, rectF{r.X + r.W - 120, r.Y + 6, 108, 17}, stInk, fontBadge, alignRight, true)
 		det := sc.Detail
+		if routeTag := providerExitTagForService(sc.Name, st.ProviderRoutes); routeTag != "" {
+			if det == "" {
+				det = "Выход: " + routeTag
+			} else if !strings.Contains(det, routeTag) {
+				det = routeTag + " · " + det
+			}
+		}
 		if det == "" {
 			det = "Через локальный контур v4"
 		}
@@ -358,6 +367,7 @@ func (c *Controller) renderDomainsPanel(
 	doms config.DomainsDTO,
 	page int,
 	deps *diag.SiteDepsResult,
+	blocked []core.RouteRadarEntry,
 	addText func(string, rectF, Color, fontRole, textAlign, bool),
 	addHit func(string, rectF, func()),
 ) (bool, rectF) {
@@ -395,9 +405,9 @@ func (c *Controller) renderDomainsPanel(
 	addText("Проверить сайт", rectF{chkBtn.X + 32, chkBtn.Y + 6, chkBtn.W - 38, 20}, th.Ink, fontBodyBold, alignLeft, true)
 	addHit("dom-check", chkBtn, func() { c.TriggerDiscoverSite() })
 
-	// 2-Column body below (y=124, h=340)
+	// 2-Column body below (y=124..446, h=322 -> strictly <= 448 toast clearance)
 	const bodyY = 124.0
-	const bodyH = 340.0
+	const bodyH = 322.0
 	const leftW = 404.0
 	const rightX = pad + leftW + 12   // 434
 	const rightW = fullW - leftW - 12 // 268
@@ -405,7 +415,7 @@ func (c *Controller) renderDomainsPanel(
 	listCard := rectF{pad, bodyY, leftW, bodyH}
 	canvas.DrawCard(px(listCard.X), px(listCard.Y), px(listCard.W), px(listCard.H), px(10), px(1), th.Surface, th.Border)
 	addText(fmt.Sprintf("Свои домены в туннеле (%d)", len(doms.CustomDomains)),
-		rectF{pad + 14, bodyY + 12, leftW - 96, 18}, th.Ink, fontBodyBold, alignLeft, true)
+		rectF{pad + 14, bodyY + 10, leftW - 96, 18}, th.Ink, fontBodyBold, alignLeft, true)
 
 	const perPage = 5
 	total := len(doms.CustomDomains)
@@ -414,8 +424,8 @@ func (c *Controller) renderDomainsPanel(
 		page = maxPage
 	}
 	if total > perPage {
-		prevRect := rectF{pad + leftW - 72, bodyY + 10, 26, 22}
-		nextRect := rectF{pad + leftW - 40, bodyY + 10, 26, 22}
+		prevRect := rectF{pad + leftW - 72, bodyY + 8, 26, 22}
+		nextRect := rectF{pad + leftW - 40, bodyY + 8, 26, 22}
 		canvas.DrawCard(px(prevRect.X), px(prevRect.Y), px(prevRect.W), px(prevRect.H), px(6), px(1), th.StatusCardBg, th.Border)
 		canvas.DrawCard(px(nextRect.X), px(nextRect.Y), px(nextRect.W), px(nextRect.H), px(6), px(1), th.StatusCardBg, th.Border)
 		addText("<", prevRect, th.Ink, fontBadge, alignCenter, true)
@@ -444,13 +454,13 @@ func (c *Controller) renderDomainsPanel(
 
 	if total == 0 {
 		addText("Своих доменов пока нет.\nВведите домен сверху и нажмите «Добавить».",
-			rectF{pad + 18, bodyY + 136, leftW - 36, 44}, th.Faint, fontSmall, alignCenter, false)
+			rectF{pad + 18, bodyY + 128, leftW - 36, 44}, th.Faint, fontSmall, alignCenter, false)
 	} else {
 		start := page * perPage
 		end := minInt(total, start+perPage)
 		for idx := start; idx < end; idx++ {
 			d := doms.CustomDomains[idx]
-			ry := bodyY + 44 + float64(idx-start)*56
+			ry := bodyY + 40 + float64(idx-start)*54
 			rowRect := rectF{pad + 12, ry, leftW - 24, 44}
 			canvas.DrawCard(px(rowRect.X), px(rowRect.Y), px(rowRect.W), px(rowRect.H), px(8), px(1), th.StatusCardBg, th.Border)
 			addText(d, rectF{rowRect.X + 12, rowRect.Y + 11, rowRect.W - 102, 20}, th.Ink, fontBody, alignLeft, true)
@@ -468,44 +478,97 @@ func (c *Controller) renderDomainsPanel(
 		}
 	}
 
-	// Right Column: SiteDeps result OR built-in rules summary
+	// Right Column: Smart Site Check result OR built-in summary + recent RouteRadar SuspectedBlocked list
 	depCard := rectF{rightX, bodyY, rightW, bodyH}
 	depBorder := th.Border
 	if deps != nil {
 		depBorder = th.BorderStrong
+		if deps.GeoBlockedOnNode || deps.VerdictCode == "GEO_403_NODE" || deps.VerdictCode == "DIRECT_BLOCKED" {
+			depBorder = th.WarnBorder
+		} else if deps.DNSPoisoned || deps.VerdictCode == "DNS_POISONED" {
+			depBorder = th.ErrBorder
+		}
 	}
 	canvas.DrawCard(px(depCard.X), px(depCard.Y), px(depCard.W), px(depCard.H), px(10), px(1), th.StatusCardBg, depBorder)
 	if deps != nil {
-		addText(deps.Domain, rectF{rightX + 14, bodyY + 14, rightW - 28, 20}, th.Ink, fontBodyBold, alignLeft, true)
-		addText(fmt.Sprintf("Маршрут: %s · %d мс", deps.PACRoute, deps.LatencyMs),
-			rectF{rightX + 14, bodyY + 36, rightW - 28, 18}, th.Ok, fontBadge, alignLeft, true)
-		addText(deps.Summary, rectF{rightX + 14, bodyY + 60, rightW - 28, 56}, th.Muted, fontSmall, alignLeft, false)
+		addText(deps.Domain, rectF{rightX + 14, bodyY + 12, rightW - 28, 20}, th.Ink, fontBodyBold, alignLeft, true)
+		verdictTxt, verdictCol := formatSiteVerdictBadge(deps, th)
+		addText(verdictTxt, rectF{rightX + 14, bodyY + 34, rightW - 28, 18}, verdictCol, fontBadge, alignLeft, true)
+		addText(deps.Summary, rectF{rightX + 14, bodyY + 55, rightW - 28, 52}, th.Muted, fontSmall, alignLeft, false)
 
 		if len(deps.CompanionDomains) > 0 {
-			addText("Связанные домены:", rectF{rightX + 14, bodyY + 122, rightW - 28, 18}, th.Ink, fontBadge, alignLeft, true)
-			addText(strings.Join(deps.CompanionDomains, "\n"),
-				rectF{rightX + 14, bodyY + 144, rightW - 28, 128}, th.Faint, fontSmall, alignLeft, false)
+			addText("Связанные домены:", rectF{rightX + 14, bodyY + 112, rightW - 28, 17}, th.Ink, fontBadge, alignLeft, true)
+			shown := deps.CompanionDomains
+			if len(shown) > 6 {
+				shown = shown[:6]
+			}
+			addText(strings.Join(shown, "\n"),
+				rectF{rightX + 14, bodyY + 131, rightW - 28, 138}, th.Faint, fontSmall, alignLeft, false)
 		} else {
 			addText("Дополнительных доменов Auth/CDN не найдено.",
-				rectF{rightX + 14, bodyY + 122, rightW - 28, 36}, th.Faint, fontSmall, alignLeft, false)
+				rectF{rightX + 14, bodyY + 112, rightW - 28, 34}, th.Faint, fontSmall, alignLeft, false)
 		}
 
-		if len(deps.AllToAdd) > 0 {
-			batchBtn := rectF{rightX + 14, bodyY + bodyH - 46, rightW - 28, 34}
+		actionBtn := rectF{rightX + 14, bodyY + bodyH - 44, rightW - 28, 32}
+		if deps.RecommendedAction == "switch_node" || deps.GeoBlockedOnNode || deps.VerdictCode == "GEO_403_NODE" {
+			bFill := th.WarnSoft
+			if hoverID == "dom-switch-node" {
+				bFill = Mix(bFill, th.Warn, 0.16)
+			}
+			canvas.DrawCard(px(actionBtn.X), px(actionBtn.Y), px(actionBtn.W), px(actionBtn.H), px(8), px(1), bFill, th.WarnBorder)
+			addText("Сменить узел", actionBtn, th.Warn, fontBodyBold, alignCenter, true)
+			addHit("dom-switch-node", actionBtn, func() { c.TriggerAdviceAction("switch_node") })
+		} else if len(deps.AllToAdd) > 0 {
 			bFill := th.OkSoft
 			if hoverID == "dom-batch" {
 				bFill = Mix(bFill, th.Ok, 0.14)
 			}
-			canvas.DrawCard(px(batchBtn.X), px(batchBtn.Y), px(batchBtn.W), px(batchBtn.H), px(8), px(1), bFill, th.OkBorder)
-			addText(fmt.Sprintf("+ Добавить всё (%d)", len(deps.AllToAdd)), batchBtn, th.Ok, fontBodyBold, alignCenter, true)
-			addHit("dom-batch", batchBtn, func() { c.TriggerAddBatchDomains() })
+			canvas.DrawCard(px(actionBtn.X), px(actionBtn.Y), px(actionBtn.W), px(actionBtn.H), px(8), px(1), bFill, th.OkBorder)
+			btnLbl := "+ В обход"
+			if len(deps.AllToAdd) > 1 {
+				btnLbl = fmt.Sprintf("+ В обход (%d)", len(deps.AllToAdd))
+			}
+			addText(btnLbl, actionBtn, th.Ok, fontBodyBold, alignCenter, true)
+			addHit("dom-batch", actionBtn, func() { c.TriggerAddBatchDomains() })
 		}
 	} else {
-		addText("Как работает Умный обход", rectF{rightX + 14, bodyY + 14, rightW - 28, 20}, th.Ink, fontBodyBold, alignLeft, true)
+		addText("Как работает Умный обход", rectF{rightX + 14, bodyY + 12, rightW - 28, 18}, th.Ink, fontBodyBold, alignLeft, true)
 		addText(fmt.Sprintf("Встроено правил AI/IDE: %d\nНапрямую (РФ/банки): %d", doms.BuiltinCount, doms.DirectCount),
-			rectF{rightX + 14, bodyY + 42, rightW - 28, 40}, th.Muted, fontSmall, alignLeft, false)
-		addText("Если сайт не открывается, введите его адрес сверху и нажмите «Проверить сайт». Программа сама найдёт сопутствующие API и CDN домены.",
-			rectF{rightX + 14, bodyY + 94, rightW - 28, 110}, th.Faint, fontSmall, alignLeft, false)
+			rectF{rightX + 14, bodyY + 34, rightW - 28, 34}, th.Muted, fontSmall, alignLeft, false)
+
+		if len(blocked) > 0 {
+			canvas.DrawLineAA(px(rightX+12), px(bodyY+75), px(rightX+rightW-12), px(bodyY+75), px(1), th.Border)
+			addText("Заблокированы (RouteRadar)", rectF{rightX + 14, bodyY + 81, rightW - 28, 17}, th.Warn, fontBadge, alignLeft, true)
+			maxItems := minInt(3, len(blocked))
+			for i := 0; i < maxItems; i++ {
+				dom := strings.TrimSpace(blocked[i].Domain)
+				if dom == "" {
+					continue
+				}
+				ry := bodyY + 102 + float64(i)*42
+				rowR := rectF{rightX + 10, ry, rightW - 20, 36}
+				canvas.DrawCard(px(rowR.X), px(rowR.Y), px(rowR.W), px(rowR.H), px(8), px(1), th.Surface, th.Border)
+				addText(dom, rectF{rowR.X + 8, rowR.Y + 9, rowR.W - 98, 18}, th.Ink, fontSmall, alignLeft, true)
+
+				addBtn := rectF{rowR.X + rowR.W - 84, rowR.Y + 6, 78, 24}
+				hitID := "dom-radar-" + dom
+				aFill := th.OkSoft
+				if hoverID == hitID {
+					aFill = Mix(aFill, th.Ok, 0.14)
+				}
+				canvas.DrawCard(px(addBtn.X), px(addBtn.Y), px(addBtn.W), px(addBtn.H), px(6), px(1), aFill, th.OkBorder)
+				addText("+ В обход", addBtn, th.Ok, fontBadge, alignCenter, true)
+				domCopy := dom
+				addHit(hitID, addBtn, func() { c.TriggerAddQuickDomain(domCopy) })
+			}
+			addText("Сайты с обрывом DIRECT (ТСПУ/таймаут) попадают сюда автоматически.",
+				rectF{rightX + 14, bodyY + 232, rightW - 28, 76}, th.Faint, fontSmall, alignLeft, false)
+		} else {
+			addText("Свои домены действуют и в «Точечный (PAC)», и в «Точечный (TUN)». Введите адрес сверху и нажмите «Проверить сайт» — проверка найдёт DNS-подмену, блок ТСПУ, 403 гео-блок и связанные API/CDN.",
+				rectF{rightX + 14, bodyY + 78, rightW - 28, 138}, th.Faint, fontSmall, alignLeft, false)
+			addText("Свежих блокировок RouteRadar пока нет.",
+				rectF{rightX + 14, bodyY + 226, rightW - 28, 60}, th.Faint, fontSmall, alignLeft, false)
+		}
 	}
 
 	return true, editInner
@@ -529,8 +592,8 @@ func (c *Controller) renderSettingsPanel(
 
 	c.renderSubHeader(canvas, th, s, hoverID, "Настройки", addText, addHit)
 
-	// --- Left Column: System & Tray Switches ---
-	addText("Система, прокси и трей", rectF{pad, 62, leftW, 18}, th.Muted, fontSmall, alignLeft, true)
+	// --- Left Column: System, Proxy & Tray Switches (y=60..366 <= 448) ---
+	addText("Система, прокси и трей", rectF{pad, 60, leftW, 16}, th.Muted, fontSmall, alignLeft, true)
 	switches := []struct {
 		id    string
 		title string
@@ -545,17 +608,19 @@ func (c *Controller) renderSettingsPanel(
 	}
 
 	for i, sw := range switches {
-		ry := 84 + float64(i)*70
-		r := rectF{pad, ry, leftW, 60}
+		ry := 84 + float64(i)*72
+		r := rectF{pad, ry, leftW, 62}
 		fill, brd := th.Surface, th.Border
 		if hoverID == sw.id {
 			fill, brd = th.SurfaceHover, th.BorderStrong
 		}
 		canvas.DrawCard(px(r.X), px(r.Y), px(r.W), px(r.H), px(10), px(1), fill, brd)
-		addText(sw.title, rectF{r.X + 14, r.Y + 10, r.W - 76, 18}, th.Ink, fontBodyBold, alignLeft, true)
-		addText(sw.sub, rectF{r.X + 14, r.Y + 31, r.W - 76, 18}, th.Faint, fontSmall, alignLeft, true)
 
-		pill := rectF{r.X + r.W - 56, r.Y + 19, 42, 22}
+		textW := r.W - 76
+		addText(sw.title, rectF{r.X + 14, r.Y + 11, textW, 18}, th.Ink, fontBodyBold, alignLeft, true)
+		addText(sw.sub, rectF{r.X + 14, r.Y + 33, textW, 18}, th.Faint, fontSmall, alignLeft, true)
+
+		pill := rectF{r.X + r.W - 56, r.Y + 20, 42, 22}
 		pFill, pBrd := th.Well, th.BorderStrong
 		knobX := pill.X + 3
 		knobCol := th.SwitchKnobOff
@@ -570,31 +635,6 @@ func (c *Controller) renderSettingsPanel(
 		act := sw.act
 		addHit(sw.id, r, act)
 	}
-
-	isFullTUN := (st.TUNActive && st.FullTUN) || (!st.TUNActive && strings.EqualFold(cfg.Mode, "tun") && cfg.FullTUN)
-	modeTxt := "Точечный (Smart PAC)"
-	if st.TUNActive {
-		if st.FullTUN {
-			modeTxt = fmt.Sprintf("Весь ПК (TUN · TCP:%d)", st.TUNTCPFlows)
-		} else {
-			modeTxt = fmt.Sprintf("Точечный (TUN · TCP:%d)", st.TUNTCPFlows)
-		}
-	} else if strings.EqualFold(cfg.Mode, "tun") {
-		if !st.IsElevated {
-			modeTxt = "TUN (нужны права Админа)"
-		} else if strings.TrimSpace(st.TUNLastError) != "" {
-			modeTxt = "TUN (ошибка запуска)"
-		} else if isFullTUN {
-			modeTxt = "Весь ПК (TUN · не запущен)"
-		} else {
-			modeTxt = "Точечный (TUN · не запущен)"
-		}
-	}
-	noteCard := rectF{pad, 366, leftW, 80}
-	canvas.DrawCard(px(noteCard.X), px(noteCard.Y), px(noteCard.W), px(noteCard.H), px(10), px(1), th.StatusCardBg, th.Border)
-	addText("Быстрое переключение", rectF{noteCard.X + 14, noteCard.Y + 6, noteCard.W - 28, 19}, th.Ink, fontBodyBold, alignLeft, true)
-	addText(fmt.Sprintf("Сейчас активен режим: %s", modeTxt), rectF{noteCard.X + 14, noteCard.Y + 26, noteCard.W - 28, 16}, th.Muted, fontSmall, alignLeft, true)
-	addText("Режим трафика и страна выхода переключаются на главном экране. Профиль DPI (Авто / Анти-16КБ / CF) — справа.", rectF{noteCard.X + 14, noteCard.Y + 43, noteCard.W - 28, 34}, th.Faint, fontSmall, alignLeft, false)
 
 	// --- Right Column: Theme, Local Ports & Quit ---
 	addText("Оформление и программа", rectF{rightX, 62, rightW, 18}, th.Muted, fontSmall, alignLeft, true)
@@ -621,6 +661,26 @@ func (c *Controller) renderSettingsPanel(
 	canvas.FillCircle(px(tKnobX+8), px(tpill.Y+11), px(7.5), tKnobCol)
 	addHit("sw-theme", thR, func() { c.ToggleTheme() })
 
+	isFullTUN := (st.TUNActive && st.FullTUN) || (!st.TUNActive && strings.EqualFold(cfg.Mode, "tun") && cfg.FullTUN)
+	modeTxt := "Точечный (Smart PAC)"
+	if st.TUNActive {
+		if st.FullTUN {
+			modeTxt = fmt.Sprintf("Весь ПК (TUN · TCP:%d)", st.TUNTCPFlows)
+		} else {
+			modeTxt = fmt.Sprintf("Точечный (TUN · TCP:%d)", st.TUNTCPFlows)
+		}
+	} else if strings.EqualFold(cfg.Mode, "tun") {
+		if !st.IsElevated {
+			modeTxt = "TUN (нужны права Админа)"
+		} else if strings.TrimSpace(st.TUNLastError) != "" {
+			modeTxt = "TUN (ошибка запуска)"
+		} else if isFullTUN {
+			modeTxt = "Весь ПК (TUN · не запущен)"
+		} else {
+			modeTxt = "Точечный (TUN · не запущен)"
+		}
+	}
+
 	httpAddr := st.HTTPAddr
 	if httpAddr == "" {
 		httpAddr = fmt.Sprintf("127.0.0.1:%d", config.DefaultHTTPProxyPort)
@@ -631,14 +691,15 @@ func (c *Controller) renderSettingsPanel(
 	}
 	infoCard := rectF{rightX, 156, rightW, 122}
 	canvas.DrawCard(px(infoCard.X), px(infoCard.Y), px(infoCard.W), px(infoCard.H), px(10), px(1), th.StatusCardBg, th.Border)
-	addText("Локальные адреса и сборка", rectF{rightX + 14, 166, rightW - 28, 18}, th.Ink, fontBodyBold, alignLeft, true)
-	addText("HTTP / PAC: "+httpAddr, rectF{rightX + 14, 188, rightW - 28, 16}, th.Muted, fontSmall, alignLeft, true)
-	addText("SOCKS5 (TG): "+socksAddr, rectF{rightX + 14, 206, rightW - 28, 16}, th.Muted, fontSmall, alignLeft, true)
+	addText("Локальные адреса и сборка", rectF{rightX + 14, 162, rightW - 28, 17}, th.Ink, fontBodyBold, alignLeft, true)
+	addText("HTTP / PAC: "+httpAddr, rectF{rightX + 14, 181, rightW - 28, 15}, th.Muted, fontSmall, alignLeft, true)
+	addText("SOCKS5 (TG): "+socksAddr, rectF{rightX + 14, 198, rightW - 28, 15}, th.Muted, fontSmall, alignLeft, true)
+	addText("Режим: "+modeTxt, rectF{rightX + 14, 215, rightW - 28, 15}, th.Muted, fontSmall, alignLeft, true)
 	appVer := strings.TrimSpace(st.AppVersion)
 	if appVer == "" {
 		appVer = core.AppVersion
 	}
-	addText(fmt.Sprintf("Версия %s · PTM3 v%d · Win32 Go", appVer, st.ManifestVersion), rectF{rightX + 14, 226, rightW - 28, 16}, th.Faint, fontSmall, alignLeft, true)
+	addText(fmt.Sprintf("Версия %s · PTM3 v%d · Win32 Go", appVer, st.ManifestVersion), rectF{rightX + 14, 232, rightW - 28, 15}, th.Faint, fontSmall, alignLeft, true)
 	tunLine, tunLineCol := "Права: пользователь (UAC для TUN)", th.Faint
 	if st.TUNActive {
 		scopeName := "Точечный TUN"
@@ -651,7 +712,7 @@ func (c *Controller) renderSettingsPanel(
 	} else if st.IsElevated {
 		tunLine, tunLineCol = "Права: Администратор (TUN готов)", th.Muted
 	}
-	addText(tunLine, rectF{rightX + 14, 246, rightW - 28, 18}, tunLineCol, fontSmall, alignLeft, true)
+	addText(tunLine, rectF{rightX + 14, 249, rightW - 28, 16}, tunLineCol, fontSmall, alignLeft, true)
 
 	// DPI Transport Profile Switcher (y=288, h=102; strictly above toast clearance <= 448)
 	activeProf := strings.ToLower(strings.TrimSpace(cfg.Profile))
@@ -716,4 +777,156 @@ func lastCompletedFixTitle(steps []diag.FixStepResult) string {
 		}
 	}
 	return ""
+}
+
+func providerExitTagForService(serviceName string, routes map[string]core.ProviderRouteSnapshot) string {
+	if len(routes) == 0 {
+		return ""
+	}
+	low := strings.ToLower(strings.TrimSpace(serviceName))
+	key := "default"
+	switch {
+	case strings.Contains(low, "gemini") || strings.Contains(low, "antigravity"):
+		key = string(core.AIProviderGemini)
+	case strings.Contains(low, "claude"):
+		key = string(core.AIProviderClaude)
+	case strings.Contains(low, "openai") || strings.Contains(low, "chatgpt") || strings.Contains(low, "codex"):
+		key = string(core.AIProviderOpenAI)
+	}
+	snap, ok := routes[key]
+	if !ok {
+		snap, ok = routes[string(core.AIProviderDefault)]
+	}
+	if !ok {
+		return ""
+	}
+	reg := strings.ToUpper(strings.TrimSpace(snap.Region))
+	carrier := shortCarrierBadge(snap.Carrier)
+	switch {
+	case reg != "" && carrier != "":
+		return reg + " · " + carrier
+	case reg != "":
+		return reg
+	case carrier != "":
+		return carrier
+	default:
+		return strings.TrimSpace(snap.Node)
+	}
+}
+
+func shortCarrierBadge(raw string) string {
+	low := strings.ToLower(strings.TrimSpace(raw))
+	switch {
+	case strings.Contains(low, "phantom"):
+		return "Phantom-TLS"
+	case strings.Contains(low, "hydra"):
+		return "Hydra-16"
+	case strings.Contains(low, "mux") || strings.Contains(low, "pwp"):
+		return "PWP-5"
+	default:
+		return strings.TrimSpace(raw)
+	}
+}
+
+func formatSiteVerdictBadge(deps *diag.SiteDepsResult, th Theme) (string, Color) {
+	if deps == nil {
+		return "", th.Muted
+	}
+	latSuffix := ""
+	if deps.LatencyMs > 0 {
+		latSuffix = fmt.Sprintf(" · %d мс", deps.LatencyMs)
+	}
+	switch {
+	case deps.VerdictCode == "DNS_POISONED" || deps.DNSPoisoned:
+		return "DNS-подмена" + latSuffix, th.Err
+	case deps.VerdictCode == "GEO_403_NODE" || deps.GeoBlockedOnNode:
+		return "403 Гео на узле" + latSuffix, th.Warn
+	case deps.VerdictCode == "DIRECT_BLOCKED":
+		return "Блок ТСПУ" + latSuffix, th.Warn
+	case deps.VerdictCode == "TUNNEL_STALLED":
+		return "Сбой туннеля" + latSuffix, th.Err
+	case deps.VerdictCode == "SITE_UNREACHABLE_BOTH":
+		return "Сайт недоступен" + latSuffix, th.Err
+	default:
+		return fmt.Sprintf("Маршрут: %s%s", deps.PACRoute, latSuffix), th.Ok
+	}
+}
+
+func (c *Controller) renderDonatePanel(
+	canvas *Canvas,
+	th Theme,
+	s float64,
+	hoverID string,
+	st engine.StatusDTO,
+	addText func(string, rectF, Color, fontRole, textAlign, bool),
+	addHit func(string, rectF, func()),
+) {
+	px := func(v float64) float64 { return v * s }
+	const pad = 18.0
+	const cardW = float64(BaseWindowWidth) - pad*2
+
+	c.renderSubHeader(canvas, th, s, hoverID, "Поддержать проект", addText, addHit)
+
+	addText("PixelTunnel и серверы обхода бесплатны. Любой донат помогает оплачивать VPS в разных странах.",
+		rectF{pad, 66, cardW, 24}, th.Muted, fontSmall, alignLeft, true)
+
+	donateURL := strings.TrimSpace(st.DonateURL)
+	if donateURL == "" {
+		donateURL = strings.TrimSpace(DonateURL)
+	}
+	displayURL := strings.TrimPrefix(donateURL, "https://")
+	if displayURL == "" {
+		displayURL = "t.me/tribute/app?startapp=dU4B"
+	}
+
+	// Card 1: Telegram Tribute (y=102..198, h=96)
+	tribCard := rectF{pad, 102, cardW, 96}
+	tribFill, tribBrd := th.Surface, th.Border
+	if hoverID == "donate-open-url" {
+		tribFill, tribBrd = th.SurfaceHover, th.WarnBorder
+	}
+	canvas.DrawCard(px(tribCard.X), px(tribCard.Y), px(tribCard.W), px(tribCard.H), px(10), px(1), tribFill, tribBrd)
+	DrawIcon(canvas, "heart", px(tribCard.X+16), px(tribCard.Y+18), px(16), th.Warn)
+	addText("Telegram Tribute", rectF{tribCard.X + 40, tribCard.Y + 15, cardW - 196, 22}, th.Ink, fontBodyBold, alignLeft, true)
+	addText("Быстрая поддержка в Telegram (карта РФ, Stars и др.)", rectF{tribCard.X + 16, tribCard.Y + 41, cardW - 172, 18}, th.Muted, fontSmall, alignLeft, true)
+	addText(displayURL, rectF{tribCard.X + 16, tribCard.Y + 65, cardW - 172, 18}, th.Faint, fontSmall, alignLeft, true)
+
+	openBtn := rectF{tribCard.X + cardW - 144, tribCard.Y + 30, 128, 36}
+	openFill := th.WarnSoft
+	if hoverID == "donate-open-url" {
+		openFill = Mix(openFill, th.Warn, 0.16)
+	}
+	canvas.DrawCard(px(openBtn.X), px(openBtn.Y), px(openBtn.W), px(openBtn.H), px(8), px(1), openFill, th.WarnBorder)
+	addText("Открыть →", openBtn, th.Warn, fontBodyBold, alignCenter, true)
+	urlCopy := donateURL
+	addHit("donate-open-url", openBtn, func() {
+		if c.hooks != nil && urlCopy != "" {
+			c.hooks.OpenExternalURL(urlCopy)
+		}
+	})
+
+	// Card 2: Direct Bank Card Transfer (y=214..310, h=96)
+	cardBox := rectF{pad, 214, cardW, 96}
+	cardFill, cardBrd := th.Surface, th.Border
+	if hoverID == "donate-copy-card" {
+		cardFill, cardBrd = th.SurfaceHover, th.BorderStrong
+	}
+	canvas.DrawCard(px(cardBox.X), px(cardBox.Y), px(cardBox.W), px(cardBox.H), px(10), px(1), cardFill, cardBrd)
+	addText("Перевод на карту (МИР)", rectF{cardBox.X + 16, cardBox.Y + 14, cardW - 172, 20}, th.Muted, fontSmall, alignLeft, true)
+	addText(DonateCard, rectF{cardBox.X + 16, cardBox.Y + 38, cardW - 172, 24}, th.Ink, fontTitle, alignLeft, true)
+	addText("Нажмите «Скопировать» и переведите любую сумму в приложении банка", rectF{cardBox.X + 16, cardBox.Y + 67, cardW - 172, 18}, th.Faint, fontSmall, alignLeft, true)
+
+	copyBtn := rectF{cardBox.X + cardW - 144, cardBox.Y + 30, 128, 36}
+	copyFill, copyBrd := th.Well, th.BorderStrong
+	if hoverID == "donate-copy-card" {
+		copyFill = th.SurfaceHover
+	}
+	canvas.DrawCard(px(copyBtn.X), px(copyBtn.Y), px(copyBtn.W), px(copyBtn.H), px(8), px(1), copyFill, copyBrd)
+	addText("Скопировать", copyBtn, th.Ink, fontBodyBold, alignCenter, true)
+	addHit("donate-copy-card", copyBtn, func() {
+		c.CopyDonateCard()
+	})
+
+	addText("Спасибо за поддержку — все серверы и обновления остаются бесплатными.",
+		rectF{pad, 330, cardW, 20}, th.Faint, fontSmall, alignCenter, true)
 }

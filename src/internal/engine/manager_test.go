@@ -839,8 +839,8 @@ func testUpdateManifestDoc(ver, sha string) *core.ManifestDocument {
 
 func TestManagerUpdateDiscoveryStopsAtAvailableAndDismissWorks(t *testing.T) {
 	sha := strings.Repeat("a", 64)
-	doc4211 := testUpdateManifestDoc("4.2.11", sha)
-	doc430 := testUpdateManifestDoc("4.3.0", strings.Repeat("d", 64))
+	doc450 := testUpdateManifestDoc("4.5.0", sha)
+	doc460 := testUpdateManifestDoc("4.6.0", strings.Repeat("d", 64))
 
 	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "")
 	mgr := NewManager(newTestUpdateStore(t))
@@ -853,14 +853,14 @@ func TestManagerUpdateDiscoveryStopsAtAvailableAndDismissWorks(t *testing.T) {
 	mgr.SetQuitForUpdateHook(func() {})
 
 	// Discovery MUST stop at "available" and NEVER auto-download even with quit hook set and sandbox disabled.
-	mgr.checkManifestForAppUpdate(doc4211)
+	mgr.checkManifestForAppUpdate(doc450)
 	time.Sleep(30 * time.Millisecond)
 	if dlCalls.Load() != 0 {
 		t.Fatalf("expected discovery to never auto-download, got %d download calls", dlCalls.Load())
 	}
 	st := mgr.Status()
-	if st.UpdateState != "available" || st.UpdateAvailableVersion != "v4.2.11" {
-		t.Fatalf("expected UpdateState=available for v4.2.11, got %+v", st)
+	if st.UpdateState != "available" || st.UpdateAvailableVersion != "v4.5.0" {
+		t.Fatalf("expected UpdateState=available for v4.5.0, got %+v", st)
 	}
 
 	// DismissUpdate hides banner and suppresses identical version on subsequent manifest checks.
@@ -869,21 +869,21 @@ func TestManagerUpdateDiscoveryStopsAtAvailableAndDismissWorks(t *testing.T) {
 	if st.UpdateState != "" || st.UpdateAvailableVersion != "" {
 		t.Fatalf("expected dismissed banner to be hidden, got state=%q ver=%q", st.UpdateState, st.UpdateAvailableVersion)
 	}
-	mgr.checkManifestForAppUpdate(doc4211)
+	mgr.checkManifestForAppUpdate(doc450)
 	st = mgr.Status()
 	if st.UpdateState != "" || st.UpdateAvailableVersion != "" {
-		t.Fatalf("expected same version v4.2.11 to stay suppressed after dismiss, got state=%q ver=%q", st.UpdateState, st.UpdateAvailableVersion)
+		t.Fatalf("expected same version v4.5.0 to stay suppressed after dismiss, got state=%q ver=%q", st.UpdateState, st.UpdateAvailableVersion)
 	}
 
-	// Strictly newer version v4.3.0 MUST supersede dismiss and re-show "available" without auto-downloading.
-	mgr.checkManifestForAppUpdate(doc430)
+	// Strictly newer version v4.6.0 MUST supersede dismiss and re-show "available" without auto-downloading.
+	mgr.checkManifestForAppUpdate(doc460)
 	time.Sleep(30 * time.Millisecond)
 	if dlCalls.Load() != 0 {
 		t.Fatalf("expected newer version discovery to still never auto-download, got %d calls", dlCalls.Load())
 	}
 	st = mgr.Status()
-	if st.UpdateState != "available" || st.UpdateAvailableVersion != "v4.3.0" {
-		t.Fatalf("expected newer v4.3.0 to re-show available banner, got state=%q ver=%q", st.UpdateState, st.UpdateAvailableVersion)
+	if st.UpdateState != "available" || st.UpdateAvailableVersion != "v4.6.0" {
+		t.Fatalf("expected newer v4.6.0 to re-show available banner, got state=%q ver=%q", st.UpdateState, st.UpdateAvailableVersion)
 	}
 }
 
@@ -922,7 +922,7 @@ func TestManagerSelfUpdateLifecycleTransitionsAndLaunch(t *testing.T) {
 	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "")
 
 	sha := strings.Repeat("b", 64)
-	doc := testUpdateManifestDoc("4.2.11", sha)
+	doc := testUpdateManifestDoc("4.5.0", sha)
 
 	var (
 		mu           sync.Mutex
@@ -981,7 +981,7 @@ func TestManagerSelfUpdateLifecycleTransitionsAndLaunch(t *testing.T) {
 
 	// Discovery stops at "available".
 	mgr.checkManifestForAppUpdate(doc)
-	if st := mgr.Status(); st.UpdateState != "available" || st.UpdateAvailableVersion != "v4.2.11" {
+	if st := mgr.Status(); st.UpdateState != "available" || st.UpdateAvailableVersion != "v4.5.0" {
 		t.Fatalf("expected UpdateState=available before manual trigger, got %+v", st)
 	}
 
@@ -1023,7 +1023,7 @@ func TestManagerSelfUpdateFailureAndManualRetry(t *testing.T) {
 	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "")
 
 	sha := strings.Repeat("c", 64)
-	doc := testUpdateManifestDoc("4.2.11", sha)
+	doc := testUpdateManifestDoc("4.5.0", sha)
 
 	var (
 		dlAttempts atomic.Int32
