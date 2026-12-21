@@ -590,6 +590,7 @@ type MuxManager struct {
 	pwp5LastAIPulseCheckNs  atomic.Int64
 	pwp5AIPulseInterval     time.Duration
 	pwp5DialFreshOverride   func(ctx context.Context, role string, allowHydra16 bool, isBulk bool, opts pwp5DialOpts) (*PWP5Session, *Hydra16ClientCarrier, string, string, string, error)
+	networkChangeHook       atomic.Value // func()
 	drainingPWP5           []*PWP5Session
 	retiredBytesUp         atomic.Uint64
 	retiredBytesDown       atomic.Uint64
@@ -3265,6 +3266,14 @@ func (m *MuxManager) Snapshot() MuxManagerSnapshot {
 	return snap
 }
 
+// SetNetworkChangeHook registers a callback invoked on OS network transitions (e.g., TUN bypass route refresh).
+func (m *MuxManager) SetNetworkChangeHook(fn func()) {
+	if m == nil {
+		return
+	}
+	m.networkChangeHook.Store(fn)
+}
+
 func (m *MuxManager) isInstantWakeEnabled() bool {
 	m.mu.Lock()
 	cfg := m.cfg
@@ -3295,6 +3304,9 @@ func (m *MuxManager) instantWakeWatchLoop() {
 		case <-m.stopCh:
 			return
 		case <-netCh:
+			if hook, ok := m.networkChangeHook.Load().(func()); ok && hook != nil {
+				go hook()
+			}
 			if !m.isInstantWakeEnabled() {
 				continue
 			}

@@ -5,6 +5,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"pixeltunnel-v4/internal/core"
 )
 
 // RootCause describes one ranked cause detected during causal evaluation.
@@ -36,13 +38,15 @@ type AdviceCard struct {
 
 // ServiceCheck describes a single upstream service reachability check through the proxy.
 type ServiceCheck struct {
-	Name      string `json:"name"`
-	Host      string `json:"host"`
-	OK        bool   `json:"ok"`
-	Status    int    `json:"status"`
-	LatencyMs int64  `json:"latency_ms"`
-	GeoBlock  bool   `json:"geo_block,omitempty"`
-	Detail    string `json:"detail"`
+	Name         string `json:"name"`
+	Host         string `json:"host"`
+	OK           bool   `json:"ok"`
+	Status       int    `json:"status"`
+	LatencyMs    int64  `json:"latency_ms"`
+	GeoBlock     bool   `json:"geo_block,omitempty"`
+	RateLimited  bool   `json:"rate_limited,omitempty"`
+	WAFChallenge bool   `json:"waf_challenge,omitempty"`
+	Detail       string `json:"detail"`
 }
 
 // CausalReport is the Diagnostics output across all 5 chain nodes, root causes, and actionable advice.
@@ -113,6 +117,17 @@ type SignalSnapshot struct {
 	TUNAdapterUp          bool
 	TUNProbeRan           bool
 	TUNLastError          string
+	TUNWFPActive          bool
+	TUNWFPError           string
+	TUNIPv6SinkholeActive bool
+	TUNPhysIfIndex        uint32
+	FailClosedRegion      bool
+	LastRegionError       string
+	LastConnectError      string
+	CertPinMismatch       bool
+	ConflictingProxyApps  []string
+	RateLimitedOnly       bool
+	WAFChallengeOnly      bool
 	IsElevated            bool
 	TUNDirectIP           string
 	TUNDirectIPLatMs      int64
@@ -191,6 +206,7 @@ func EvaluateCausality(s SignalSnapshot) CausalReport {
 	matrixClass := strings.ToUpper(strings.TrimSpace(s.DiagMatrixClass))
 
 	sysInfo := map[string]string{
+		"app_version":      core.AppVersion,
 		"pac_registry":     pacReg,
 		"ag_ls_proxy":      agEnv,
 		"ports":            portsStr,
@@ -204,6 +220,28 @@ func EvaluateCausality(s SignalSnapshot) CausalReport {
 		"clamped_16kb":     fmt.Sprintf("%v", s.Clamped16KB),
 		"ipv6_leak":        fmt.Sprintf("%v", s.IPv6LeakDetected),
 		"ineligible_tiers": fmt.Sprintf("%d", s.IneligibleTiers),
+	}
+	if len(s.ConflictingProxyApps) > 0 {
+		sysInfo["conflicting_proxy_apps"] = strings.Join(s.ConflictingProxyApps, ", ")
+	}
+	if s.TUNActive || strings.EqualFold(s.Mode, "tun") {
+		sysInfo["tun_wfp_active"] = fmt.Sprintf("%v", s.TUNWFPActive)
+		sysInfo["tun_ipv6_sinkhole"] = fmt.Sprintf("%v", s.TUNIPv6SinkholeActive)
+		if s.TUNPhysIfIndex > 0 {
+			sysInfo["tun_phys_if_index"] = fmt.Sprintf("%d", s.TUNPhysIfIndex)
+		}
+		if strings.TrimSpace(s.TUNWFPError) != "" {
+			sysInfo["tun_wfp_error"] = TakeMaxRunes(strings.TrimSpace(s.TUNWFPError), 120)
+		}
+	}
+	if s.FailClosedRegion {
+		sysInfo["fail_closed_region"] = "true"
+	}
+	if lr := strings.TrimSpace(s.LastRegionError); lr != "" {
+		sysInfo["last_region_error"] = TakeMaxRunes(lr, 120)
+	}
+	if lc := strings.TrimSpace(s.LastConnectError); lc != "" {
+		sysInfo["last_connect_error"] = TakeMaxRunes(lc, 120)
 	}
 	if matrixClass != "" {
 		sysInfo["diag_matrix_class"] = matrixClass
@@ -445,6 +483,58 @@ func EvaluateCausality(s SignalSnapshot) CausalReport {
 				Action:      "autofix",
 			})
 	}
+	if s.FailClosedRegion && strings.TrimSpace(s.LastRegionError) != "" && !isDisconnected {
+		addCause("CAUSE_FAIL_CLOSED_REGION", "critical",
+			fmt.Sprintf("Строгий регион %s недоступен", nonEmptyStr(s.ActiveRegion, "")),
+			"Включён строгий режим региона, но его серверы сейчас не отвечают. Переключите на Автовыбор, чтобы вернуть связь.",
+			&AdviceCard{
+				ID:          "relax_fail_closed_diag",
+				Severity:    "critical",
+				Title:       "Включить автовыбор страны",
+				Detail:      "Снимет жёсткую привязку к недоступному региону и переподключится к рабочему серверу.",
+				ButtonLabel: "Автовыбор",
+				Action:      "relax_fail_closed",
+			})
+	}
+	if (s.CertPinMismatch || matrixClass == "CERT_PIN_MISMATCH") && !isDisconnected {
+		addCause("CAUSE_CERT_PIN_MISMATCH", "critical",
+			"Не совпал сертификат узла",
+			"SPKI-пин сервера не совпадает с манифестом. Обновите список серверов или запустите автопочинку.",
+			&AdviceCard{
+				ID:          "cert_pin_autofix",
+				Severity:    "critical",
+				Title:       "Обновить конфигурацию серверов",
+				Detail:      "Переподключит сессию и проверит актуальные ключи узлов.",
+				ButtonLabel: "Починить",
+				Action:      "autofix",
+			})
+	}
+	if strings.TrimSpace(s.TUNWFPError) != "" && s.TUNActive {
+		addCause("CAUSE_TUN_WFP_ERROR", "warn",
+			"Защита DNS (WFP) не активирована",
+			"Не удалось включить фильтр утечек DNS Windows. Трафик может идти через системный DNS провайдера.",
+			&AdviceCard{
+				ID:          "tun_wfp_pac",
+				Severity:    "warn",
+				Title:       "Переключиться на Smart PAC",
+				Detail:      "Smart PAC работает без драйвера WFP и защищает AI-запросы на уровне прокси.",
+				ButtonLabel: "Режим PAC",
+				Action:      "mode_pac",
+			})
+	}
+	if strings.TrimSpace(s.Port17890Owner) != "" && !s.PACReachable && !isDisconnected {
+		addCause("CAUSE_PORT_17890_OCCUPIED", "warn",
+			fmt.Sprintf("Порт 17890 занят (%s)", s.Port17890Owner),
+			"Другая программа заняла основной порт локального прокси. Закройте её или нажмите «Починить».",
+			&AdviceCard{
+				ID:          "port_17890_autofix",
+				Severity:    "warn",
+				Title:       "Освободить или сменить порт",
+				Detail:      "Перезапустит локальный прокси на свободном порту и обновит настройки Windows.",
+				ButtonLabel: "Починить",
+				Action:      "autofix",
+			})
+	}
 	if s.IPv6LeakDetected && s.TUNActive {
 		expl := "Провайдер выдаёт рабочий IPv6, но TUN перехватывает только IPv4 — браузер может ходить напрямую в РФ по AAAA."
 		if s.GoogleGeoUnverifiedTUN && strings.TrimSpace(s.GoogleGeoCountry) != "" {
@@ -462,7 +552,7 @@ func EvaluateCausality(s SignalSnapshot) CausalReport {
 				Action:      "mode_pac",
 			})
 	} else if s.GoogleGeoUnverifiedTUN && !isDisconnected {
-		addCause("CAUSE_TUN_IPV6_LEAK", "warn",
+		addCause("CAUSE_TUN_GEO_UNVERIFIED", "warn",
 			"Геолокация TUN не подтверждена",
 			fmt.Sprintf("HTTP-прокси видит %s, но TUN-интерфейс неактивен — реальный трафик в режиме TUN не защищён.", nonEmptyStr(s.GoogleGeoCountry, "чистый регион")),
 			&AdviceCard{
@@ -474,13 +564,18 @@ func EvaluateCausality(s SignalSnapshot) CausalReport {
 				Action:      "mode_pac",
 			})
 	}
-	if s.AVMitmIssuer != "" {
-		addCause("CAUSE_AV_SSL_MITM", "warn",
-			fmt.Sprintf("HTTPS-проверка антивируса (%s)", s.AVMitmIssuer),
+	if s.AVMitmIssuer != "" || matrixClass == "AV_SSL_MITM" {
+		mitmSev := "warn"
+		if matrixClass == "AV_SSL_MITM" || strings.Contains(strings.ToLower(s.LastConnectError), "ssl interception") || s.AVMitmIssuer == "Untrusted CA" || s.AVMitmIssuer == "TLS MITM (mux)" {
+			mitmSev = "critical"
+		}
+		issuerLbl := nonEmptyStr(s.AVMitmIssuer, "SSL MITM")
+		addCause("CAUSE_AV_SSL_MITM", mitmSev,
+			fmt.Sprintf("HTTPS-проверка антивируса (%s)", issuerLbl),
 			"Антивирус подменяет TLS-сертификаты и может ломать uTLS/handshake. Добавьте папку PixelTunnel v4 в исключения.",
 			&AdviceCard{
 				ID:          "av_exclude_exe",
-				Severity:    "warn",
+				Severity:    mitmSev,
 				Title:       "Добавьте .exe в исключения антивируса",
 				Detail:      "Откройте расположение PixelTunnel_v4.exe и добавьте его в доверенные программы.",
 				ButtonLabel: "Открыть папку",
@@ -814,6 +909,31 @@ func EvaluateCausality(s SignalSnapshot) CausalReport {
 				})
 		}
 	}
+	if s.RateLimitedOnly && !isDisconnected {
+		addCause("CAUSE_UPSTREAM_RATE_LIMIT", "warn",
+			"Временная перегрузка AI-сервиса (429/503)",
+			"Туннель работает исправно, но сам AI-сервис ограничил запросы или временно недоступен. Подождите 1–2 минуты.",
+			nil)
+	}
+	if s.WAFChallengeOnly && !isDisconnected {
+		addCause("CAUSE_WAF_CHALLENGE", "warn",
+			"Сайт показал проверку Cloudflare (WAF)",
+			"Запрос дошёл до сайта, но Cloudflare запросил браузерную проверку. Откройте сайт в обычном браузере.",
+			nil)
+	}
+	if s.AIPulseDegraded && !isDisconnected && !geoBlocked {
+		addCause("CAUSE_AI_PULSE_DEGRADED", "warn",
+			"Серверы AI отмечают сбой на текущем регионе",
+			"Попробуйте переключиться на другую страну выхода.",
+			&AdviceCard{
+				ID:          "switch_region_pulse",
+				Severity:    "warn",
+				Title:       fmt.Sprintf("Сменить страну на %s", altRegion),
+				Detail:      "Перенесёт трафик на запасной регион выхода.",
+				ButtonLabel: fmt.Sprintf("Страна %s", altRegion),
+				Action:      "switch_region:" + altRegion,
+			})
+	}
 	if s.IneligibleTiers > 0 {
 		addCause("CAUSE_INELIGIBLE_TIERS", "warn",
 			fmt.Sprintf("В логе Antigravity замечен ineligible_tiers (%d)", s.IneligibleTiers),
@@ -952,6 +1072,9 @@ func RedactSensitiveURL(raw string) string {
 		}
 		return "<external-url-redacted>"
 	}
+	if strings.Contains(s, "@") && (strings.Contains(low, "http=") || strings.Contains(low, "https=") || strings.Contains(low, "socks=")) {
+		return reWinINetUserInfo.ReplaceAllString(s, `${1}<USER-REDACTED>@`)
+	}
 	return s
 }
 
@@ -1003,10 +1126,7 @@ func buildRouteNode(s SignalSnapshot) NodeStatus {
 			return NodeStatus{ID: "tun", Label: "TUN / L3", State: "fail", Summary: "Нужны права Админа (UAC)"}
 		}
 		if errTxt := strings.TrimSpace(s.TUNLastError); errTxt != "" {
-			if len(errTxt) > 48 {
-				errTxt = errTxt[:48]
-			}
-			return NodeStatus{ID: "tun", Label: "TUN / L3", State: "fail", Summary: errTxt}
+			return NodeStatus{ID: "tun", Label: "TUN / L3", State: "fail", Summary: TakeMaxRunes(errTxt, 48)}
 		}
 		return NodeStatus{ID: "tun", Label: "TUN / L3", State: "fail", Summary: "Wintun не активен"}
 	}
@@ -1239,7 +1359,7 @@ func buildAINode(s SignalSnapshot) NodeStatus {
 
 func formatPlainPassport(rep CausalReport, s SignalSnapshot) string {
 	var b strings.Builder
-	b.WriteString("=== PIXELTUNNEL v4.2 DIAGNOSTICS (ZERO-TELEMETRY) ===\n")
+	b.WriteString(fmt.Sprintf("=== PIXELTUNNEL %s DIAGNOSTICS (ZERO-TELEMETRY) ===\n", core.AppVersion))
 	b.WriteString(fmt.Sprintf("Time: %s | Symptom: %s\n", rep.GeneratedAt, nonEmptyStr(s.Symptom, "full")))
 	b.WriteString(fmt.Sprintf("State: %s | Transport: %s | Region: %s\n", s.EngineState, s.ActiveTransport, nonEmptyStr(s.ActiveRegion, "auto")))
 	if s.GoogleTermsDirectBypassed {
@@ -1265,7 +1385,7 @@ func formatPlainPassport(rep CausalReport, s SignalSnapshot) string {
 			nonEmptyStr(s.WSLNetworkingMode, "nat"), s.WSLBridgeEnabled, nonEmptyStr(s.WSLBridgeIP, "none"), s.WSLAutoProxy))
 	}
 	if strings.EqualFold(s.Mode, "tun") || s.TUNActive || strings.TrimSpace(s.TUNLastError) != "" {
-		directIP := s.TUNDirectIP
+		directIP := MaskPublicIPv4(s.TUNDirectIP)
 		if directIP == "" {
 			if s.TUNDirectIPErr != "" {
 				directIP = "ERR(" + s.TUNDirectIPErr + ")"
@@ -1290,6 +1410,10 @@ func formatPlainPassport(rep CausalReport, s SignalSnapshot) string {
 			tag := "OK"
 			if svc.GeoBlock {
 				tag = "403-REGION"
+			} else if svc.RateLimited {
+				tag = "429-LIMIT"
+			} else if svc.WAFChallenge {
+				tag = "WAF"
 			} else if !svc.OK {
 				tag = "FAIL"
 			}
@@ -1300,5 +1424,5 @@ func formatPlainPassport(rep CausalReport, s SignalSnapshot) string {
 			b.WriteString(fmt.Sprintf("  - [%s] %s (%s): %s%s (%d ms)\n", tag, svc.Name, svc.Host, statusPart, svc.Detail, svc.LatencyMs))
 		}
 	}
-	return b.String()
+	return SanitizePassportText(b.String())
 }

@@ -90,8 +90,14 @@ func TestWithPrivateNodesOverlay_MergesPinsSecretsAndSkipsEmergencyActiveNode(t 
 			break
 		}
 	}
-	if !pinFound {
-		t.Fatalf("expected private SPKI pin %s in cfg.PinnedSPKI: %v", privPin, cfg.PinnedSPKI)
+	if pinFound {
+		t.Fatalf("CLI-12: private SPKI pin %s must NOT pollute global cfg.PinnedSPKI: %v", privPin, cfg.PinnedSPKI)
+	}
+	if len(merged.Nodes[1].Pins) == 0 || merged.Nodes[1].Pins[0] != privPin {
+		t.Fatalf("CLI-12: expected private SPKI pin scoped to overlay node Pins, got %+v", merged.Nodes[1].Pins)
+	}
+	if len(merged.V5Transports[1].Pins) == 0 || merged.V5Transports[1].Pins[0] != privPin {
+		t.Fatalf("CLI-12: expected private SPKI pin scoped to overlay V5Transport Pins, got %+v", merged.V5Transports[1].Pins)
 	}
 }
 

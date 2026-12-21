@@ -27,7 +27,7 @@ import (
 
 const (
 	// AppVersion is the canonical PixelTunnel_v4 application semver tag.
-	AppVersion = "v4.4.0"
+	AppVersion = "v4.4.1"
 
 	// PlatformAssetKeyWindowsV4AMD64 is the manifest platform_assets key for PixelTunnel_v4 Windows amd64 builds.
 	PlatformAssetKeyWindowsV4AMD64 = "windows_v4_amd64"
@@ -711,7 +711,35 @@ func extractVersionFromPathOrDefault(stagedExePath, explicitVer string) string {
 	return strings.TrimPrefix(AppVersion, "v")
 }
 
+// VerifyFileSHA256 verifies that the file at path matches wantHex (case-insensitive SHA-256 hex).
+func VerifyFileSHA256(path, wantHex string) error {
+	want, ok := normalizeSHA256Hex(wantHex)
+	if !ok {
+		return fmt.Errorf("%w: invalid expected sha256", ErrUpdateBadDigest)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return err
+	}
+	got := hex.EncodeToString(h.Sum(nil))
+	if got != want {
+		return fmt.Errorf("%w: got %s, want %s", ErrUpdateBadDigest, got, want)
+	}
+	return nil
+}
+
 func resolveFallbackBinDir(stagedExePath, localAppDataOverride string) string {
+	// CLI-07: when elevated on Windows, refuse persisting future-elevated binaries in %LOCALAPPDATA%.
+	if localAppDataOverride == "" && runtime.GOOS == "windows" && IsProcessElevated() {
+		if dir, err := ResolveElevatedAdminSubdir("bin"); err == nil && dir != "" {
+			return dir
+		}
+	}
 	local := strings.TrimSpace(localAppDataOverride)
 	if local == "" {
 		local = strings.TrimSpace(os.Getenv("LOCALAPPDATA"))
@@ -741,6 +769,11 @@ func stageAndSwapExecutable(currentExePath, stagedExePath, localAppDataOverride 
 	}
 
 	stageToFallback := func() (string, string, bool, error) {
+		if localAppDataOverride == "" && runtime.GOOS == "windows" && IsProcessElevated() {
+			if _, err := ResolveElevatedAdminSubdir("bin"); err != nil {
+				return "", "", false, fmt.Errorf("hardened elevated bin dir unavailable: %w", err)
+			}
+		}
 		ver := extractVersionFromPathOrDefault(staged, "")
 		binDir := resolveFallbackBinDir(staged, localAppDataOverride)
 		fallbackName := fmt.Sprintf("PixelTunnel_v4-%s.exe", ver)

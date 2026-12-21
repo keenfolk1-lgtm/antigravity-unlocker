@@ -79,6 +79,14 @@ type StatusDTO struct {
 	TUNUDPFlows            int                                   `json:"tun_udp_flows"`
 	TUNFakeIPs             int                                   `json:"tun_fakeip_entries"`
 	TUNLastError           string                                `json:"tun_last_error,omitempty"`
+	TUNWFPActive           bool                                  `json:"tun_wfp_active,omitempty"`
+	TUNWFPError            string                                `json:"tun_wfp_error,omitempty"`
+	TUNIPv6SinkholeActive  bool                                  `json:"tun_ipv6_sinkhole_active,omitempty"`
+	TUNPhysIfIndex         uint32                                `json:"tun_phys_if_index,omitempty"`
+	LastConnectError       string                                `json:"last_connect_error,omitempty"`
+	LastRegionError        string                                `json:"last_region_error,omitempty"`
+	AIPulseDegraded        bool                                  `json:"ai_pulse_degraded,omitempty"`
+	ConflictingProxyApps   []string                              `json:"conflicting_proxy_apps,omitempty"`
 	OAuthActive            bool                                  `json:"oauth_active"`
 	OAuthRemainingSec      int                                   `json:"oauth_remaining_sec"`
 	OAuthHostsCount        int                                   `json:"oauth_hosts_count"`
@@ -351,6 +359,12 @@ func (m *Manager) RefreshManifest(ctx context.Context, includeRemote bool) bool 
 		res := resolver
 		if res == nil {
 			res = core.NewDohResolver(nil, nil)
+			m.mu.Lock()
+			srv := m.proxySrv
+			m.mu.Unlock()
+			if srv != nil {
+				res.SetDialControlProvider(srv.CurrentDialControl)
+			}
 		}
 		remoteDoc, remoteSrc, err := core.FetchLatestManifest(rCtx, res, mOpts, "")
 		rCancel()
@@ -388,7 +402,9 @@ func (m *Manager) RefreshManifest(ctx context.Context, includeRemote bool) bool 
 	mux := m.mux
 	m.mu.Unlock()
 
-	if mOpts.VersionFilePath != "" && bestDoc.Ver > core.ReadPersistedManifestVersion(mOpts.VersionFilePath) {
+	// CLI-11: advance manifest_ver.dat only for verified on-disk cache hits here;
+	// remote FetchLatestManifest commits manifest_ver.dat strictly after cache write succeeds.
+	if bestSrc == "cache" && mOpts.VersionFilePath != "" && bestDoc.Ver > core.ReadPersistedManifestVersion(mOpts.VersionFilePath) {
 		_ = core.WritePersistedManifestVersion(mOpts.VersionFilePath, bestDoc.Ver)
 	}
 	if proxySrv != nil {
@@ -477,12 +493,22 @@ func (m *Manager) configureSystemProxyGuarded(expectedGen uint64, pacURL string,
 	if err := envFn(fmt.Sprintf("http://127.0.0.1:%d", port)); err != nil {
 		m.logs.Add("WARN", "Не удалось записать AG_LS_PROXY для Antigravity", err.Error())
 	}
+	m.mu.Lock()
+	if expectedGen == 0 || m.lifecycleGen.Load() == expectedGen {
+		if m.running {
+			m.systemProxyApplied = true
+		}
+	}
+	m.mu.Unlock()
 	return true, nil
 }
 
-func (m *Manager) rollbackSystemProxyGuarded() {
+func (m *Manager) rollbackSystemProxyGuarded(expectedGen uint64) {
 	m.proxySyncMu.Lock()
 	defer m.proxySyncMu.Unlock()
+	if expectedGen != 0 && m.lifecycleGen.Load() != expectedGen {
+		return
+	}
 	m.mu.Lock()
 	sandbox := m.sandboxMode
 	m.mu.Unlock()
@@ -499,6 +525,11 @@ func (m *Manager) rollbackSystemProxyGuarded() {
 	}
 	_ = rbFn(false)
 	_ = envFn("")
+	m.mu.Lock()
+	if expectedGen == 0 || m.lifecycleGen.Load() == expectedGen {
+		m.systemProxyApplied = false
+	}
+	m.mu.Unlock()
 }
 
 // Start brings up the isolated local proxy, PWP-5/Phantom-TLS/Hydra-16 mux, and optional WinINet PAC.
@@ -634,6 +665,11 @@ func (m *Manager) startLocked(ctx context.Context) (StatusDTO, error) {
 		m.mu.Unlock()
 		return m.Status(), err
 	}
+	// DNS-05: wire diagnostic DoH probes and site checks to live TUN physical NIC dial control & active state.
+	diag.SetDoHDialControlProvider(proxySrv.CurrentDialControl)
+	diag.SetTUNActiveProvider(func() bool {
+		return proxySrv.TUNStatus().Active
+	})
 
 	httpPort := proxySrv.HTTPPort()
 	sysApplied := false
@@ -741,11 +777,10 @@ func (m *Manager) startLocked(ctx context.Context) (StatusDTO, error) {
 		// via PhysicalDialControl (IP_UNICAST_IF) from the very first dial.
 		if cfg.Mode == "tun" {
 			if tunErr := m.applyModeLocked("tun", cfg.FullTUN); tunErr != nil {
-				_, _ = m.store.SetMode("pac", false)
 				m.mu.Lock()
 				m.lastErr = tunErr.Error()
 				m.mu.Unlock()
-				m.logs.Add("WARN", "Не удалось запустить TUN при старте — откат на Smart PAC", tunErr.Error())
+				m.logs.Add("WARN", "Не удалось запустить TUN при старте — требуется запуск от Администратора", tunErr.Error())
 			}
 		}
 		go m.backgroundConnectAndWatch(bgCtx, resolver, muxMgr, proxySrv, mOpts)
@@ -802,9 +837,7 @@ func (m *Manager) backgroundConnectAndWatch(
 				m.mu.Unlock()
 			}
 			if newer {
-				if mOpts.VersionFilePath != "" && doc.Ver > core.ReadPersistedManifestVersion(mOpts.VersionFilePath) {
-					_ = core.WritePersistedManifestVersion(mOpts.VersionFilePath, doc.Ver)
-				}
+				// CLI-11: manifest_ver.dat is committed atomically by FetchLatestManifest only when cache write succeeds.
 				proxySrv.UpdateManifestDoc(combinedDoc, src)
 				m.logs.Add("INFO", "Список серверов обновлён", fmt.Sprintf("v%d (%s)", doc.Ver, src))
 				go muxMgr.ReevaluateManifestUpdate(prevDoc, combinedDoc)
@@ -963,10 +996,19 @@ func (m *Manager) stopLocked() (StatusDTO, error) {
 	if res != nil {
 		res.CloseIdleConnections()
 	}
-	if wasSys && !sandbox {
-		m.rollbackSystemProxyGuarded()
-	}
 	if !sandbox {
+		if wasSys {
+			m.rollbackSystemProxyGuarded(0)
+		} else {
+			// CLI-17: always clear AG_LS_PROXY on stopLocked even if WinINet PAC wasn't active.
+			m.proxySyncMu.Lock()
+			envFn := m.setAGProxyEnvFn
+			if envFn == nil {
+				envFn = core.SetAntigravityProxyEnv
+			}
+			_ = envFn("")
+			m.proxySyncMu.Unlock()
+		}
 		if errCodex := core.CleanupCodexProxyEnvFile(); errCodex != nil {
 			m.logs.Add("WARN", "Не удалось очистить прокси в .codex\\.env", errCodex.Error())
 		}
@@ -1091,10 +1133,7 @@ func (m *Manager) applyLiveSettingsInternal() {
 				m.mu.Unlock()
 			}
 		} else if !cfg.ApplySystemProxy && wasSys {
-			m.rollbackSystemProxyGuarded()
-			m.mu.Lock()
-			m.systemProxyApplied = false
-			m.mu.Unlock()
+			m.rollbackSystemProxyGuarded(gen)
 		}
 	}
 }
@@ -1171,7 +1210,11 @@ func (m *Manager) SwitchRegion(ctx context.Context, region string, hardCut bool)
 	running := m.running
 	sandbox := m.sandboxMode
 	mux := m.mux
-	m.liveRegion = strings.TrimSpace(region)
+	normReg := strings.ToUpper(strings.TrimSpace(region))
+	if normReg == "" || normReg == "AUTO" {
+		normReg = ""
+	}
+	m.liveRegion = normReg
 	m.mu.Unlock()
 
 	m.applyLiveSettingsInternal()
@@ -1189,11 +1232,15 @@ func (m *Manager) OnSystemResume(reason string) {
 	running := m.running
 	sandbox := m.sandboxMode
 	mux := m.mux
+	srv := m.proxySrv
 	m.mu.Unlock()
 	if !running || sandbox || mux == nil {
 		return
 	}
 	go func() {
+		if srv != nil {
+			_ = srv.RefreshTUNPhysicalInterface()
+		}
 		_, _ = mux.TriggerInstantWake(reason)
 	}()
 }
@@ -1450,7 +1497,7 @@ func (m *Manager) LaunchCleanOAuthBrowser() StatusDTO {
 			"--user-data-dir=" + profileDir,
 			"https://accounts.google.com",
 		}
-		if err := exec.Command(bin, args...).Start(); err == nil {
+		if err := core.LaunchDeElevated(bin, args, "", nil); err == nil {
 			m.mu.Lock()
 			m.cleanBrowserNote = fmt.Sprintf("Открыто чистое окно %s (--disable-quic, профиль oauth_profile) через :%d.", filepath.Base(bin), httpPort)
 			m.mu.Unlock()
@@ -1667,10 +1714,18 @@ func (m *Manager) Status() StatusDTO {
 	tunUDPFlows := 0
 	tunFakeIPs := 0
 	tunLastErr := mgrTunLastErr
+	tunWFPActive := false
+	tunWFPErr := ""
+	tunIPv6Sinkhole := false
+	var tunPhysIfIdx uint32
 
 	if srv != nil {
 		ts := srv.TUNStatus()
 		tunActive = ts.Active
+		tunWFPActive = ts.WFPActive
+		tunWFPErr = ts.WFPError
+		tunIPv6Sinkhole = ts.IPv6SinkholeActive
+		tunPhysIfIdx = ts.PhysIfIndex
 		if strings.TrimSpace(ts.AdapterName) != "" {
 			tunAdapterName = ts.AdapterName
 		}
@@ -1752,7 +1807,16 @@ func (m *Manager) Status() StatusDTO {
 		break
 	}
 	extDesync := m.detectExternalDesyncCached()
+	var conflictProxyApps []string
+	if !m.IsSandbox() {
+		conflictProxyApps = core.DetectConflictingProxyApps()
+	}
 	lastRegErr := m.LastRegionError()
+	lastConnErr := ""
+	if hasMuxSnap {
+		lastConnErr = muxSnap.LastConnectError
+	}
+	aiPulseDegraded := activeHealth == "fail" || activeHealth == "degraded"
 	var activeInc *IncidentDTO
 	if m.incidents != nil {
 		var radarEntries []core.RouteRadarEntry
@@ -1761,6 +1825,7 @@ func (m *Manager) Status() StatusDTO {
 		}
 		activeInc = m.incidents.Evaluate(IncidentInput{
 			Connected:          state == "connected",
+			Connecting:         state == "connecting",
 			SandboxMode:        m.IsSandbox(),
 			Mode:               cfg.Mode,
 			ExternalDesyncTool: extDesync,
@@ -1846,6 +1911,14 @@ func (m *Manager) Status() StatusDTO {
 		TUNUDPFlows:            tunUDPFlows,
 		TUNFakeIPs:             tunFakeIPs,
 		TUNLastError:           tunLastErr,
+		TUNWFPActive:           tunWFPActive,
+		TUNWFPError:            tunWFPErr,
+		TUNIPv6SinkholeActive:  tunIPv6Sinkhole,
+		TUNPhysIfIndex:         tunPhysIfIdx,
+		LastConnectError:       lastConnErr,
+		LastRegionError:        lastRegErr,
+		AIPulseDegraded:        aiPulseDegraded,
+		ConflictingProxyApps:   conflictProxyApps,
 		OAuthActive:            oauthActive,
 		OAuthRemainingSec:      oauthRemaining,
 		OAuthHostsCount:        len(pac.DefaultOAuthTurnstileHosts),
@@ -2037,16 +2110,23 @@ func (m *Manager) RunDiagMatrix(ctx context.Context) core.DiagMatrixReport {
 	m.mu.Lock()
 	mux := m.mux
 	res := m.resolver
-	doc := m.manifestDoc
 	m.mu.Unlock()
 	if mux == nil {
 		return core.DiagMatrixReport{}
 	}
-	cfg := core.DefaultEngineConfig()
-	if doc != nil {
-		core.ApplyManifestToConfig(cfg, doc)
+	// Pass nil cfg so MuxManager uses its live synced m.cfg (including ClientUUID, ActiveNode, V5Transports, and pins).
+	return mux.RunDiagMatrix(ctx, nil, res, nil)
+}
+
+// RefreshTUNPhysicalInterface re-detects the physical NIC and updates TUN bypass routes.
+func (m *Manager) RefreshTUNPhysicalInterface() error {
+	m.mu.Lock()
+	srv := m.proxySrv
+	m.mu.Unlock()
+	if srv == nil {
+		return nil
 	}
-	return mux.RunDiagMatrix(ctx, cfg, res, nil)
+	return srv.RefreshTUNPhysicalInterface()
 }
 
 // QueryAIPulse returns cached or live server-side AI reachability telemetry from XRayRunner.
@@ -3024,7 +3104,16 @@ func (m *Manager) runSelfUpdate(cand *core.UpdateCandidate) {
 	if runtime.GOOS != "windows" {
 		stagedName = fmt.Sprintf("pixeltunnel-%s", verClean)
 	}
-	stagedPath := filepath.Join(m.resolveDataDir(), "updates", stagedName)
+	stagedDir := filepath.Join(m.resolveDataDir(), "updates")
+	if m.isElevated() && runtime.GOOS == "windows" {
+		elevDir, eErr := core.ResolveElevatedAdminSubdir("updates")
+		if eErr != nil {
+			setErr(fmt.Errorf("hardened elevated updates dir unavailable: %w", eErr))
+			return
+		}
+		stagedDir = elevDir
+	}
+	stagedPath := filepath.Join(stagedDir, stagedName)
 
 	if m.logs != nil {
 		m.logs.Add("INFO", "Загрузка обновления", cand.Version)
@@ -3062,6 +3151,13 @@ func (m *Manager) runSelfUpdate(cand *core.UpdateCandidate) {
 	m.updateProgressPct = 100
 	m.mu.Unlock()
 
+	// CLI-07: re-verify SHA-256 immediately before executing --selftest.
+	if err := core.VerifyFileSHA256(stagedPath, cand.SHA256); err != nil {
+		_ = os.Remove(stagedPath)
+		setErr(err)
+		return
+	}
+
 	verifyFn := m.verifySelftestFn
 	if verifyFn == nil {
 		verifyFn = core.VerifyStagedBinarySelftest
@@ -3075,6 +3171,13 @@ func (m *Manager) runSelfUpdate(cand *core.UpdateCandidate) {
 	m.mu.Lock()
 	m.updateState = "installing"
 	m.mu.Unlock()
+
+	// CLI-07: re-verify SHA-256 immediately before StageAndSwapExecutable / LaunchReplacementExecutable.
+	if err := core.VerifyFileSHA256(stagedPath, cand.SHA256); err != nil {
+		_ = os.Remove(stagedPath)
+		setErr(err)
+		return
+	}
 
 	swapFn := m.stageAndSwapFn
 	if swapFn == nil {

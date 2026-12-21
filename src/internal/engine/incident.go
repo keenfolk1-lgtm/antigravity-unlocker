@@ -32,6 +32,7 @@ type IncidentDTO struct {
 // IncidentInput supplies live runtime signals into IncidentDetector.Evaluate.
 type IncidentInput struct {
 	Connected          bool
+	Connecting         bool
 	SandboxMode        bool
 	Mode               string
 	ExternalDesyncTool string
@@ -143,8 +144,8 @@ func (d *IncidentDetector) Evaluate(in IncidentInput) *IncidentDTO {
 	defer d.mu.Unlock()
 	now := d.now()
 
-	// 1. FailClosedRegion unavailable (highest priority)
-	if in.Connected && in.FailClosedRegion && strings.TrimSpace(in.LastRegionError) != "" {
+	// 1. FailClosedRegion unavailable (highest priority — fires when connected OR connecting)
+	if (in.Connected || in.Connecting) && in.FailClosedRegion && strings.TrimSpace(in.LastRegionError) != "" {
 		id := "fail_closed_region:" + strings.ToUpper(strings.TrimSpace(in.ActiveRegionCode))
 		if !d.isDismissedLocked(id, now) {
 			return &IncidentDTO{

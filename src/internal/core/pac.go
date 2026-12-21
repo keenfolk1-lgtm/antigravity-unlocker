@@ -105,6 +105,7 @@ func GenerateSmartPACJS(cfg *EngineConfig, proxyHost string) string {
 
 	var b strings.Builder
 	b.WriteString("// PixelTunnel Smart PAC v2.2 (Zero local DNS queries)\n")
+	b.WriteString("var _pxFind = (function() {\n")
 	b.WriteString("var BYPASS_RULES = ")
 	b.Write(bypassJSON)
 	b.WriteString(";\nvar CUSTOM_PROXY_RULES = ")
@@ -174,7 +175,7 @@ function _isTelegramDCIP(h) {
   return false;
 }
 
-function FindProxyForURL(url, host) {
+return function(url, host) {
   var h = (host || '').toLowerCase().replace(/\.$/, '');
   if (!h || isPlainHostName(h) || _isPrivateIPLiteral(h)) {
     return 'DIRECT';
@@ -209,6 +210,11 @@ function FindProxyForURL(url, host) {
     if (_matchRule(h, PROXY_RULES[j])) return PROXY_CHAIN;
   }
   return 'DIRECT';
+};
+})();
+
+function FindProxyForURL(url, host) {
+  return _pxFind(url, host);
 }
 `)
 	return b.String()

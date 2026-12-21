@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -26,23 +27,273 @@ import (
 )
 
 var (
-	modIphlpapi                = syscall.NewLazyDLL("iphlpapi.dll")
+	modIphlpapi                = windows.NewLazySystemDLL("iphlpapi.dll")
 	procGetExtendedTcpTable    = modIphlpapi.NewProc("GetExtendedTcpTable")
 	procGetExtendedUdpTable    = modIphlpapi.NewProc("GetExtendedUdpTable")
 	procNotifyAddrChange       = modIphlpapi.NewProc("NotifyAddrChange")
 	procNotifyRouteChange      = modIphlpapi.NewProc("NotifyRouteChange")
 	procCancelIPChangeNotify   = modIphlpapi.NewProc("CancelIPChangeNotify")
-	modKernel32                = syscall.NewLazyDLL("kernel32.dll")
+	modKernel32                = windows.NewLazySystemDLL("kernel32.dll")
 	procOpenProcess            = modKernel32.NewProc("OpenProcess")
 	procQueryFullProcessImageW = modKernel32.NewProc("QueryFullProcessImageNameW")
 	procGetSystemPowerStatus   = modKernel32.NewProc("GetSystemPowerStatus")
-	modWininet                 = syscall.NewLazyDLL("wininet.dll")
+	modWininet                 = windows.NewLazySystemDLL("wininet.dll")
 	procInternetSetOptionW     = modWininet.NewProc("InternetSetOptionW")
-	modUser32                  = syscall.NewLazyDLL("user32.dll")
+	modUser32                  = windows.NewLazySystemDLL("user32.dll")
 	procSendMessageTimeoutW    = modUser32.NewProc("SendMessageTimeoutW")
-	modDnsapi                  = syscall.NewLazyDLL("dnsapi.dll")
+	modDnsapi                  = windows.NewLazySystemDLL("dnsapi.dll")
 	procDnsFlushResolverCache  = modDnsapi.NewProc("DnsFlushResolverCache")
+	modAdvapi32                = windows.NewLazySystemDLL("advapi32.dll")
+	procCreateProcessWithToken = modAdvapi32.NewProc("CreateProcessWithTokenW")
+	procGetShellWindow         = modUser32.NewProc("GetShellWindow")
+	procGetWindowThreadPID     = modUser32.NewProc("GetWindowThreadProcessId")
 )
+
+const (
+	ioReparseTagSymlink       uint32 = 0xA000000C
+	ioReparseTagMountPoint    uint32 = 0xA0000003
+	ioReparseTagAppExecLink   uint32 = 0x8000001B
+	tokenElevationTypeDefault uint32 = 1
+)
+
+// CheckNoSymlinkOrMountPoint rejects paths that are symlinks or directory junctions (mount points),
+// while allowing WindowsApps MSIX AppExecLinks (IO_REPARSE_TAG_APPEXECLINK).
+// Non-existent paths return nil.
+func CheckNoSymlinkOrMountPoint(path string) error {
+	p := strings.TrimSpace(path)
+	if p == "" {
+		return nil
+	}
+	pUTF16, err := windows.UTF16PtrFromString(p)
+	if err != nil {
+		return err
+	}
+	var fd windows.Win32finddata
+	h, err := windows.FindFirstFile(pUTF16, &fd)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+			return nil
+		}
+		return err
+	}
+	_ = windows.FindClose(h)
+	if fd.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		tag := fd.Reserved0
+		if tag == ioReparseTagAppExecLink {
+			return nil
+		}
+		if tag == ioReparseTagSymlink || tag == ioReparseTagMountPoint {
+			return fmt.Errorf("reparse point (tag=0x%08x) rejected for %s", tag, p)
+		}
+	}
+	return nil
+}
+
+// WindowsExplorerExe returns the absolute path to explorer.exe inside Windows.
+func WindowsExplorerExe() string {
+	root := strings.TrimSpace(os.Getenv("SystemRoot"))
+	if root == "" {
+		root = `C:\Windows`
+	}
+	return filepath.Join(root, "explorer.exe")
+}
+
+func currentTokenElevationType() (uint32, bool) {
+	var tok windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY, &tok); err != nil {
+		return 0, false
+	}
+	defer tok.Close()
+	var elevType uint32
+	var outLen uint32
+	err := windows.GetTokenInformation(tok, windows.TokenElevationType, (*byte)(unsafe.Pointer(&elevType)), uint32(unsafe.Sizeof(elevType)), &outLen)
+	runtime.KeepAlive(&elevType)
+	if err != nil {
+		return 0, false
+	}
+	return elevType, true
+}
+
+func findSameSessionExplorerPID() uint32 {
+	if hwnd, _, _ := procGetShellWindow.Call(); hwnd != 0 {
+		var pid uint32
+		_, _, _ = procGetWindowThreadPID.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+		runtime.KeepAlive(&pid)
+		if pid != 0 {
+			return pid
+		}
+	}
+	var mySession uint32
+	_ = windows.ProcessIdToSessionId(windows.GetCurrentProcessId(), &mySession)
+	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return 0
+	}
+	defer windows.CloseHandle(snap)
+	var pe windows.ProcessEntry32
+	pe.Size = uint32(unsafe.Sizeof(pe))
+	if err := windows.Process32First(snap, &pe); err != nil {
+		return 0
+	}
+	for {
+		name := windows.UTF16ToString(pe.ExeFile[:])
+		if strings.EqualFold(name, "explorer.exe") {
+			var sess uint32
+			if err := windows.ProcessIdToSessionId(pe.ProcessID, &sess); err == nil && sess == mySession {
+				return pe.ProcessID
+			}
+		}
+		if err := windows.Process32Next(snap, &pe); err != nil {
+			break
+		}
+	}
+	return 0
+}
+
+func buildUnicodeEnvBlock(env []string) ([]uint16, error) {
+	if len(env) == 0 {
+		return nil, nil
+	}
+	var block []uint16
+	for _, entry := range env {
+		u, err := windows.UTF16FromString(entry)
+		if err != nil {
+			return nil, err
+		}
+		block = append(block, u...)
+	}
+	block = append(block, 0)
+	return block, nil
+}
+
+// LaunchDeElevated launches exePath using the desktop shell (explorer.exe) token when running
+// elevated with UAC enabled. Falls back to direct exec.Command when not elevated or when UAC is
+// disabled (TokenElevationTypeDefault).
+func LaunchDeElevated(exePath string, args []string, dir string, env []string) error {
+	runDirect := func() error {
+		cmd := exec.Command(exePath, args...)
+		if strings.TrimSpace(dir) != "" {
+			cmd.Dir = dir
+		}
+		if len(env) > 0 {
+			cmd.Env = env
+		}
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			CreationFlags:    windows.CREATE_NEW_PROCESS_GROUP,
+			NoInheritHandles: true,
+		}
+		if err := cmd.Start(); err != nil {
+			return err
+		}
+		if cmd.Process != nil {
+			_ = cmd.Process.Release()
+		}
+		return nil
+	}
+
+	if !IsProcessElevated() {
+		return runDirect()
+	}
+	if elevType, ok := currentTokenElevationType(); ok && elevType == tokenElevationTypeDefault {
+		return runDirect()
+	}
+
+	expPID := findSameSessionExplorerPID()
+	if expPID == 0 {
+		return errors.New("de-elevated launch failed: no same-session explorer.exe found")
+	}
+	hProc, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, expPID)
+	if err != nil {
+		return fmt.Errorf("de-elevated launch OpenProcess(explorer): %w", err)
+	}
+	defer windows.CloseHandle(hProc)
+
+	var hTok windows.Token
+	if err := windows.OpenProcessToken(hProc, windows.TOKEN_DUPLICATE, &hTok); err != nil {
+		return fmt.Errorf("de-elevated launch OpenProcessToken: %w", err)
+	}
+	defer hTok.Close()
+
+	var hPrimary windows.Token
+	if err := windows.DuplicateTokenEx(hTok, windows.MAXIMUM_ALLOWED, nil, windows.SecurityImpersonation, windows.TokenPrimary, &hPrimary); err != nil {
+		return fmt.Errorf("de-elevated launch DuplicateTokenEx: %w", err)
+	}
+	defer hPrimary.Close()
+
+	exePtr, err := windows.UTF16PtrFromString(exePath)
+	if err != nil {
+		return err
+	}
+	var cmdParts []string
+	cmdParts = append(cmdParts, windows.EscapeArg(exePath))
+	for _, a := range args {
+		cmdParts = append(cmdParts, windows.EscapeArg(a))
+	}
+	cmdPtr, err := windows.UTF16PtrFromString(strings.Join(cmdParts, " "))
+	if err != nil {
+		return err
+	}
+	var dirPtr *uint16
+	if strings.TrimSpace(dir) != "" {
+		dirPtr, err = windows.UTF16PtrFromString(dir)
+		if err != nil {
+			return err
+		}
+	}
+	var flags uint32 = windows.CREATE_NEW_PROCESS_GROUP
+	var envBlock []uint16
+	var envPtr uintptr
+	if len(env) > 0 {
+		envBlock, err = buildUnicodeEnvBlock(env)
+		if err != nil {
+			return err
+		}
+		flags |= windows.CREATE_UNICODE_ENVIRONMENT
+		envPtr = uintptr(unsafe.Pointer(&envBlock[0]))
+	}
+
+	desktopPtr, _ := windows.UTF16PtrFromString(`winsta0\default`)
+	var si windows.StartupInfo
+	si.Cb = uint32(unsafe.Sizeof(si))
+	si.Desktop = desktopPtr
+	var pi windows.ProcessInformation
+
+	r1, _, callErr := procCreateProcessWithToken.Call(
+		uintptr(hPrimary),
+		0,
+		uintptr(unsafe.Pointer(exePtr)),
+		uintptr(unsafe.Pointer(cmdPtr)),
+		uintptr(flags),
+		envPtr,
+		uintptr(unsafe.Pointer(dirPtr)),
+		uintptr(unsafe.Pointer(&si)),
+		uintptr(unsafe.Pointer(&pi)),
+	)
+	runtime.KeepAlive(exePtr)
+	runtime.KeepAlive(cmdPtr)
+	runtime.KeepAlive(dirPtr)
+	runtime.KeepAlive(envBlock)
+	runtime.KeepAlive(desktopPtr)
+	if r1 == 0 {
+		return fmt.Errorf("CreateProcessWithTokenW failed: %w", callErr)
+	}
+	_ = windows.CloseHandle(pi.Thread)
+	_ = windows.CloseHandle(pi.Process)
+	return nil
+}
+
+// System32Exe returns the absolute path to an executable inside Windows System32.
+func System32Exe(name string) string {
+	dir, err := windows.GetSystemDirectory()
+	if err != nil || strings.TrimSpace(dir) == "" {
+		root := strings.TrimSpace(os.Getenv("SystemRoot"))
+		if root == "" {
+			root = `C:\Windows`
+		}
+		dir = filepath.Join(root, "System32")
+	}
+	return filepath.Join(dir, name)
+}
 
 const (
 	afInet                  = 2
@@ -526,6 +777,9 @@ func cleanupOrphanedSystemProxyLocked(backend WininetBackend) bool {
 			backend.NotifyChanged()
 		}
 	}
+	if _, isReal := backend.(*osWininetBackend); isReal {
+		_ = SetAntigravityProxyEnv("")
+	}
 	_ = os.Remove(proxyStateFilePath())
 	return true
 }
@@ -736,6 +990,97 @@ func DetectExternalPacketDesyncTool() string {
 	extDesyncAt = time.Now()
 	extDesyncMu.Unlock()
 	return detected
+}
+
+var (
+	proxyAppsMu     sync.Mutex
+	proxyAppsCached []string
+	proxyAppsAt     time.Time
+)
+
+var conflictingProxyAppNames = map[string]string{
+	"v2rayn.exe":      "v2rayN",
+	"hiddify.exe":     "Hiddify",
+	"amneziawg.exe":   "AmneziaWG",
+	"xray.exe":        "Xray",
+	"clash-verge.exe": "Clash Verge",
+	"mihomo.exe":      "Mihomo",
+	"sing-box.exe":    "sing-box",
+	"nekoray.exe":     "Nekoray",
+	"happ.exe":        "Happ",
+}
+
+// DetectConflictingProxyApps inspects running Windows processes (cached 5s) for competing VPN/proxy clients.
+// Used strictly for Diagnostics/Passport telemetry — never alters TLS splitting or TUN behavior.
+func DetectConflictingProxyApps() []string {
+	proxyAppsMu.Lock()
+	if !proxyAppsAt.IsZero() && time.Since(proxyAppsAt) < 5*time.Second {
+		out := append([]string(nil), proxyAppsCached...)
+		proxyAppsMu.Unlock()
+		return out
+	}
+	proxyAppsMu.Unlock()
+
+	found := make(map[string]struct{})
+	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err == nil {
+		var pe windows.ProcessEntry32
+		pe.Size = uint32(unsafe.Sizeof(pe))
+		if windows.Process32First(snap, &pe) == nil {
+			for {
+				exe := strings.ToLower(strings.TrimSpace(windows.UTF16ToString(pe.ExeFile[:])))
+				if label, ok := conflictingProxyAppNames[exe]; ok {
+					found[label] = struct{}{}
+				}
+				if windows.Process32Next(snap, &pe) != nil {
+					break
+				}
+			}
+		}
+		_ = windows.CloseHandle(snap)
+	}
+	var out []string
+	for k := range found {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+
+	proxyAppsMu.Lock()
+	proxyAppsCached = append([]string(nil), out...)
+	proxyAppsAt = time.Now()
+	proxyAppsMu.Unlock()
+	return out
+}
+
+// IsNamedProcessRunning reports whether a process with the given executable base name is running.
+func IsNamedProcessRunning(exeName string) bool {
+	want := strings.ToLower(strings.TrimSpace(exeName))
+	if want == "" {
+		return false
+	}
+	if !strings.HasSuffix(want, ".exe") {
+		want += ".exe"
+	}
+	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = windows.CloseHandle(snap) }()
+	var pe windows.ProcessEntry32
+	pe.Size = uint32(unsafe.Sizeof(pe))
+	if windows.Process32First(snap, &pe) != nil {
+		return false
+	}
+	for {
+		exe := strings.ToLower(strings.TrimSpace(windows.UTF16ToString(pe.ExeFile[:])))
+		if exe == want {
+			return true
+		}
+		if windows.Process32Next(snap, &pe) != nil {
+			break
+		}
+	}
+	return false
 }
 
 // ShouldAutoPatchAntigravity is quarantined (false) by default in v3.0 to eliminate routine binary modification.
@@ -976,7 +1321,7 @@ func WatchNetworkChanges(ctx context.Context, onChange func()) error {
 		runtime.KeepAlive(routeOvl)
 	}()
 
-	armNotify := func(proc *syscall.LazyProc, h *windows.Handle, ovl *windows.Overlapped, ev windows.Handle) (armed bool, immediate bool, ok bool) {
+	armNotify := func(proc *windows.LazyProc, h *windows.Handle, ovl *windows.Overlapped, ev windows.Handle) (armed bool, immediate bool, ok bool) {
 		_ = windows.ResetEvent(ev)
 		*ovl = windows.Overlapped{HEvent: ev}
 		r1, _, _ := proc.Call(uintptr(unsafe.Pointer(h)), uintptr(unsafe.Pointer(ovl)))
@@ -1055,7 +1400,7 @@ func WatchNetworkChanges(ctx context.Context, onChange func()) error {
 	}()
 
 	const maxArmFailures = 5
-	rearmWithBackoff := func(proc *syscall.LazyProc, h *windows.Handle, ovl *windows.Overlapped, ev windows.Handle, alreadyTried bool) (bool, error) {
+	rearmWithBackoff := func(proc *windows.LazyProc, h *windows.Handle, ovl *windows.Overlapped, ev windows.Handle, alreadyTried bool) (bool, error) {
 		backoff := 100 * time.Millisecond
 		for attempt := 0; attempt < maxArmFailures; attempt++ {
 			if attempt > 0 || alreadyTried {

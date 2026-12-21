@@ -78,8 +78,10 @@ type LocalProxyServer struct {
 	onRulesReloaded func(cfg *EngineConfig, pacRev uint64)
 	onOAuthHostSeen func(host, proc string)
 	oauthGate       oauthNotifyGate
-	diagMatrixHook  func(ctx context.Context) DiagMatrixReport
-	stopOnce        sync.Once
+	diagMatrixHook     func(ctx context.Context) DiagMatrixReport
+	standaloneHTTPPort int
+	standaloneDialCtrl func(network, address string, c syscall.RawConn) error
+	stopOnce           sync.Once
 	stopCh          chan struct{}
 	stopCtx         context.Context
 	stopCancel      context.CancelFunc
@@ -281,12 +283,34 @@ func NewLocalProxyServer(opts LocalProxyOptions) *LocalProxyServer {
 	}
 	if opts.Mux != nil {
 		opts.Mux.SetDialControlProvider(srv.currentDialControl)
+		opts.Mux.SetNetworkChangeHook(func() {
+			_ = srv.RefreshTUNPhysicalInterface()
+		})
 	}
 	return srv
 }
 
-func (s *LocalProxyServer) currentDialControl() func(network, address string, c syscall.RawConn) error {
+// CurrentDialControl returns the active TUN physical NIC dial control callback.
+func (s *LocalProxyServer) CurrentDialControl() func(network, address string, c syscall.RawConn) error {
+	return s.currentDialControl()
+}
+
+// RefreshTUNPhysicalInterface re-detects the physical NIC and replaces TUN /32 bypass routes.
+func (s *LocalProxyServer) RefreshTUNPhysicalInterface() error {
 	if s == nil || s.tun == nil {
+		return nil
+	}
+	return s.tun.RefreshPhysicalInterface()
+}
+
+func (s *LocalProxyServer) currentDialControl() func(network, address string, c syscall.RawConn) error {
+	if s == nil {
+		return nil
+	}
+	if s.standaloneDialCtrl != nil {
+		return s.standaloneDialCtrl
+	}
+	if s.tun == nil {
 		return nil
 	}
 	return s.tun.PhysicalDialControl()
@@ -422,14 +446,7 @@ func (s *LocalProxyServer) collectBypassNodeIPs() []net.IP {
 					continue
 				}
 			}
-			rctx, rcancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
-			addrs, lerr := net.DefaultResolver.LookupIPAddr(rctx, ep)
-			rcancel()
-			if lerr == nil {
-				for _, a := range addrs {
-					addIP(a.IP)
-				}
-			}
+			// DNS-08: do not fall back to plaintext net.DefaultResolver.LookupIPAddr.
 		}
 	}
 	for _, h := range hosts {
@@ -982,7 +999,12 @@ func (s *LocalProxyServer) serveProxyHTTP(w http.ResponseWriter, r *http.Request
 	// WSL2 bridge & LAN share MUST NOT access /__pixelcore/* or /ui local control endpoints.
 	if origin == originWSL {
 		if path == "/proxy.pac" {
+			if isDisallowedPACRequest(r) {
+				http.Error(w, "Forbidden", http.StatusForbidden)
+				return
+			}
 			w.Header().Set("Content-Type", "application/x-ns-proxy-autoconfig; charset=utf-8")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
 			w.Header().Set("Cache-Control", "no-store")
 			_, _ = io.WriteString(w, s.cachedPACJS(s.WSLBridgeIP()))
 			return
@@ -996,7 +1018,12 @@ func (s *LocalProxyServer) serveProxyHTTP(w http.ResponseWriter, r *http.Request
 			http.Error(w, "Invalid Host", http.StatusForbidden)
 			return
 		}
+		if isDisallowedPACRequest(r) {
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
 		w.Header().Set("Content-Type", "application/x-ns-proxy-autoconfig; charset=utf-8")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Cache-Control", "no-store")
 		_, _ = io.WriteString(w, s.cachedPACJS("127.0.0.1"))
 
@@ -1025,6 +1052,22 @@ func (s *LocalProxyServer) serveProxyHTTP(w http.ResponseWriter, r *http.Request
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+func isDisallowedPACRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if strings.TrimSpace(r.Header.Get("Origin")) != "" || strings.TrimSpace(r.Header.Get("Referer")) != "" {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Dest")), "script") {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+		return true
+	}
+	return false
 }
 
 func (s *LocalProxyServer) isValidLoopbackHost(r *http.Request) bool {
@@ -1479,6 +1522,9 @@ func (s *LocalProxyServer) localProxyAddrString() string {
 	if ln != nil {
 		return ln.Addr().String()
 	}
+	if s.standaloneHTTPPort > 0 {
+		return fmt.Sprintf("127.0.0.1:%d", s.standaloneHTTPPort)
+	}
 	return ""
 }
 
@@ -1588,6 +1634,13 @@ func DetectDNSPoisoning(domain string, osIPs []net.IP, osErr error, dohIPs []net
 	}
 
 	if osErr != nil || len(osIPs) == 0 {
+		var dnsErr *net.DNSError
+		if osErr != nil && !errors.As(osErr, &dnsErr) {
+			return false, ""
+		}
+		if dnsErr != nil && !dnsErr.IsNotFound {
+			return false, ""
+		}
 		return true, fmt.Sprintf("OS DNS не разрешил домен (DoH: %s)", firstDoHPublic)
 	}
 
@@ -1906,9 +1959,42 @@ func dedupeIPStrings(ips []net.IP, maxCount int) []string {
 	return out
 }
 
+// SiteEvalOptions configures standalone site evaluation when LocalProxyServer is stopped or called from diag.
+type SiteEvalOptions struct {
+	CustomDomains []string
+	BypassHosts   []string
+	TUNActive     bool
+	HTTPProxyPort int
+	Resolver      *DohResolver
+	DialControl   func(network, address string, c syscall.RawConn) error
+}
+
+// EvaluateSiteStandalone executes the 3-stage honest site check (OS DNS vs DoH, Direct via OS DNS,
+// optional local HTTP proxy check, and geo/CF challenge detection) without requiring an active LocalProxyServer.
+func EvaluateSiteStandalone(parentCtx context.Context, rawDomain string, opts SiteEvalOptions) (TestSiteResponse, error) {
+	cfg := DefaultEngineConfig()
+	cfg.CustomProxy = append([]string(nil), opts.CustomDomains...)
+	cfg.CustomDirect = append([]string(nil), opts.BypassHosts...)
+	matcher := NewDomainRuleMatcher(cfg)
+	srv := &LocalProxyServer{
+		cfg:                cfg,
+		matcher:            matcher,
+		resolver:           opts.Resolver,
+		standaloneHTTPPort: opts.HTTPProxyPort,
+		standaloneDialCtrl: opts.DialControl,
+	}
+	return srv.evaluateSiteWithOpts(parentCtx, rawDomain, opts.TUNActive, opts.HTTPProxyPort > 0, false)
+}
+
 // EvaluateSite executes the 3-stage honest site check (OS DNS vs DoH, Direct via OS DNS vs Tunnel,
 // and 403/451/CF Challenge geo-block detection) and returns structured diagnostics plus companion deps.
 func (s *LocalProxyServer) EvaluateSite(parentCtx context.Context, rawDomain string) (TestSiteResponse, error) {
+	tunSnap := s.tunStatusSnapshot()
+	engineRunning := s.mux != nil && !s.mux.isStopped()
+	return s.evaluateSiteWithOpts(parentCtx, rawDomain, tunSnap.Active, engineRunning, true)
+}
+
+func (s *LocalProxyServer) evaluateSiteWithOpts(parentCtx context.Context, rawDomain string, tunActive bool, useProxy bool, useForcedTunnel bool) (TestSiteResponse, error) {
 	domain, ok := normalizeDiscoverDomain(rawDomain)
 	if !ok {
 		return TestSiteResponse{OK: false, Domain: strings.TrimSpace(rawDomain)}, errors.New("invalid domain")
@@ -1923,8 +2009,7 @@ func (s *LocalProxyServer) EvaluateSite(parentCtx context.Context, rawDomain str
 	if pacRoute == "" {
 		pacRoute = "DIRECT"
 	}
-	tunSnap := s.tunStatusSnapshot()
-	engineRunning := s.mux != nil && !s.mux.isStopped()
+	engineRunning := useProxy
 	var muxSnap MuxManagerSnapshot
 	if s.mux != nil {
 		muxSnap = s.mux.Snapshot()
@@ -2034,7 +2119,7 @@ func (s *LocalProxyServer) EvaluateSite(parentCtx context.Context, rawDomain str
 				return
 			}
 			var err error
-			cl, tr, err = s.newDirectOSDNSHTTPClient(2200*time.Millisecond, domain, osRawIPs, tunSnap.Active)
+			cl, tr, err = s.newDirectOSDNSHTTPClient(2200*time.Millisecond, domain, osRawIPs, tunActive)
 			if err != nil {
 				directRes = siteProbeOutcome{errStr: err.Error()}
 				return
@@ -2073,11 +2158,11 @@ func (s *LocalProxyServer) EvaluateSite(parentCtx context.Context, rawDomain str
 	}()
 
 	// 4. Forced tunnel probe via s.mux when PAC route != PROXY
-	if pacRoute != "PROXY" {
+	if useForcedTunnel && pacRoute != "PROXY" {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if !engineRunning {
+			if !engineRunning || s.mux == nil {
 				tunnelRes = siteProbeOutcome{errStr: "engine stopped"}
 				return
 			}
@@ -2113,7 +2198,12 @@ func (s *LocalProxyServer) EvaluateSite(parentCtx context.Context, rawDomain str
 		effTunnel = proxyRes
 	}
 
-	dnsPoisoned, dnsPoisonReason := DetectDNSPoisoning(domain, osRawIPs, osDNSErr, dohRawIPs, tunSnap.Active, !directRes.ok || directRes.geoBlocked)
+	dnsPoisoned, dnsPoisonReason := DetectDNSPoisoning(domain, osRawIPs, osDNSErr, dohRawIPs, tunActive, !directRes.ok || directRes.geoBlocked)
+	if tunActive {
+		// In TUN mode OS DNS queries Wintun FakeIP/DoH directly, so OS-vs-DoH comparison is unreliable.
+		dnsPoisoned = false
+		dnsPoisonReason = ""
+	}
 	geoBlockedOnNode := engineRunning && effTunnel.geoBlocked
 	geoBlockReason := ""
 	if geoBlockedOnNode {
@@ -2241,7 +2331,7 @@ func (s *LocalProxyServer) EvaluateSite(parentCtx context.Context, rawDomain str
 		PACRoute:          pacRoute,
 		PACRule:           decision.Rule,
 		PACRole:           decision.Role,
-		TUNActive:         tunSnap.Active,
+		TUNActive:         tunActive,
 		OSDNSOK:           osDNSOK,
 		OSDNSIPs:          osDNSIPs,
 		OSDNSErr:          osErrStr,
@@ -3795,7 +3885,9 @@ func (s *LocalProxyServer) SetTUNEnabled(enable bool, fullTUN bool) error {
 			}
 		}
 
-		if (prevTUNEnabled != enable || (enable && prevFullTUN != fullTUN)) && flushDNSCacheFn != nil {
+		// DNS-08: TUNController.Start()/Stop() now invoke FlushWindowsDNSCache directly;
+		// only flush here when hooks are injected without a real TUNController.
+		if (prevTUNEnabled != enable || (enable && prevFullTUN != fullTUN)) && (s.tunStartHook != nil || s.tunStopHook != nil || s.tun == nil) && flushDNSCacheFn != nil {
 			_ = flushDNSCacheFn()
 		}
 		if s.resolver != nil {

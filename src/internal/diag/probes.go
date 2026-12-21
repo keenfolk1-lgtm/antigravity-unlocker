@@ -3,6 +3,8 @@ package diag
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -17,6 +19,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"pixeltunnel-v4/internal/config"
@@ -103,10 +106,18 @@ type ProbeInputs struct {
 	ProxyEnable         uint32
 	ProxyServer         string
 	AGLSProxyEnv        string
-	TUNActive           bool
-	TUNAdapterName      string
-	TUNLastError        string
-	IsElevated          bool
+	TUNActive                 bool
+	TUNAdapterName            string
+	TUNLastError              string
+	TUNWFPActive              bool
+	TUNWFPError               string
+	TUNIPv6SinkholeActive     bool
+	TUNPhysIfIndex            uint32
+	FailClosedRegion          bool
+	LastRegionError           string
+	LastConnectError          string
+	ConflictingProxyApps      []string
+	IsElevated                bool
 	ClockOffsetSec      int64
 	Clamped16KB         bool
 	DiagMatrixClass     string
@@ -253,29 +264,52 @@ func fetchBoundedSiteHTML(ctx context.Context, domain string, httpProxyPort int)
 }
 
 func classifyServiceStatus(status int, err error) (ok bool, geoBlock bool, detail string) {
+	ok, geoBlock, _, detail = classifyServiceStatusWithRateLimit(status, err)
+	return ok, geoBlock, detail
+}
+
+func classifyServiceStatusWithRateLimit(status int, err error) (ok bool, geoBlock bool, rateLimited bool, detail string) {
 	if err != nil {
-		d := err.Error()
-		if len(d) > 64 {
-			d = d[:64]
-		}
-		return false, false, d
+		return false, false, false, TakeMaxRunes(err.Error(), 64)
 	}
 	switch status {
 	case http.StatusOK, http.StatusNoContent:
-		return true, false, "Доступен через туннель"
+		return true, false, false, "Доступен через туннель"
 	case http.StatusMovedPermanently, http.StatusFound,
 		http.StatusUnauthorized, http.StatusNotFound, http.StatusMethodNotAllowed:
-		return true, false, "Доступен (API ответил)"
+		return true, false, false, "Доступен (API ответил)"
 	case http.StatusForbidden, http.StatusUnavailableForLegalReasons:
-		return false, true, fmt.Sprintf("HTTP %d (регион/геоблок)", status)
+		return false, true, false, fmt.Sprintf("HTTP %d (регион/геоблок)", status)
 	case http.StatusTooManyRequests, http.StatusServiceUnavailable, 529:
-		return false, false, fmt.Sprintf("HTTP %d (перегрузка сервиса)", status)
+		return false, false, true, fmt.Sprintf("HTTP %d (перегрузка сервиса)", status)
 	default:
 		if status >= 500 || status == 0 {
-			return false, false, fmt.Sprintf("HTTP %d (ошибка сервера)", status)
+			return false, false, false, fmt.Sprintf("HTTP %d (ошибка сервера)", status)
 		}
-		return false, false, fmt.Sprintf("HTTP %d", status)
+		return false, false, false, fmt.Sprintf("HTTP %d", status)
 	}
+}
+
+func detectWAFChallengeOnly(status int, hdr http.Header, body []byte) bool {
+	if hdr != nil && strings.EqualFold(strings.TrimSpace(hdr.Get("Cf-Mitigated")), "challenge") {
+		return true
+	}
+	if len(body) > 0 {
+		scan := body
+		if len(scan) > 64*1024 {
+			scan = scan[:64*1024]
+		}
+		low := strings.ToLower(string(scan))
+		if strings.Contains(low, "/cdn-cgi/challenge-platform/") ||
+			strings.Contains(low, "cf-browser-verification") ||
+			strings.Contains(low, "attention required! | cloudflare") ||
+			(strings.Contains(low, "just a moment") && strings.Contains(low, "cloudflare")) ||
+			(strings.Contains(low, "checking your browser") && strings.Contains(low, "cloudflare")) {
+			return true
+		}
+	}
+	_ = status
+	return false
 }
 
 type diagTargetSpec struct {
@@ -306,7 +340,7 @@ func targetsForSymptom(symptom, customHost string) []diagTargetSpec {
 			{"Gemini API", "generativelanguage.googleapis.com", "https://generativelanguage.googleapis.com/$discovery/rest?version=v1beta"},
 			{"Google AI Studio", "aistudio.google.com", "https://aistudio.google.com/"},
 			{"Anthropic API", "api.anthropic.com", "https://api.anthropic.com/"},
-			{"OpenAI Auth", "auth.openai.com", "https://auth.openai.com/"},
+			{"OpenAI API", "api.openai.com", "https://api.openai.com/v1/models"},
 		}
 	case "telegram":
 		return []diagTargetSpec{
@@ -376,10 +410,18 @@ func RunSymptomProbes(ctx context.Context, symptom, customHost string, in ProbeI
 		ProxyServer:         in.ProxyServer,
 		AGLSProxyEnv:        in.AGLSProxyEnv,
 		TUNZapretConflict:   strings.EqualFold(in.Mode, "tun") && strings.TrimSpace(in.ExternalDesyncTool) != "",
-		TUNActive:           in.TUNActive,
-		TUNAdapterName:      adapterName,
-		TUNLastError:        strings.TrimSpace(in.TUNLastError),
-		IsElevated:          in.IsElevated,
+		TUNActive:             in.TUNActive,
+		TUNAdapterName:        adapterName,
+		TUNLastError:          strings.TrimSpace(in.TUNLastError),
+		TUNWFPActive:          in.TUNWFPActive,
+		TUNWFPError:           strings.TrimSpace(in.TUNWFPError),
+		TUNIPv6SinkholeActive: in.TUNIPv6SinkholeActive,
+		TUNPhysIfIndex:        in.TUNPhysIfIndex,
+		FailClosedRegion:      in.FailClosedRegion,
+		LastRegionError:       strings.TrimSpace(in.LastRegionError),
+		LastConnectError:      strings.TrimSpace(in.LastConnectError),
+		ConflictingProxyApps:  append([]string(nil), in.ConflictingProxyApps...),
+		IsElevated:            in.IsElevated,
 		ClockOffsetSec:      in.ClockOffsetSec,
 		Clamped16KB:         in.Clamped16KB,
 		DiagMatrixClass:     strings.ToUpper(strings.TrimSpace(in.DiagMatrixClass)),
@@ -387,6 +429,14 @@ func RunSymptomProbes(ctx context.Context, symptom, customHost string, in ProbeI
 		AIPulseDegraded:     in.AIPulseDegraded,
 		WSLBridgeEnabled:    in.WSLBridgeEnabled,
 		WSLBridgeIP:         strings.TrimSpace(in.WSLBridgeIP),
+	}
+	if errLow := strings.ToLower(strings.TrimSpace(in.LastConnectError)); errLow != "" {
+		if strings.Contains(errLow, strings.ToLower(core.ErrCertPinMismatch.Error())) {
+			sig.CertPinMismatch = true
+		}
+		if strings.Contains(errLow, strings.ToLower(core.ErrMitmDetected.Error())) && sig.AVMitmIssuer == "" {
+			sig.AVMitmIssuer = "TLS MITM (mux)"
+		}
 	}
 	siteHost := ""
 	siteInProxy := false
@@ -509,13 +559,28 @@ func RunSymptomProbes(ctx context.Context, symptom, customHost string, in ProbeI
 						adapterUp = true
 					}
 				}
-				ipStr, latMs, ipErr := httpGetDirectNoProxy(ctx, "https://api.ipify.org", 3500*time.Millisecond)
-				ipv6Leak := false
+				var (
+					ipStr    string
+					latMs    int64
+					ipErr    error
+					ipv6Leak bool
+					ipWG     sync.WaitGroup
+				)
+				ipWG.Add(1)
+				go func() {
+					defer ipWG.Done()
+					ipStr, latMs, ipErr = httpGetDirectNoProxy(ctx, "https://api.ipify.org", 3500*time.Millisecond)
+				}()
 				if adapterUp {
-					if v6, _, v6Err := httpGetDirectNoProxy(ctx, "https://api6.ipify.org", 1800*time.Millisecond); v6Err == nil && strings.Contains(v6, ":") {
-						ipv6Leak = true
-					}
+					ipWG.Add(1)
+					go func() {
+						defer ipWG.Done()
+						if v6, _, v6Err := httpGetDirectNoProxy(ctx, "https://api6.ipify.org", 800*time.Millisecond); v6Err == nil && strings.Contains(v6, ":") {
+							ipv6Leak = true
+						}
+					}()
 				}
+				ipWG.Wait()
 				mu.Lock()
 				sig.TUNProbeRan = true
 				sig.TUNAdapterUp = adapterUp
@@ -524,11 +589,7 @@ func RunSymptomProbes(ctx context.Context, symptom, customHost string, in ProbeI
 				if ipErr == nil && ipStr != "" {
 					sig.TUNDirectIP = ipStr
 				} else if ipErr != nil {
-					errTxt := ipErr.Error()
-					if len(errTxt) > 64 {
-						errTxt = errTxt[:64]
-					}
-					sig.TUNDirectIPErr = errTxt
+					sig.TUNDirectIPErr = TakeMaxRunes(ipErr.Error(), 64)
 				}
 				mu.Unlock()
 			}(adapterName)
@@ -614,7 +675,7 @@ func RunSymptomProbes(ctx context.Context, symptom, customHost string, in ProbeI
 			mu.Unlock()
 		}()
 
-		// 3b. Direct network + captive portal + HTTP Date clock check
+		// 3b. Direct network + captive portal + HTTP Date clock check (parallelized)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -623,11 +684,19 @@ func RunSymptomProbes(ctx context.Context, symptom, customHost string, in ProbeI
 			if in.LiveProbeHooks != nil && in.LiveProbeHooks.DirectNet != nil {
 				internetOK, ms, captive, skewSec, skewWarn = in.LiveProbeHooks.DirectNet(ctx)
 			} else {
-				var err error
-				ms, err = tcpTLSProbe(ctx, "ya.ru:443", "ya.ru", 3500*time.Millisecond)
-				internetOK = err == nil
-				captive = detectCaptivePortal(ctx)
-				skewSec, skewWarn = measureClockSkewHTTP(ctx)
+				var dWG sync.WaitGroup
+				dWG.Add(2)
+				go func() {
+					defer dWG.Done()
+					var err error
+					ms, err = tcpTLSProbe(ctx, "ya.ru:443", "ya.ru", 3500*time.Millisecond)
+					internetOK = err == nil
+				}()
+				go func() {
+					defer dWG.Done()
+					captive, skewSec, skewWarn = detectCaptivePortalAndClock(ctx)
+				}()
+				dWG.Wait()
 			}
 			mu.Lock()
 			if internetOK {
@@ -651,6 +720,25 @@ func RunSymptomProbes(ctx context.Context, symptom, customHost string, in ProbeI
 				var swg sync.WaitGroup
 				var avMu sync.Mutex
 				avIssuer := ""
+
+				hasTGInTargets := false
+				for _, tgt := range targets {
+					if tgt.name == "SOCKS5 -> DC2" && tgt.url == "" {
+						hasTGInTargets = true
+						break
+					}
+				}
+				if (sym == "telegram" || sym == "full") && !hasTGInTargets && in.SOCKSPort > 0 {
+					swg.Add(1)
+					go func() {
+						defer swg.Done()
+						_, sErr := probeTelegramSOCKS5(ctx, in.SOCKSPort, 3000*time.Millisecond)
+						mu.Lock()
+						sig.TelegramSOCKSChecked = true
+						sig.TelegramSOCKSOK = sErr == nil
+						mu.Unlock()
+					}()
+				}
 
 				for i, tgt := range targets {
 					swg.Add(1)
@@ -678,27 +766,50 @@ func RunSymptomProbes(ctx context.Context, symptom, customHost string, in ProbeI
 							return
 						}
 
-						proxyGetFn := httpGetViaProxyWithMeta
+						var (
+							ms           int64
+							status       int
+							issuer       string
+							wafChallenge bool
+							err          error
+						)
 						if in.LiveProbeHooks != nil && in.LiveProbeHooks.ProxyHTTPGet != nil {
-							proxyGetFn = in.LiveProbeHooks.ProxyHTTPGet
+							ms, status, issuer, err = in.LiveProbeHooks.ProxyHTTPGet(ctx, in.HTTPProxyPort, spec.url, 5000*time.Millisecond)
+						} else {
+							ms, status, issuer, wafChallenge, err = httpGetViaProxyWithDetail(ctx, in.HTTPProxyPort, spec.url, 5000*time.Millisecond)
 						}
-						ms, status, issuer, err := proxyGetFn(ctx, in.HTTPProxyPort, spec.url, 5000*time.Millisecond)
-						if issuer != "" && core.LooksLikeAVMitmIssuer(issuer) {
+						if issuer == "" && err != nil {
+							var unkAuth x509.UnknownAuthorityError
+							if errors.As(err, &unkAuth) && unkAuth.Cert != nil {
+								issuer = unkAuth.Cert.Issuer.CommonName
+								if issuer == "" {
+									issuer = "Untrusted CA"
+								}
+							}
+						}
+						if issuer != "" && (core.LooksLikeAVMitmIssuer(issuer) || issuer == "Untrusted CA") {
 							avMu.Lock()
 							if avIssuer == "" {
 								avIssuer = issuer
 							}
 							avMu.Unlock()
 						}
-						ok, geoBlock, detail := classifyServiceStatus(status, err)
+						ok, geoBlock, rateLimited, detail := classifyServiceStatusWithRateLimit(status, err)
+						if wafChallenge {
+							ok = false
+							geoBlock = false
+							detail = fmt.Sprintf("HTTP %d (проверка WAF/CF)", status)
+						}
 						results[idx] = ServiceCheck{
-							Name:      spec.name,
-							Host:      spec.host,
-							OK:        ok,
-							Status:    status,
-							LatencyMs: ms,
-							GeoBlock:  geoBlock,
-							Detail:    detail,
+							Name:         spec.name,
+							Host:         spec.host,
+							OK:           ok,
+							Status:       status,
+							LatencyMs:    ms,
+							GeoBlock:     geoBlock,
+							RateLimited:  rateLimited,
+							WAFChallenge: wafChallenge,
+							Detail:       detail,
 						}
 					}(i, tgt)
 				}
@@ -723,22 +834,26 @@ func RunSymptomProbes(ctx context.Context, symptom, customHost string, in ProbeI
 					avIssuer = localGeoRes.Issuer
 				}
 
-				if (sym == "telegram" || sym == "full") && !sig.TelegramSOCKSChecked && in.SOCKSPort > 0 {
-					_, sErr := probeTelegramSOCKS5(ctx, in.SOCKSPort, 3000*time.Millisecond)
-					mu.Lock()
-					sig.TelegramSOCKSChecked = true
-					sig.TelegramSOCKSOK = sErr == nil
-					mu.Unlock()
-				}
-
 				anyGeoBlock := false
+				anyRateLimited := false
+				anyWAFChallenge := false
+				allSvcOK := len(results) > 0
 				agOK := true
 				gemOK := true
 				siteOK := true
 				var bestLat int64
 				for _, r := range results {
+					if !r.OK {
+						allSvcOK = false
+					}
 					if r.GeoBlock {
 						anyGeoBlock = true
+					}
+					if r.RateLimited {
+						anyRateLimited = true
+					}
+					if r.WAFChallenge {
+						anyWAFChallenge = true
 					}
 					if sym == "site" && siteHost != "" && strings.EqualFold(r.Host, siteHost) && !r.OK {
 						siteOK = false
@@ -759,19 +874,39 @@ func RunSymptomProbes(ctx context.Context, symptom, customHost string, in ProbeI
 				sig.Services = results
 				sig.AVMitmIssuer = avIssuer
 				sig.AIGeoBlocked = anyGeoBlock
-				sig.AntigravityFailed = !agOK
-				sig.SiteFailed = !siteOK
+				sig.AntigravityFailed = !agOK && !anyRateLimited && !anyWAFChallenge
+				sig.SiteFailed = !siteOK && !anyRateLimited && !anyWAFChallenge
 				if localGeoRan {
 					geoRes = localGeoRes
 					geoRan = true
 				}
-				if agOK && gemOK && siteOK && !anyGeoBlock {
+				if allSvcOK && agOK && gemOK && siteOK && !anyGeoBlock {
 					sig.AIReachable = true
 					sig.AILatencyMs = bestLat
 					sig.AIProbeSummary = fmt.Sprintf("%d мс", bestLat)
 				} else if anyGeoBlock {
 					sig.AIProbeSummary = "HTTP 403 (регион)"
 					sig.AILatencyMs = bestLat
+				} else if anyWAFChallenge && !anyGeoBlock && agOK && gemOK {
+					sig.WAFChallengeOnly = true
+					sig.AIProbeSummary = "Проверка WAF/CF"
+					sig.AILatencyMs = bestLat
+				} else if anyRateLimited && !anyGeoBlock {
+					nonRLFail := false
+					for _, r := range results {
+						if !r.OK && !r.RateLimited && !r.WAFChallenge {
+							nonRLFail = true
+							break
+						}
+					}
+					if !nonRLFail {
+						sig.RateLimitedOnly = true
+						sig.AIProbeSummary = "Перегрузка API (429/503)"
+						sig.AILatencyMs = bestLat
+					} else {
+						sig.TSPU16KBSuspected = true
+						sig.AIProbeSummary = "Ошибка через прокси"
+					}
 				} else if !siteOK {
 					sig.AIProbeSummary = fmt.Sprintf("Сбой %s", siteHost)
 					if siteInProxy || !agOK || !gemOK {
@@ -905,7 +1040,8 @@ func isGoogleGeoAffectedHost(host string) bool {
 		strings.Contains(h, "aicode.googleapis.com")
 }
 
-func takeMaxRunes(s string, maxRunes int) string {
+// TakeMaxRunes truncates s to at most maxRunes Unicode code points without splitting multi-byte UTF-8 sequences.
+func TakeMaxRunes(s string, maxRunes int) string {
 	if maxRunes <= 0 || len(s) <= maxRunes {
 		return s
 	}
@@ -917,6 +1053,10 @@ func takeMaxRunes(s string, maxRunes int) string {
 		count++
 	}
 	return s
+}
+
+func takeMaxRunes(s string, maxRunes int) string {
+	return TakeMaxRunes(s, maxRunes)
 }
 
 func applyGoogleGeoResult(sig *SignalSnapshot, geo GoogleGeoResult) {
@@ -1110,49 +1250,72 @@ func isBlockedGoogleCountryVersion(country string) bool {
 	return false
 }
 
-func detectCaptivePortal(ctx context.Context) bool {
-	cCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
-	defer cancel()
-	tr := &http.Transport{Proxy: nil, DisableKeepAlives: true}
-	defer tr.CloseIdleConnections()
-	cl := &http.Client{
-		Transport: tr,
-		Timeout:   2500 * time.Millisecond,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-	req, err := http.NewRequestWithContext(cCtx, http.MethodGet, "http://connectivitycheck.gstatic.com/generate_204", nil)
-	if err != nil {
-		return false
-	}
-	resp, err := cl.Do(req)
-	if err != nil {
-		return false
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode == http.StatusFound || resp.StatusCode == http.StatusTemporaryRedirect || resp.StatusCode == http.StatusMovedPermanently {
-		return true
-	}
-	return false
+func isFakeIPv4Addr(ip net.IP) bool {
+	v4 := ip.To4()
+	return v4 != nil && v4[0] == 198 && (v4[1] == 18 || v4[1] == 19)
 }
 
-func measureClockSkewHTTP(ctx context.Context) (int64, bool) {
-	cCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
-	defer cancel()
-	tr := &http.Transport{Proxy: nil, DisableKeepAlives: true}
-	defer tr.CloseIdleConnections()
-	cl := &http.Client{Transport: tr, Timeout: 2500 * time.Millisecond}
-	req, err := http.NewRequestWithContext(cCtx, http.MethodHead, "https://ya.ru/", nil)
-	if err != nil {
-		return 0, false
+func isNetUnreachableErr(err error) bool {
+	if err == nil {
+		return false
 	}
-	resp, err := cl.Do(req)
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "network is unreachable") ||
+		strings.Contains(low, "wsaenetunreach") ||
+		strings.Contains(low, "10051")
+}
+
+// diagDialRealIP resolves host via diagDoHResolver(), filters out 198.18.0.0/15 FakeIPs,
+// and dials the real IP with diagDialCtrlFn() (single fallback without Control on WSAENETUNREACH).
+func diagDialRealIP(ctx context.Context, network, addr string, timeout time.Duration) (net.Conn, error) {
+	host, portStr, err := net.SplitHostPort(addr)
 	if err != nil {
-		return 0, false
+		host = addr
+		portStr = "443"
 	}
-	_ = resp.Body.Close()
-	dateHdr := strings.TrimSpace(resp.Header.Get("Date"))
+	dialHost := strings.Trim(strings.TrimSpace(host), "[]")
+	if net.ParseIP(dialHost) == nil {
+		rCtx, rCancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+		ips, rErr := diagDoHResolver().LookupHost(rCtx, dialHost)
+		rCancel()
+		if rErr == nil {
+			var chosen net.IP
+			for _, ip := range ips {
+				if ip == nil || isFakeIPv4Addr(ip) || ip.IsLoopback() || ip.IsUnspecified() {
+					continue
+				}
+				if ip.To4() != nil {
+					chosen = ip
+					break
+				}
+				if chosen == nil {
+					chosen = ip
+				}
+			}
+			if chosen != nil {
+				dialHost = chosen.String()
+			}
+		}
+	}
+	target := net.JoinHostPort(dialHost, portStr)
+	diagDoHMu.Lock()
+	ctrlFn := diagDialCtrlFn
+	diagDoHMu.Unlock()
+	var ctrl func(string, string, syscall.RawConn) error
+	if ctrlFn != nil {
+		ctrl = ctrlFn()
+	}
+	d := &net.Dialer{Timeout: timeout, Control: ctrl}
+	conn, err := d.DialContext(ctx, network, target)
+	if err != nil && ctrl != nil && isNetUnreachableErr(err) {
+		d2 := &net.Dialer{Timeout: timeout}
+		return d2.DialContext(ctx, network, target)
+	}
+	return conn, err
+}
+
+func parseClockSkewHeader(dateHdr string) (int64, bool) {
+	dateHdr = strings.TrimSpace(dateHdr)
 	if dateHdr == "" {
 		return 0, false
 	}
@@ -1161,10 +1324,79 @@ func measureClockSkewHTTP(ctx context.Context) (int64, bool) {
 		return 0, false
 	}
 	diff := int64(time.Since(srvTime).Seconds())
-	if diff < 0 && -diff > 60 || diff > 60 {
+	if diff < -60 || diff > 60 {
 		return diff, true
 	}
 	return diff, false
+}
+
+// detectCaptivePortalAndClock checks captive portal via connectivitycheck.gstatic.com/generate_204
+// using DoH-resolved real IP (avoiding TUN FakeIP blackhole), reuses its Date header when !captive,
+// and falls back to HEAD http://ya.ru/ with CheckRedirect: ErrUseLastResponse (never following 301->HTTPS).
+func detectCaptivePortalAndClock(ctx context.Context) (captive bool, skewSec int64, skewWarn bool) {
+	tr := &http.Transport{
+		Proxy:             nil,
+		DisableKeepAlives: true,
+		DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+			return diagDialRealIP(dctx, network, addr, 2200*time.Millisecond)
+		},
+	}
+	defer tr.CloseIdleConnections()
+	cl := &http.Client{
+		Transport: tr,
+		Timeout:   2500 * time.Millisecond,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	cCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	req, err := http.NewRequestWithContext(cCtx, http.MethodGet, "http://connectivitycheck.gstatic.com/generate_204", nil)
+	if err == nil {
+		if resp, doErr := cl.Do(req); doErr == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusFound || resp.StatusCode == http.StatusTemporaryRedirect || resp.StatusCode == http.StatusMovedPermanently {
+				captive = true
+			} else if resp.StatusCode == http.StatusNoContent {
+				if dHdr := strings.TrimSpace(resp.Header.Get("Date")); dHdr != "" {
+					if diff, warn := parseClockSkewHeader(dHdr); true {
+						cancel()
+						return false, diff, warn
+					}
+				}
+			}
+		}
+	}
+	cancel()
+
+	if captive {
+		// Never trust plain-HTTP Date returned by a captive router portal.
+		return true, 0, false
+	}
+
+	yCtx, yCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer yCancel()
+	yReq, yErr := http.NewRequestWithContext(yCtx, http.MethodHead, "http://ya.ru/", nil)
+	if yErr != nil {
+		return false, 0, false
+	}
+	yResp, yDoErr := cl.Do(yReq)
+	if yDoErr != nil {
+		return false, 0, false
+	}
+	_ = yResp.Body.Close()
+	skewSec, skewWarn = parseClockSkewHeader(yResp.Header.Get("Date"))
+	return false, skewSec, skewWarn
+}
+
+func detectCaptivePortal(ctx context.Context) bool {
+	captive, _, _ := detectCaptivePortalAndClock(ctx)
+	return captive
+}
+
+func measureClockSkewHTTP(ctx context.Context) (int64, bool) {
+	_, skewSec, skewWarn := detectCaptivePortalAndClock(ctx)
+	return skewSec, skewWarn
 }
 
 func probeTelegramSOCKS5(ctx context.Context, socksPort int, timeout time.Duration) (int64, error) {
@@ -1351,11 +1583,49 @@ func countIneligibleTiersInLogTail(path string, maxTail int64) int {
 var (
 	diagDoHOnce     sync.Once
 	diagDoHInstance *core.DohResolver
+	diagDoHMu       sync.Mutex
+	diagDialCtrlFn  func() func(network, address string, c syscall.RawConn) error
+	diagTUNActiveFn func() bool
 )
+
+// SetTUNActiveProvider wires live TUN active state into standalone site checks.
+func SetTUNActiveProvider(fn func() bool) {
+	diagDoHMu.Lock()
+	diagTUNActiveFn = fn
+	diagDoHMu.Unlock()
+}
+
+func diagTUNActive() bool {
+	diagDoHMu.Lock()
+	fn := diagTUNActiveFn
+	diagDoHMu.Unlock()
+	if fn == nil {
+		return false
+	}
+	return fn()
+}
+
+// SetDoHDialControlProvider wires diagnostic DoH probes to the active TUN physical NIC dial control.
+func SetDoHDialControlProvider(fn func() func(network, address string, c syscall.RawConn) error) {
+	diagDoHMu.Lock()
+	diagDialCtrlFn = fn
+	inst := diagDoHInstance
+	diagDoHMu.Unlock()
+	if inst != nil {
+		inst.SetDialControlProvider(fn)
+	}
+}
 
 func diagDoHResolver() *core.DohResolver {
 	diagDoHOnce.Do(func() {
-		diagDoHInstance = core.NewDohResolver(nil, nil)
+		inst := core.NewDohResolver(nil, nil)
+		diagDoHMu.Lock()
+		fn := diagDialCtrlFn
+		diagDoHInstance = inst
+		diagDoHMu.Unlock()
+		if fn != nil {
+			inst.SetDialControlProvider(fn)
+		}
 	})
 	return diagDoHInstance
 }
@@ -1407,7 +1677,17 @@ func ipStringsFromSlice(ips []net.IP, maxCount int) []string {
 
 // TestSite checks Smart PAC routing and executes 3 honest checks (OS DNS vs DoH,
 // Direct via OS-resolved IP vs Tunnel, and 403/451/CF Challenge geo-block detection).
+// TestSite executes the 3-stage honest site check via the shared core.EvaluateSiteStandalone helper.
 func TestSite(ctx context.Context, rawTarget string, customDomains, bypassHosts []string, proxyPorts ...int) (SiteTestResult, error) {
+	httpProxyPort := 0
+	if len(proxyPorts) > 0 {
+		httpProxyPort = proxyPorts[0]
+	}
+	return TestSiteWithTUN(ctx, rawTarget, customDomains, bypassHosts, diagTUNActive(), httpProxyPort)
+}
+
+// TestSiteWithTUN executes the 3-stage honest site check with explicit TUN active state and optional HTTP proxy port.
+func TestSiteWithTUN(ctx context.Context, rawTarget string, customDomains, bypassHosts []string, tunActive bool, httpProxyPort int) (SiteTestResult, error) {
 	dom, err := config.NormalizeDomain(rawTarget)
 	if err != nil {
 		return SiteTestResult{}, err
@@ -1432,135 +1712,84 @@ func TestSite(ctx context.Context, rawTarget string, customDomains, bypassHosts 
 		return res, nil
 	}
 
-	httpProxyPort := 0
-	if len(proxyPorts) > 0 {
-		httpProxyPort = proxyPorts[0]
+	diagDoHMu.Lock()
+	ctrlFn := diagDialCtrlFn
+	diagDoHMu.Unlock()
+	var dialCtrl func(string, string, syscall.RawConn) error
+	if ctrlFn != nil {
+		dialCtrl = ctrlFn()
 	}
 
-	// 1. OS DNS vs DoH lookup in parallel
-	var (
-		osIPs  []net.IP
-		osErr  error
-		dohIPs []net.IP
-		dnsWG  sync.WaitGroup
-	)
-	dnsWG.Add(2)
-	go func() {
-		defer dnsWG.Done()
-		dCtx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
-		defer cancel()
-		addrs, err := net.DefaultResolver.LookupIPAddr(dCtx, dom)
-		osErr = err
-		if err == nil {
-			for _, a := range addrs {
-				if a.IP != nil {
-					osIPs = append(osIPs, a.IP)
-				}
-			}
-		}
-	}()
-	go func() {
-		defer dnsWG.Done()
-		dCtx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
-		defer cancel()
-		if ips, err := diagDoHResolver().LookupHost(dCtx, dom); err == nil {
-			dohIPs = ips
-		}
-	}()
-	dnsWG.Wait()
-
-	res.OSDNSIPs = ipStringsFromSlice(osIPs, 6)
-	res.DohIPs = ipStringsFromSlice(dohIPs, 6)
-
-	// 2. Direct TLS probe strictly via OS-resolved IP (NOT DoH)
-	var ms int64
-	var pErr error
-	if osErr != nil || len(osIPs) == 0 {
-		if osErr != nil {
-			pErr = fmt.Errorf("OS DNS: %w", osErr)
-		} else {
-			pErr = fmt.Errorf("OS DNS returned no addresses")
-		}
-	} else {
-		var dialIP net.IP
-		for _, ip := range osIPs {
-			if ip == nil {
-				continue
-			}
-			if ip.IsLoopback() || ip.IsUnspecified() {
-				pErr = fmt.Errorf("OS DNS sinkhole IP %s", ip.String())
-				break
-			}
-			if dialIP == nil {
-				dialIP = ip
-			}
-		}
-		if pErr == nil && dialIP != nil {
-			ms, pErr = tcpTLSProbe(ctx, net.JoinHostPort(dialIP.String(), "443"), dom, 4*time.Second)
-		}
+	eval, evalErr := core.EvaluateSiteStandalone(ctx, dom, core.SiteEvalOptions{
+		CustomDomains: customDomains,
+		BypassHosts:   bypassHosts,
+		TUNActive:     tunActive,
+		HTTPProxyPort: httpProxyPort,
+		Resolver:      diagDoHResolver(),
+		DialControl:   dialCtrl,
+	})
+	if evalErr != nil {
+		return res, evalErr
 	}
-	res.LatencyMs = ms
+	res.PACRoute = nonEmptyStr(eval.PACRoute, route)
+	res.AlreadyProxy = res.PACRoute == "PROXY"
+	res.OSDNSIPs = eval.OSDNSIPs
+	res.DohIPs = eval.DohIPs
+	res.DNSPoisoned = eval.DNSPoisoned
+	res.GeoBlockedOnNode = eval.GeoBlockedOnNode
+	res.VerdictCode = eval.VerdictCode
+	res.RecommendedAction = eval.RecommendedAction
+	res.SuggestAdd = eval.CanAddToTunnel
 
-	dnsPoisoned, poisonReason := core.DetectDNSPoisoning(dom, osIPs, osErr, dohIPs, false, pErr != nil)
-	res.DNSPoisoned = dnsPoisoned
-
-	// 3. Optional Via-Proxy HTTP check for 403/451/CF Challenge geo-block detection
-	var proxyStatus int
-	var proxyMs int64
-	var proxyGeoBlocked bool
-	var proxyGeoReason string
-	var proxyErr error
-	if httpProxyPort > 0 {
-		proxyMs, proxyStatus, proxyGeoBlocked, proxyGeoReason, proxyErr = httpGetViaProxySiteCheck(ctx, httpProxyPort, "https://"+dom+"/", 4500*time.Millisecond)
-		if proxyGeoBlocked {
-			res.GeoBlockedOnNode = true
-			res.Status = "blocked"
-			res.LatencyMs = proxyMs
-			res.VerdictCode = "GEO_403_NODE"
-			res.RecommendedAction = "switch_node"
-			res.SuggestAdd = false
-			res.Summary = fmt.Sprintf("403 Гео / CF-блок на текущем узле (%s) — смените узел выхода.", proxyGeoReason)
-			return res, nil
-		}
-	}
-
-	if dnsPoisoned && !res.AlreadyProxy {
+	switch {
+	case eval.GeoBlockedOnNode:
 		res.Status = "blocked"
-		res.VerdictCode = "DNS_POISONED"
-		res.RecommendedAction = "add_domain"
-		res.SuggestAdd = true
-		res.Summary = fmt.Sprintf("DNS-подмена у провайдера (%s) — добавьте сайт в обход.", poisonReason)
+		res.LatencyMs = eval.ProxyMs
+		res.Summary = nonEmptyStr(eval.VerdictRu, fmt.Sprintf("403 Гео / CF-блок на текущем узле (%s) — смените узел выхода.", eval.GeoBlockReason))
 		return res, nil
-	}
-
-	if pErr == nil {
+	case eval.DNSPoisoned && !res.AlreadyProxy:
+		res.Status = "blocked"
+		res.LatencyMs = eval.DirectMs
+		res.Summary = nonEmptyStr(eval.VerdictRu, fmt.Sprintf("DNS-подмена у провайдера (%s) — добавьте сайт в обход.", eval.DNSPoisonReason))
+		return res, nil
+	case eval.DirectOK:
 		res.Status = "ok"
+		res.LatencyMs = eval.DirectMs
 		if res.AlreadyProxy {
 			res.VerdictCode = "TUNNEL_OK"
-			res.Summary = fmt.Sprintf("Домен уже в обходе (Smart PAC -> PROXY). Прямой отклик: %d мс.", ms)
+			res.Summary = fmt.Sprintf("Домен уже в обходе (Smart PAC -> PROXY). Прямой отклик: %d мс.", eval.DirectMs)
 		} else {
 			res.VerdictCode = "DIRECT_OK"
-			res.Summary = fmt.Sprintf("Открывается напрямую (%d мс), маршрут сейчас DIRECT.", ms)
+			res.Summary = fmt.Sprintf("Открывается напрямую (%d мс), маршрут сейчас DIRECT.", eval.DirectMs)
+		}
+		return res, nil
+	default:
+		res.LatencyMs = eval.DirectMs
+		if strings.Contains(strings.ToLower(eval.DirectErr), "timeout") || strings.Contains(strings.ToLower(eval.DirectErr), "deadline exceeded") {
+			res.Status = "timeout"
+			res.Summary = "Таймаут прямого TLS-соединения (возможна блокировка ТСПУ)."
+		} else {
+			res.Status = "blocked"
+			if eval.DirectErr != "" {
+				res.Summary = fmt.Sprintf("Прямой TLS не прошёл: %s", TakeMaxRunes(eval.DirectErr, 120))
+			} else if eval.ProxyErr != "" {
+				res.Summary = fmt.Sprintf("Ошибка через прокси: %s", TakeMaxRunes(eval.ProxyErr, 120))
+			} else {
+				res.Summary = nonEmptyStr(eval.VerdictRu, "Сайт недоступен напрямую.")
+			}
+		}
+		res.VerdictCode = "DIRECT_BLOCKED"
+		if httpProxyPort > 0 && eval.ProxyOK && !res.AlreadyProxy {
+			res.Summary = fmt.Sprintf("Блок ТСПУ напрямую, но через туннель открывается (%d мс, HTTP %d) — добавьте в обход!", eval.ProxyMs, eval.ProxyStatus)
+		} else if httpProxyPort > 0 && eval.ProxyErr != "" && res.AlreadyProxy {
+			res.Summary = fmt.Sprintf("Ошибка через прокси: %s", TakeMaxRunes(eval.ProxyErr, 120))
+		}
+		if !res.AlreadyProxy {
+			res.SuggestAdd = true
+			res.RecommendedAction = "add_domain"
 		}
 		return res, nil
 	}
-
-	if ne, ok := pErr.(net.Error); ok && ne.Timeout() {
-		res.Status = "timeout"
-		res.Summary = "Таймаут прямого TLS-соединения (возможна блокировка ТСПУ)."
-	} else {
-		res.Status = "blocked"
-		res.Summary = fmt.Sprintf("Прямой TLS не прошёл: %v", pErr)
-	}
-	res.VerdictCode = "DIRECT_BLOCKED"
-	if httpProxyPort > 0 && !res.AlreadyProxy && proxyErr == nil && proxyStatus > 0 && proxyStatus < 500 && !proxyGeoBlocked {
-		res.Summary = fmt.Sprintf("Блок ТСПУ напрямую, но через туннель открывается (%d мс, HTTP %d) — добавьте в обход!", proxyMs, proxyStatus)
-	}
-	if !res.AlreadyProxy {
-		res.SuggestAdd = true
-		res.RecommendedAction = "add_domain"
-	}
-	return res, nil
 }
 
 func httpGetViaProxySiteCheck(ctx context.Context, httpProxyPort int, targetURL string, timeout time.Duration) (latencyMs int64, status int, geoBlocked bool, geoReason string, err error) {
@@ -1603,11 +1832,16 @@ func HTTPGetViaProxy(ctx context.Context, httpProxyPort int, targetURL string, t
 }
 
 func httpGetViaProxyWithMeta(ctx context.Context, httpProxyPort int, targetURL string, timeout time.Duration) (int64, int, string, error) {
+	ms, status, issuer, _, err := httpGetViaProxyWithDetail(ctx, httpProxyPort, targetURL, timeout)
+	return ms, status, issuer, err
+}
+
+func httpGetViaProxyWithDetail(ctx context.Context, httpProxyPort int, targetURL string, timeout time.Duration) (int64, int, string, bool, error) {
 	pCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	pu, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", httpProxyPort))
 	if err != nil {
-		return 0, 0, "", err
+		return 0, 0, "", false, err
 	}
 	tr := &http.Transport{
 		Proxy:             http.ProxyURL(pu),
@@ -1621,20 +1855,27 @@ func httpGetViaProxyWithMeta(ctx context.Context, httpProxyPort int, targetURL s
 	start := time.Now()
 	req, err := http.NewRequestWithContext(pCtx, http.MethodGet, targetURL, nil)
 	if err != nil {
-		return time.Since(start).Milliseconds(), 0, "", err
+		return time.Since(start).Milliseconds(), 0, "", false, err
 	}
+	req.Header.Set("User-Agent", googleTermsChromeUA)
 	resp, err := client.Do(req)
 	elapsed := time.Since(start).Milliseconds()
 	if err != nil {
-		return elapsed, 0, "", err
+		return elapsed, 0, "", false, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	var body []byte
+	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusServiceUnavailable || strings.EqualFold(strings.TrimSpace(resp.Header.Get("Cf-Mitigated")), "challenge") {
+		body, _ = io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	} else {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	}
+	wafChallenge := detectWAFChallengeOnly(resp.StatusCode, resp.Header, body)
 	issuer := ""
 	if resp.TLS != nil && len(resp.TLS.PeerCertificates) > 0 {
 		issuer = resp.TLS.PeerCertificates[0].Issuer.CommonName
 	}
-	return elapsed, resp.StatusCode, issuer, nil
+	return elapsed, resp.StatusCode, issuer, wafChallenge, nil
 }
 
 // httpGetDirectNoProxy performs a bounded direct HTTPS GET explicitly bypassing any proxy.
@@ -1679,8 +1920,7 @@ func tcpTLSProbe(ctx context.Context, addr, serverName string, timeout time.Dura
 	pCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	start := time.Now()
-	d := &net.Dialer{Timeout: timeout}
-	rawConn, err := d.DialContext(pCtx, "tcp", addr)
+	rawConn, err := diagDialRealIP(pCtx, "tcp", addr, timeout)
 	if err != nil {
 		return time.Since(start).Milliseconds(), err
 	}

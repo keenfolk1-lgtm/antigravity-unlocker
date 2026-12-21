@@ -364,6 +364,12 @@ func discoverCodexTargetReal() CodexTarget {
 	regFind := codexRegistryFindFn
 	codexHooksMu.RUnlock()
 
+	standaloneCandidates := codexStandaloneCandidatePaths()
+	standaloneRoots := make([]string, 0, len(standaloneCandidates))
+	for _, sc := range standaloneCandidates {
+		standaloneRoots = append(standaloneRoots, filepath.Dir(sc))
+	}
+
 	for _, p := range listProcs() {
 		if !isCodexDesktopExeName(p.exeName) || strings.TrimSpace(p.imgPath) == "" {
 			continue
@@ -374,7 +380,7 @@ func discoverCodexTargetReal() CodexTarget {
 				return buildMSIXCodexTarget(pkgDir, pfn, p.imgPath)
 			}
 		}
-		if !isLikelyCodexCLIPath(p.imgPath) && isRegularExistingFile(p.imgPath) {
+		if !isLikelyCodexCLIPath(p.imgPath) && isRegularExistingFile(p.imgPath) && isUnderAnyRootCaseInsensitive(p.imgPath, standaloneRoots) {
 			return CodexTarget{
 				Kind:       "exe",
 				ExePath:    p.imgPath,
@@ -536,6 +542,12 @@ func formatManagedCodexEnvBlock(proxyURL string) string {
 
 func writeFileAtomically(path string, content []byte) error {
 	dir := filepath.Dir(path)
+	if err := CheckNoSymlinkOrMountPoint(dir); err != nil {
+		return fmt.Errorf("refuse writing under reparse point dir: %w", err)
+	}
+	if err := CheckNoSymlinkOrMountPoint(path); err != nil {
+		return fmt.Errorf("refuse writing to reparse point file: %w", err)
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
@@ -705,7 +717,7 @@ func ensureCodexLoopbackExemptReal(pfn string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "CheckNetIsolation.exe", "LoopbackExempt", "-a", "-n="+strings.TrimSpace(pfn))
+	cmd := exec.CommandContext(ctx, System32Exe("CheckNetIsolation.exe"), "LoopbackExempt", "-a", "-n="+strings.TrimSpace(pfn))
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	return cmd.Run()
 }
@@ -718,41 +730,18 @@ func spawnCodexDesktopReal(req codexSpawnRequest) error {
 		if strings.TrimSpace(aumid) == "" {
 			return errors.New("не найден AppUserModelID для MSIX-пакета Codex")
 		}
-		cmd := exec.Command("explorer.exe", "shell:AppsFolder\\"+strings.TrimSpace(aumid))
-		cmd.SysProcAttr = &syscall.SysProcAttr{
-			CreationFlags:    windows.CREATE_NEW_PROCESS_GROUP,
-			NoInheritHandles: true,
-		}
-		if err := cmd.Start(); err != nil {
-			return err
-		}
-		if cmd.Process != nil {
-			_ = cmd.Process.Release()
-		}
-		return nil
+		return LaunchDeElevated(WindowsExplorerExe(), []string{"shell:AppsFolder\\" + strings.TrimSpace(aumid)}, "", nil)
 	}
 
 	if req.Target.Kind == "msix" {
 		return launchMSIX(req.Target.AppUserModelID)
 	}
 
-	cmd := exec.Command(req.Target.ExePath, req.Args...)
-	if strings.TrimSpace(req.Dir) != "" {
-		cmd.Dir = req.Dir
-	}
-	cmd.Env = req.Env
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		CreationFlags:    windows.CREATE_NEW_PROCESS_GROUP,
-		NoInheritHandles: true,
-	}
-	if err := cmd.Start(); err != nil {
+	if err := LaunchDeElevated(req.Target.ExePath, req.Args, req.Dir, req.Env); err != nil {
 		if req.Target.Kind == "alias" && strings.TrimSpace(req.Target.AppUserModelID) != "" {
 			return launchMSIX(req.Target.AppUserModelID)
 		}
 		return err
-	}
-	if cmd.Process != nil {
-		_ = cmd.Process.Release()
 	}
 	return nil
 }

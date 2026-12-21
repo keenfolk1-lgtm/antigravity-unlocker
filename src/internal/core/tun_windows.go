@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -83,12 +82,15 @@ type TUNController struct {
 
 	opMu        sync.Mutex
 	txMu        sync.Mutex
-	statusMu    sync.RWMutex
-	statusText  string
-	lastErrText string
-	enabled     atomic.Bool
-	active      atomic.Bool
-	physIfIndex atomic.Uint32
+	statusMu           sync.RWMutex
+	statusText         string
+	lastErrText        string
+	wfpErrText         string
+	enabled            atomic.Bool
+	active             atomic.Bool
+	wfpActive          atomic.Bool
+	ipv6SinkholeActive atomic.Bool
+	physIfIndex        atomic.Uint32
 
 	wintun     *wintunBindings
 	adapter    uintptr
@@ -98,9 +100,11 @@ type TUNController struct {
 	tunIfIndex uint32
 	tunAlias   string
 
-	tcpRelayLn net.Listener
-	processor  *TUNPacketProcessor
-	routes     []windows.MibIpForwardRow2
+	tcpRelayLn   net.Listener
+	processor    *TUNPacketProcessor
+	routes       []windows.MibIpForwardRow2
+	bypassRoutes []windows.MibIpForwardRow2
+	wfpSession   uintptr
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -133,16 +137,21 @@ func (c *TUNController) Status() TUNStatusSnapshot {
 	c.statusMu.RLock()
 	st := c.statusText
 	lastErr := c.lastErrText
+	wfpErr := c.wfpErrText
 	alias := c.tunAlias
 	proc := c.processor
 	c.statusMu.RUnlock()
 
 	snap := TUNStatusSnapshot{
-		Enabled:     c.enabled.Load(),
-		Active:      c.active.Load(),
-		Status:      st,
-		AdapterName: TUNAdapterName,
-		LastError:   lastErr,
+		Enabled:            c.enabled.Load(),
+		Active:             c.active.Load(),
+		Status:             st,
+		AdapterName:        TUNAdapterName,
+		LastError:          lastErr,
+		WFPActive:          c.wfpActive.Load(),
+		WFPError:           wfpErr,
+		IPv6SinkholeActive: c.ipv6SinkholeActive.Load(),
+		PhysIfIndex:        c.physIfIndex.Load(),
 	}
 	if alias != "" {
 		snap.AdapterName = alias
@@ -334,8 +343,13 @@ func (c *TUNController) Start() error {
 	for _, bip := range bypassIPs {
 		row, rErr := addIPv4Route(physLuid, physIdx, bip, 32, physGW, 1)
 		if rErr == nil {
-			c.routes = append(c.routes, row)
+			c.bypassRoutes = append(c.bypassRoutes, row)
 		}
+	}
+
+	// DNS-05: drop any pooled DoH connections opened before 0.0.0.0/1 takes effect.
+	if c.opts.Resolver != nil {
+		c.opts.Resolver.CloseIdleConnections()
 	}
 
 	// Add split default routes covering 0.0.0.0/0 via PixelTunnel Wintun adapter.
@@ -355,6 +369,36 @@ func (c *TUNController) Start() error {
 			return rErr
 		}
 		c.routes = append(c.routes, row)
+	}
+
+	// CLI-08: non-fatal IPv6 sinkhole (::/1 + 8000::/1 + fd00::1/128) so IPv6 never leaks outside TUN.
+	if v6Rows, v6Err := configureWintunIPv6Sinkhole(luid, tunIdx); v6Err == nil && len(v6Rows) > 0 {
+		c.routes = append(c.routes, v6Rows...)
+		c.ipv6SinkholeActive.Store(true)
+	} else {
+		c.ipv6SinkholeActive.Store(false)
+	}
+
+	// CLI-08: non-fatal dynamic WFP SMHNR leak guard (auto-cleaned by kernel on exit/crash).
+	wfpErrMsg := ""
+	c.wfpActive.Store(false)
+	if exePath, exeErr := os.Executable(); exeErr == nil && exePath != "" {
+		if sessH, wfpErr := openWFPDNSLeakGuard(exePath); wfpErr == nil && sessH != 0 {
+			c.wfpSession = sessH
+			c.wfpActive.Store(true)
+		} else if wfpErr != nil {
+			wfpErrMsg = wfpErr.Error()
+		}
+	} else if exeErr != nil {
+		wfpErrMsg = exeErr.Error()
+	}
+	c.statusMu.Lock()
+	c.wfpErrText = wfpErrMsg
+	c.statusMu.Unlock()
+
+	// DNS-08: flush Windows DNS cache after TUN routes are installed.
+	if flushDNSCacheFn != nil {
+		_ = flushDNSCacheFn()
 	}
 
 	readWaitRaw, _, _ := wt.getReadWaitEvent.Call(sess)
@@ -387,6 +431,17 @@ func (c *TUNController) cleanupFailedStartLocked() {
 }
 
 func (c *TUNController) teardownLocked() {
+	// Close dynamic WFP SMHNR session first (kernel auto-cleans filters immediately).
+	if c.wfpSession != 0 {
+		closeWFPDNSLeakGuard(c.wfpSession)
+		c.wfpSession = 0
+	}
+	c.wfpActive.Store(false)
+	c.ipv6SinkholeActive.Store(false)
+	c.statusMu.Lock()
+	c.wfpErrText = ""
+	c.statusMu.Unlock()
+
 	// (a) Remove installed split-default and /32 bypass routes FIRST so normal
 	// internet connectivity returns immediately even before goroutines drain.
 	for i := len(c.routes) - 1; i >= 0; i-- {
@@ -395,6 +450,12 @@ func (c *TUNController) teardownLocked() {
 		runtime.KeepAlive(&row)
 	}
 	c.routes = nil
+	for i := len(c.bypassRoutes) - 1; i >= 0; i-- {
+		row := c.bypassRoutes[i]
+		_, _, _ = procDeleteIpForwardEntry2.Call(uintptr(unsafe.Pointer(&row)))
+		runtime.KeepAlive(&row)
+	}
+	c.bypassRoutes = nil
 
 	// (b) Stop accepting new work, cancel active relay connections, and wake RX loop.
 	c.active.Store(false)
@@ -466,6 +527,52 @@ func (c *TUNController) teardownLocked() {
 	}
 	c.tunLuid = 0
 	c.tunIfIndex = 0
+	// DNS-08: flush Windows DNS cache after TUN teardown so FakeIPs do not linger.
+	if flushDNSCacheFn != nil {
+		_ = flushDNSCacheFn()
+	}
+}
+
+// RefreshPhysicalInterface re-detects the real physical NIC (ignoring Wintun) and atomically
+// replaces /32 server bypass routes after a network change or system resume.
+func (c *TUNController) RefreshPhysicalInterface() error {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+	if !c.active.Load() {
+		return nil
+	}
+	physIdx, physLuid, physGW, err := detectPrimaryPhysicalNIC()
+	if err != nil {
+		return err
+	}
+	c.physIfIndex.Store(physIdx)
+
+	newRows := make([]windows.MibIpForwardRow2, 0, len(c.bypassRoutes)+4)
+	for _, bip := range c.collectBypassIPv4s() {
+		row, rErr := addIPv4Route(physLuid, physIdx, bip, 32, physGW, 1)
+		if rErr == nil {
+			newRows = append(newRows, row)
+		}
+	}
+	// Delete old /32 bypass rows that are not identical to the newly installed ones.
+	for _, oldRow := range c.bypassRoutes {
+		keep := false
+		for _, nr := range newRows {
+			if oldRow.InterfaceLuid == nr.InterfaceLuid &&
+				oldRow.DestinationPrefix == nr.DestinationPrefix &&
+				oldRow.NextHop == nr.NextHop {
+				keep = true
+				break
+			}
+		}
+		if !keep {
+			r := oldRow
+			_, _, _ = procDeleteIpForwardEntry2.Call(uintptr(unsafe.Pointer(&r)))
+			runtime.KeepAlive(&r)
+		}
+	}
+	c.bypassRoutes = newRows
+	return nil
 }
 
 func (c *TUNController) collectBypassIPv4s() []net.IP {
@@ -495,22 +602,8 @@ func (c *TUNController) collectBypassIPv4s() []net.IP {
 			addIP(ip)
 		}
 	}
-	if c.opts.Resolver != nil {
-		for _, ep := range c.opts.Resolver.endpoints {
-			if u, err := url.Parse(ep.URL); err == nil {
-				if ip := net.ParseIP(u.Hostname()); ip != nil {
-					addIP(ip)
-				}
-			}
-		}
-	}
-	for _, ep := range defaultDohEndpoints {
-		if u, err := url.Parse(ep.URL); err == nil {
-			if ip := net.ParseIP(u.Hostname()); ip != nil {
-				addIP(ip)
-			}
-		}
-	}
+	// DNS-05: public DoH resolver IPs are no longer added as system-wide /32 bypass routes;
+	// DoH clients bind directly to the physical NIC via DialControlProvider.
 	return out
 }
 
@@ -605,6 +698,10 @@ func (c *TUNController) handleRelayTCPConn(ctx context.Context, pktProc *TUNPack
 
 	host, port, isFakeIP, found := pktProc.NAT.LookupOriginalTargetForAddr(tcpAddr.IP, tcpAddr.Port)
 	if !found || host == "" || port <= 0 || port > 65535 {
+		return
+	}
+	if port == 53 {
+		handleRelayDNSTCP(ctx, clientConn, pktProc)
 		return
 	}
 	prePID, preProc, preIsAI, preRoot := pktProc.NAT.LookupProcessForAddr(tcpAddr.IP, tcpAddr.Port)
@@ -813,27 +910,39 @@ func (c *TUNController) handleRelayTCPConn(ctx context.Context, pktProc *TUNPack
 	relayTUNBidirectionalWithBlockCheck(clientConn, upstream, c.opts.Radar, radarSeq, action, radarDomain)
 }
 
+// ResolveElevatedAdminSubdir creates and ACL-hardens %ProgramData%\PixelTunnel_v4\<subdir>.
+// Refuses fallback to %LOCALAPPDATA% (fail closed).
+func ResolveElevatedAdminSubdir(subdir string) (string, error) {
+	progData := strings.TrimSpace(os.Getenv("ProgramData"))
+	if progData == "" {
+		progData = strings.TrimSpace(os.Getenv("ALLUSERSPROFILE"))
+	}
+	if progData == "" {
+		progData = `C:\ProgramData`
+	}
+	rootDir := filepath.Join(progData, "PixelTunnel_v4")
+	subDir := filepath.Join(rootDir, subdir)
+	if err := os.MkdirAll(subDir, 0755); err != nil {
+		return "", fmt.Errorf("create elevated dir %s: %w", subDir, err)
+	}
+	if err := hardenAdminDirACL(rootDir); err != nil {
+		return "", fmt.Errorf("harden elevated root dir %s: %w", rootDir, err)
+	}
+	if err := hardenAdminDirACL(subDir); err != nil {
+		return "", fmt.Errorf("harden elevated dir %s: %w", subDir, err)
+	}
+	probe := filepath.Join(subDir, ".write_probe")
+	if wErr := os.WriteFile(probe, []byte("1"), 0600); wErr != nil {
+		return "", fmt.Errorf("probe elevated dir %s: %w", subDir, wErr)
+	}
+	_ = os.Remove(probe)
+	return subDir, nil
+}
+
 func resolveWintunBinDir() (string, error) {
 	if isWindowsElevated() {
-		progData := strings.TrimSpace(os.Getenv("ProgramData"))
-		if progData == "" {
-			progData = strings.TrimSpace(os.Getenv("ALLUSERSPROFILE"))
-		}
-		if progData == "" {
-			progData = `C:\ProgramData`
-		}
-		rootDir := filepath.Join(progData, "PixelTunnel_v4")
-		adminBinDir := filepath.Join(rootDir, "bin")
-		if err := os.MkdirAll(adminBinDir, 0755); err == nil {
-			hardenAdminDirACL(rootDir)
-			hardenAdminDirACL(adminBinDir)
-			// Probe writability before committing
-			probe := filepath.Join(adminBinDir, ".write_probe")
-			if wErr := os.WriteFile(probe, []byte("1"), 0600); wErr == nil {
-				_ = os.Remove(probe)
-				return adminBinDir, nil
-			}
-		}
+		// CLI-05: fail closed when elevated; never fall back to user-writable %LOCALAPPDATA%.
+		return ResolveElevatedAdminSubdir("bin")
 	}
 
 	baseDir := strings.TrimSpace(os.Getenv("LOCALAPPDATA"))
@@ -852,25 +961,61 @@ func resolveWintunBinDir() (string, error) {
 	return binDir, nil
 }
 
-func hardenAdminDirACL(dirPath string) {
-	// SYSTEM: Full, Administrators: Full, Authenticated Users: Read+Execute (protected DACL, no inherited user write)
-	sd, err := windows.SecurityDescriptorFromString("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;AU)")
+func hardenAdminDirACL(dirPath string) error {
+	pUTF16, err := windows.UTF16PtrFromString(dirPath)
+	if err != nil {
+		return err
+	}
+	h, err := windows.CreateFile(
+		pUTF16,
+		windows.READ_CONTROL|windows.WRITE_DAC|windows.WRITE_OWNER,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT,
+		0,
+	)
+	if err != nil {
+		return fmt.Errorf("open dir handle %s: %w", dirPath, err)
+	}
+	defer windows.CloseHandle(h)
+
+	var fi windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &fi); err != nil {
+		return fmt.Errorf("GetFileInformationByHandle %s: %w", dirPath, err)
+	}
+	if fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return fmt.Errorf("refusing to harden reparse point dir %s", dirPath)
+	}
+	if fi.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+		return fmt.Errorf("path is not a directory: %s", dirPath)
+	}
+
+	// Owner: Administrators (BA). Protected DACL: SYSTEM Full, BA Full, Authenticated Users RX.
+	sd, err := windows.SecurityDescriptorFromString("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;AU)")
 	if err != nil || sd == nil {
-		return
+		return fmt.Errorf("parse admin SDDL: %w", err)
+	}
+	owner, _, err := sd.Owner()
+	if err != nil || owner == nil {
+		return fmt.Errorf("extract admin owner SID: %w", err)
 	}
 	dacl, _, err := sd.DACL()
 	if err != nil || dacl == nil {
-		return
+		return fmt.Errorf("extract admin DACL: %w", err)
 	}
-	_ = windows.SetNamedSecurityInfo(
-		dirPath,
+	if err := windows.SetSecurityInfo(
+		h,
 		windows.SE_FILE_OBJECT,
-		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
-		nil,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		owner,
 		nil,
 		dacl,
 		nil,
-	)
+	); err != nil {
+		return fmt.Errorf("SetSecurityInfo %s: %w", dirPath, err)
+	}
+	return nil
 }
 
 func extractEmbeddedWintunDLL() (string, error) {
@@ -952,7 +1097,7 @@ func loadWintunBindings(dllPath string) (*wintunBindings, error) {
 func runHiddenSC(args ...string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "sc.exe", args...)
+	cmd := exec.CommandContext(ctx, System32Exe("sc.exe"), args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		HideWindow:    true,
 		CreationFlags: createNoWindowFlag,
@@ -1317,6 +1462,58 @@ func addIPv4Route(luid uint64, ifIdx uint32, dst net.IP, prefixLen uint8, nextHo
 		return row, fmt.Errorf("CreateIpForwardEntry2(%s/%d): %w", dst4.String(), prefixLen, syscall.Errno(r1))
 	}
 	return row, nil
+}
+
+func configureWintunIPv6Sinkhole(luid uint64, ifIdx uint32) ([]windows.MibIpForwardRow2, error) {
+	var ifRow6 windows.MibIpInterfaceRow
+	ifRow6.Family = windows.AF_INET6
+	ifRow6.InterfaceLuid = luid
+	if err := windows.GetIpInterfaceEntry(&ifRow6); err != nil {
+		return nil, err
+	}
+	ifRow6.DadTransmits = 0
+	ifRow6.UseAutomaticMetric = 0
+	ifRow6.Metric = 2
+	_, _, _ = procSetIpInterfaceEntry.Call(uintptr(unsafe.Pointer(&ifRow6)))
+	runtime.KeepAlive(&ifRow6)
+
+	var addrRow windows.MibUnicastIpAddressRow
+	_, _, _ = procInitializeUnicastIpAddress.Call(uintptr(unsafe.Pointer(&addrRow)))
+	runtime.KeepAlive(&addrRow)
+	addrRow.InterfaceLuid = luid
+	addrRow.InterfaceIndex = ifIdx
+	addrRow.OnLinkPrefixLength = 128
+	addrRow.DadState = 4 // IpDadStatePreferred
+	addr6 := (*windows.RawSockaddrInet6)(unsafe.Pointer(&addrRow.Address))
+	addr6.Family = windows.AF_INET6
+	addr6.Addr = [16]byte{0xfd, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}
+	r1, _, _ := procCreateUnicastIpAddress.Call(uintptr(unsafe.Pointer(&addrRow)))
+	runtime.KeepAlive(&addrRow)
+	if r1 != 0 && syscall.Errno(r1) != windows.ERROR_OBJECT_ALREADY_EXISTS {
+		return nil, fmt.Errorf("CreateUnicastIpAddressEntry(IPv6): %w", syscall.Errno(r1))
+	}
+
+	var rows []windows.MibIpForwardRow2
+	for _, firstByte := range []byte{0x00, 0x80} {
+		var row windows.MibIpForwardRow2
+		_, _, _ = procInitializeIpForwardEntry.Call(uintptr(unsafe.Pointer(&row)))
+		runtime.KeepAlive(&row)
+		row.InterfaceLuid = luid
+		row.InterfaceIndex = ifIdx
+		row.DestinationPrefix.PrefixLength = 1
+		dstSa := (*windows.RawSockaddrInet6)(unsafe.Pointer(&row.DestinationPrefix.Prefix))
+		dstSa.Family = windows.AF_INET6
+		dstSa.Addr[0] = firstByte
+		nhSa := (*windows.RawSockaddrInet6)(unsafe.Pointer(&row.NextHop))
+		nhSa.Family = windows.AF_INET6
+		row.Metric = 2
+		rr, _, _ := procCreateIpForwardEntry2.Call(uintptr(unsafe.Pointer(&row)))
+		runtime.KeepAlive(&row)
+		if rr == 0 || syscall.Errno(rr) == windows.ERROR_OBJECT_ALREADY_EXISTS {
+			rows = append(rows, row)
+		}
+	}
+	return rows, nil
 }
 
 func isProtectedDirectRule(rule string) bool {

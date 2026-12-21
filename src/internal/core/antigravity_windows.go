@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -218,18 +217,29 @@ func DiscoverAntigravityExePath() string {
 	return fn()
 }
 
+func isUnderAnyRootCaseInsensitive(childPath string, roots []string) bool {
+	for _, r := range roots {
+		if strings.TrimSpace(r) != "" && isPathUnderDirCaseInsensitive(childPath, r) {
+			return true
+		}
+	}
+	return false
+}
+
 func discoverAntigravityExePathReal() string {
+	roots := antigravityCandidateRoots()
+
 	antigravityHooksMu.RLock()
 	listProcs := agListProcsHook
 	antigravityHooksMu.RUnlock()
 
 	for _, p := range listProcs() {
-		if isAntigravityProcessName(p.exeName) && isRegularExistingFile(p.imgPath) {
+		if isAntigravityProcessName(p.exeName) && isRegularExistingFile(p.imgPath) && isUnderAnyRootCaseInsensitive(p.imgPath, roots) {
 			return filepath.Clean(p.imgPath)
 		}
 	}
 
-	for _, root := range antigravityCandidateRoots() {
+	for _, root := range roots {
 		candidate := filepath.Join(root, "Antigravity.exe")
 		if isRegularExistingFile(candidate) {
 			return filepath.Clean(candidate)
@@ -295,8 +305,9 @@ func discoverAntigravityLSBinariesForRoots(extraRoots []string) []string {
 	listProcs := agListProcsHook
 	antigravityHooksMu.RUnlock()
 
+	allowedRoots := append(append([]string(nil), extraRoots...), antigravityCandidateRoots()...)
 	for _, p := range listProcs() {
-		if strings.TrimSpace(p.imgPath) == "" {
+		if strings.TrimSpace(p.imgPath) == "" || !isUnderAnyRootCaseInsensitive(p.imgPath, allowedRoots) {
 			continue
 		}
 		if isAntigravityProcessName(filepath.Base(p.imgPath)) {
@@ -754,6 +765,12 @@ func copyFileStreamed(srcPath, dstPath string, mode os.FileMode) error {
 }
 
 func patchBinaryWithLockedFallback(binPath string, patches []offsetPatch) error {
+	if err := CheckNoSymlinkOrMountPoint(filepath.Dir(binPath)); err != nil {
+		return fmt.Errorf("refuse patching under reparse point dir: %w", err)
+	}
+	if err := CheckNoSymlinkOrMountPoint(binPath); err != nil {
+		return fmt.Errorf("refuse patching reparse point binary: %w", err)
+	}
 	// Primary in-place write attempt (zero extra disk space when unlocked).
 	f, errPrimary := os.OpenFile(binPath, os.O_RDWR, 0)
 	if errPrimary == nil {
@@ -1022,20 +1039,7 @@ func spawnAntigravityProcessReal(req agSpawnRequest) error {
 	if isSandboxMode() {
 		return nil
 	}
-	cmd := exec.Command(req.ExePath, req.Args...)
-	cmd.Dir = req.Dir
-	cmd.Env = req.Env
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		CreationFlags:    windows.CREATE_NEW_PROCESS_GROUP,
-		NoInheritHandles: true,
-	}
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	if cmd.Process != nil {
-		_ = cmd.Process.Release()
-	}
-	return nil
+	return LaunchDeElevated(req.ExePath, req.Args, req.Dir, req.Env)
 }
 
 // RelaunchAntigravityInTunnel closes Antigravity IDE and language_server processes, patches

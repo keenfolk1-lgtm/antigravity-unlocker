@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/url"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -140,8 +139,12 @@ func (r *fdTUNRunner) writePacket(pkt []byte) error {
 	}
 	out := pkt
 	if r.hasPIHeader {
+		var af uint32 = 2 // AF_INET
+		if pkt[0]>>4 == 6 {
+			af = uint32(syscall.AF_INET6)
+		}
 		framed := make([]byte, 4+len(pkt))
-		binary.BigEndian.PutUint32(framed[:4], 2) // AF_INET
+		binary.BigEndian.PutUint32(framed[:4], af)
 		copy(framed[4:], pkt)
 		out = framed
 	}
@@ -179,7 +182,8 @@ func (r *fdTUNRunner) rxLoop() {
 			if n <= 4 {
 				continue
 			}
-			if binary.BigEndian.Uint32(pkt[:4]) != 2 { // AF_INET only
+			af := binary.BigEndian.Uint32(pkt[:4])
+			if af != 2 && af != uint32(syscall.AF_INET6) {
 				continue
 			}
 			pkt = pkt[4:]
@@ -218,6 +222,10 @@ func (r *fdTUNRunner) handleRelayTCPConn(clientConn net.Conn) {
 
 	host, port, isFakeIP, found := r.processor.NAT.LookupOriginalTargetForAddr(tcpAddr.IP, tcpAddr.Port)
 	if !found || host == "" || port <= 0 || port > 65535 {
+		return
+	}
+	if port == 53 {
+		handleRelayDNSTCP(r.ctx, clientConn, r.processor)
 		return
 	}
 	prePID, preProc, preIsAI, preRoot := r.processor.NAT.LookupProcessForAddr(tcpAddr.IP, tcpAddr.Port)
@@ -400,22 +408,8 @@ func collectTUNBypassIPv4s(opts TUNOptions) []net.IP {
 			addIP(ip)
 		}
 	}
-	if opts.Resolver != nil {
-		for _, ep := range opts.Resolver.endpoints {
-			if u, err := url.Parse(ep.URL); err == nil {
-				if ip := net.ParseIP(u.Hostname()); ip != nil {
-					addIP(ip)
-				}
-			}
-		}
-	}
-	for _, ep := range defaultDohEndpoints {
-		if u, err := url.Parse(ep.URL); err == nil {
-			if ip := net.ParseIP(u.Hostname()); ip != nil {
-				addIP(ip)
-			}
-		}
-	}
+	// DNS-05: public DoH resolver IPs are no longer installed as system-wide /32 bypass routes;
+	// DoH clients bind directly to the physical NIC via DialControlProvider.
 	return out
 }
 

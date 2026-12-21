@@ -256,6 +256,17 @@ func DetectExternalPacketDesyncTool() string {
 	return ""
 }
 
+// DetectConflictingProxyApps returns running VPN/proxy GUI/CLI apps for diagnostics telemetry only.
+func DetectConflictingProxyApps() []string {
+	return nil
+}
+
+// IsNamedProcessRunning reports whether a process with the given executable base name is running.
+func IsNamedProcessRunning(exeName string) bool {
+	_ = exeName
+	return false
+}
+
 // ShouldAutoPatchAntigravity is false in v3.0 to prevent routine binary modification unless explicitly requested.
 func ShouldAutoPatchAntigravity() bool {
 	return false
@@ -462,3 +473,30 @@ func CleanupOrphanedSystemProxy() bool {
 	_ = RollbackSystemProxy(false)
 	return true
 }
+
+func System32Exe(name string) string { return name }
+
+func WindowsExplorerExe() string { return "" }
+
+func ResolveElevatedAdminSubdir(string) (string, error) {
+	return "", fmt.Errorf("not supported on darwin")
+}
+
+func LaunchDeElevated(exePath string, args []string, dir string, env []string) error {
+	cmd := exec.Command(exePath, args...)
+	if strings.TrimSpace(dir) != "" {
+		cmd.Dir = dir
+	}
+	if len(env) > 0 {
+		cmd.Env = env
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	if cmd.Process != nil {
+		_ = cmd.Process.Release()
+	}
+	return nil
+}
+
+func CheckNoSymlinkOrMountPoint(string) error { return nil }

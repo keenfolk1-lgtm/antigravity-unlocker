@@ -3,9 +3,7 @@ package core
 import (
 	"bufio"
 	"context"
-	"crypto/ecdh"
 	"crypto/x509"
-	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -158,24 +156,28 @@ func (c *pwp5BufferedNetConn) Read(p []byte) (int, error) {
 }
 
 func decodeBase64Key32(raw string) [32]byte {
-	var out [32]byte
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return out
+	k, _, err := ParseX25519PubB64(raw)
+	if err != nil {
+		return [32]byte{}
 	}
-	for _, dec := range []*base64.Encoding{
-		base64.StdEncoding,
-		base64.RawStdEncoding,
-		base64.URLEncoding,
-		base64.RawURLEncoding,
-	} {
-		if b, err := dec.DecodeString(raw); err == nil && len(b) == 32 {
-			copy(out[:], b)
-			return out
+	return k
+}
+
+func hasHydra16FallbackCandidate(cfg *EngineConfig) bool {
+	if cfg == nil {
+		return false
+	}
+	for _, vt := range cfg.V5Transports {
+		if isHydra16Carrier(vt.Carrier) && strings.TrimSpace(vt.Endpoint) != "" {
+			return true
 		}
 	}
-	_ = ecdh.X25519()
-	return out
+	for _, n := range cfg.Nodes {
+		if strings.TrimSpace(n.Hydra16) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func mapPWP5StatusErr(prefix string, status byte) error {
@@ -2346,9 +2348,10 @@ func (m *MuxManager) dialFreshPWP5SessionForSlotWithOpts(ctx context.Context, ro
 			UUID:           uuid,
 			HWID:           hwid,
 			ResumeTicket:   append([]byte(nil), rf.ResumeTicket[:]...),
-			MaxReplayBytes: PWP5DefaultClientReplayBytes,
-			MaxQueueBytes:  PWP5DefaultClientQueueBytes,
-			Shaper:         dynShaper,
+			MaxReplayBytes:     PWP5DefaultClientReplayBytes,
+			MaxQueueBytes:      PWP5DefaultClientQueueBytes,
+			HasHydra16Fallback: hasHydra16FallbackCandidate(cfg),
+			Shaper:             dynShaper,
 			OnMigration: func(oldC, newC string, replayed int) {
 				curLbl, _ := labelVal.Load().(string)
 				m.PublishXRayEvent(XRayEvent{
@@ -2384,9 +2387,10 @@ func (m *MuxManager) dialFreshPWP5SessionForSlotWithOpts(ctx context.Context, ro
 			UUID:           uuid,
 			HWID:           hwid,
 			ResumeTicket:   append([]byte(nil), rf.ResumeTicket[:]...),
-			MaxReplayBytes: PWP5DefaultClientReplayBytes,
-			MaxQueueBytes:  PWP5DefaultClientQueueBytes,
-			Shaper:         dynShaper,
+			MaxReplayBytes:     PWP5DefaultClientReplayBytes,
+			MaxQueueBytes:      PWP5DefaultClientQueueBytes,
+			HasHydra16Fallback: hasHydra16FallbackCandidate(cfg),
+			Shaper:             dynShaper,
 			OnMigration: func(oldC, newC string, replayed int) {
 				curLbl := ""
 				cur := candRef.Load()
@@ -2468,6 +2472,10 @@ func (m *MuxManager) dialFreshPWP5SessionForSlotWithOpts(ctx context.Context, ro
 			if attemptCtx.Err() != nil {
 				return nil, nil, nil, "", attemptCtx.Err()
 			}
+			vtPub, _, pubErr := ParseX25519PubB64(vt.Pub)
+			if pubErr != nil {
+				return nil, nil, nil, "", fmt.Errorf("phantomtls v5 %s pub: %w", vt.ID, pubErr)
+			}
 			dCtx, cancel := context.WithTimeout(attemptCtx, perSNITimeout)
 			res, dErr := DialPhantomTLS(dCtx, PhantomTLSClientConfig{
 				Address:            vt.Endpoint,
@@ -2479,7 +2487,8 @@ func (m *MuxManager) dialFreshPWP5SessionForSlotWithOpts(ctx context.Context, ro
 				DonorRootCAs:       rootCAs,
 				InsecureSkipVerify: insecure,
 				EdgeSecret:         resolveV5EdgeSecret(vt, edgeSecret),
-				ServerStaticPub:    decodeBase64Key32(vt.Pub),
+				ServerStaticPub:    vtPub,
+				ProtoVer:           vt.ProtoVer,
 				UUID:               uuid,
 				HWID:               hwid,
 				DialControl:        dialCtrl,
@@ -2853,6 +2862,11 @@ func (m *MuxManager) dialFreshPWP5SessionForSlotWithOpts(ctx context.Context, ro
 				}
 			}
 			dCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			if _, _, pubErr := ParseX25519PubB64(vt.Pub); pubErr != nil {
+				cancel()
+				dialErr = fmt.Errorf("hydra16 v5 %s pub: %w", vt.ID, pubErr)
+				continue
+			}
 			syncPath, sni, hostHdr, sec, anycast, pins, requirePin, staticPub, _ := m.buildHydra16V5Params(dCtx, vt, edgeSecret, cfg, rootCAs, insecure)
 			if len(anycast) == 0 {
 				cancel()
@@ -2969,6 +2983,12 @@ func (m *MuxManager) dialFreshPWP5SessionForSlotWithOpts(ctx context.Context, ro
 					continue
 				}
 			}
+			nodePub, _, pubErr := ParseX25519PubB64(n.Pub)
+			if pubErr != nil {
+				cancel()
+				dialErr = fmt.Errorf("hydra16 node %s pub: %w", n.Name, pubErr)
+				continue
+			}
 			syncPath, sni, sec, anycast, requirePin, port := m.buildHydra16NodeParams(dCtx, n, edgeSecret, cfg, rootCAs, insecure)
 			if !isWSHost(n) && (opts.hasExclusions() || opts.skipDegraded) {
 				anycast = m.filterHydraAnycastAddrsWithOpts(anycast, opts)
@@ -2986,6 +3006,7 @@ func (m *MuxManager) dialFreshPWP5SessionForSlotWithOpts(ctx context.Context, ro
 				UUID:                uuid,
 				HWID:                hwid,
 				EdgeSecret:          sec,
+				ServerStaticPub:     nodePub,
 				UTLSProfile:         utlsProf,
 				DPIProfile:          DPIProfile(cfg.V2.DPIProfile),
 				EnableSplit:         n.Frag && !extDesync,
@@ -3086,8 +3107,13 @@ func (m *MuxManager) dialFreshPWP5SessionForSlotWithOpts(ctx context.Context, ro
 			nPins := nodeEffectivePins(n, cfg)
 			isDomain := net.ParseIP(strings.TrimSpace(n.Host)) == nil
 			reqPin := len(nPins) > 0 && !insecure && rootCAs == nil && !isDomain
+			nodePub, _, pubErr := ParseX25519PubB64(n.Pub)
+			if pubErr != nil {
+				dialErr = fmt.Errorf("pwp5-mux node %s pub: %w", n.Name, pubErr)
+				continue
+			}
 			dCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			c, rf, _, _, dErr := DialPWP5DirectMux(dCtx, addr, sni, utlsProf, sec, uuid, hwid, [32]byte{}, DPIProfile(cfg.V2.DPIProfile), n.Frag && !extDesync, nPins, reqPin, rootCAs, insecure, dialCtrl)
+			c, rf, _, _, dErr := DialPWP5DirectMux(dCtx, addr, sni, utlsProf, sec, uuid, hwid, nodePub, DPIProfile(cfg.V2.DPIProfile), n.Frag && !extDesync, nPins, reqPin, rootCAs, insecure, dialCtrl)
 			if dErr == nil && c != nil {
 				directOrigin := strings.TrimSpace(n.Host)
 				if net.ParseIP(dialIP) != nil {
@@ -3397,6 +3423,7 @@ func (m *MuxManager) TryUpgradeFromHydra16ToPhantomTLS() {
 			InsecureSkipVerify: insecure,
 			EdgeSecret:         resolveV5EdgeSecret(vt, edgeSecret),
 			ServerStaticPub:    decodeBase64Key32(vt.Pub),
+			ProtoVer:           vt.ProtoVer,
 			UUID:               uuid,
 			HWID:               hwid,
 			DialControl:        dialCtrl,
@@ -3404,6 +3431,10 @@ func (m *MuxManager) TryUpgradeFromHydra16ToPhantomTLS() {
 
 		// Same-origin fast path: 36KB probe + 0-drop carrier resume.
 		if originHost != "" && strings.EqualFold(vtHost, originHost) && len(ticket) == PWP5ResumeTicketWireLen {
+			if _, _, pubErr := ParseX25519PubB64(vt.Pub); pubErr != nil {
+				recordNegIfAlive(vt.ID, pubErr)
+				continue
+			}
 			probeCtx, probeCancel := context.WithTimeout(m.stopCtx, 8*time.Second)
 			pErr := probePhantomTLS36KB(probeCtx, ptCfg)
 			probeCancel()
@@ -3487,9 +3518,10 @@ func (m *MuxManager) TryUpgradeFromHydra16ToPhantomTLS() {
 			UUID:           uuid,
 			HWID:           hwid,
 			ResumeTicket:   append([]byte(nil), res.ResumeTicket[:]...),
-			MaxReplayBytes: PWP5DefaultClientReplayBytes,
-			MaxQueueBytes:  PWP5DefaultClientQueueBytes,
-			Shaper:         dynShaper,
+			MaxReplayBytes:     PWP5DefaultClientReplayBytes,
+			MaxQueueBytes:      PWP5DefaultClientQueueBytes,
+			HasHydra16Fallback: hasHydra16FallbackCandidate(cfg),
+			Shaper:             dynShaper,
 			OnMigration: func(oldC, newC string, replayed int) {
 				curLbl := lbl
 				m.pwp5Mu.Lock()
@@ -3850,7 +3882,12 @@ func (m *MuxManager) migratePWP5SessionForSlot(sess *PWP5Session, failed PWP5Car
 			if roundCtx.Err() != nil {
 				return false
 			}
-			ptCfg := PhantomTLSClientConfig{
+				vtPub, _, pubErr := ParseX25519PubB64(vt.Pub)
+				if pubErr != nil {
+					lastErr = fmt.Errorf("phantomtls resume v5 %s pub: %w", vt.ID, pubErr)
+					continue
+				}
+				ptCfg := PhantomTLSClientConfig{
 				Address:            vt.Endpoint,
 				DonorSNI:           candSNI,
 				UTLSProfile:        utlsProf,
@@ -3860,7 +3897,8 @@ func (m *MuxManager) migratePWP5SessionForSlot(sess *PWP5Session, failed PWP5Car
 				DonorRootCAs:       rootCAs,
 				InsecureSkipVerify: insecure,
 				EdgeSecret:         resolveV5EdgeSecret(vt, edgeSecret),
-				ServerStaticPub:    decodeBase64Key32(vt.Pub),
+				ServerStaticPub:    vtPub,
+				ProtoVer:           vt.ProtoVer,
 				UUID:               uuid,
 				HWID:               hwid,
 				DialControl:        dialCtrl,
@@ -3907,7 +3945,11 @@ func (m *MuxManager) migratePWP5SessionForSlot(sess *PWP5Session, failed PWP5Car
 		addr := net.JoinHostPort(hosts[0], strconv.Itoa(port))
 		nPins := nodeEffectivePins(n, cfg)
 		reqPin := nodeRequirePin(n, nPins, rootCAs, insecure, false)
-		c, _, _, _, err := DialPWP5DirectMuxResume(roundCtx, addr, sni, utlsProf, sec, uuid, hwid, [32]byte{}, DPIProfile(cfg.V2.DPIProfile), n.Frag && !extDesync, nPins, reqPin, rootCAs, insecure, dialCtrl, sid, ackBase, sackMask, ticket)
+		nodePub, _, pubErr := ParseX25519PubB64(n.Pub)
+		if pubErr != nil {
+			return false
+		}
+		c, _, _, _, err := DialPWP5DirectMuxResume(roundCtx, addr, sni, utlsProf, sec, uuid, hwid, nodePub, DPIProfile(cfg.V2.DPIProfile), n.Frag && !extDesync, nPins, reqPin, rootCAs, insecure, dialCtrl, sid, ackBase, sackMask, ticket)
 		if err == nil && c != nil {
 			return switchToCarrier(c, nil, "PWP5-Mux:"+n.Name, "PWP-5/pwp5-mux")
 		}
@@ -3915,6 +3957,10 @@ func (m *MuxManager) migratePWP5SessionForSlot(sess *PWP5Session, failed PWP5Car
 	}
 
 	tryHydraNode := func(roundCtx context.Context, n NodeConfig) bool {
+		nodePub, _, pubErr := ParseX25519PubB64(n.Pub)
+		if pubErr != nil {
+			return false
+		}
 		syncPath, sni, sec, anycast, requirePin, port := m.buildHydra16NodeParams(roundCtx, n, edgeSecret, cfg, rootCAs, insecure)
 		nPins := nodeEffectivePins(n, cfg)
 		canaryFn := m.buildHydra16CanaryFn(n, port, sni, utlsProf, uuid, hwid, insecure, nPins, rootCAs, anycast, isBulk)
@@ -3925,6 +3971,7 @@ func (m *MuxManager) migratePWP5SessionForSlot(sess *PWP5Session, failed PWP5Car
 			UUID:                uuid,
 			HWID:                hwid,
 			EdgeSecret:          sec,
+			ServerStaticPub:     nodePub,
 			UTLSProfile:         utlsProf,
 			DPIProfile:          DPIProfile(cfg.V2.DPIProfile),
 			EnableSplit:         n.Frag && !extDesync,
@@ -4089,6 +4136,9 @@ func (m *MuxManager) migratePWP5SessionForSlot(sess *PWP5Session, failed PWP5Car
 				}
 				vtHost, _ := parseV5EndpointHostPort(vt.Endpoint)
 				if originHost != "" && vtHost != "" && !strings.EqualFold(vtHost, originHost) {
+					continue
+				}
+				if _, _, pubErr := ParseX25519PubB64(vt.Pub); pubErr != nil {
 					continue
 				}
 				syncPath, sni, hostHdr, sec, anycast, pins, requirePin, staticPub, _ := m.buildHydra16V5Params(roundCtx, vt, edgeSecret, cfg, rootCAs, insecure)
@@ -4413,6 +4463,10 @@ func (m *MuxManager) switchTransportProfileInternal(ctx context.Context, profile
 					if isWSHost(n) || !strings.EqualFold(strings.TrimSpace(n.Host), originHost) {
 						continue
 					}
+					nodePub, _, pubErr := ParseX25519PubB64(n.Pub)
+					if pubErr != nil {
+						continue
+					}
 					syncPath, sni, sec, anycast, requirePin, port := m.buildHydra16NodeParams(resumeCtx, n, edgeSecret, cfg, rootCAs, insecure)
 					nPins := nodeEffectivePins(n, cfg)
 					canaryFn := m.buildHydra16CanaryFn(n, port, sni, utlsProf, uuid, hwid, insecure, nPins, rootCAs, anycast, false)
@@ -4423,6 +4477,7 @@ func (m *MuxManager) switchTransportProfileInternal(ctx context.Context, profile
 						UUID:                uuid,
 						HWID:                hwid,
 						EdgeSecret:          sec,
+						ServerStaticPub:     nodePub,
 						UTLSProfile:         utlsProf,
 						DPIProfile:          dpiProfile,
 						EnableSplit:         n.Frag && !extDesync,
@@ -4461,6 +4516,10 @@ func (m *MuxManager) switchTransportProfileInternal(ctx context.Context, profile
 					if m.isPhantomNegCached(netFP, vt.ID) {
 						continue
 					}
+					vtPub, _, pubErr := ParseX25519PubB64(vt.Pub)
+					if pubErr != nil {
+						continue
+					}
 					ptCfg := PhantomTLSClientConfig{
 						Address:            vt.Endpoint,
 						DonorSNI:           vt.SNI,
@@ -4471,7 +4530,8 @@ func (m *MuxManager) switchTransportProfileInternal(ctx context.Context, profile
 						DonorRootCAs:       rootCAs,
 						InsecureSkipVerify: insecure,
 						EdgeSecret:         resolveV5EdgeSecret(vt, edgeSecret),
-						ServerStaticPub:    decodeBase64Key32(vt.Pub),
+						ServerStaticPub:    vtPub,
+						ProtoVer:           vt.ProtoVer,
 						UUID:               uuid,
 						HWID:               hwid,
 						DialControl:        dialCtrl,
@@ -5149,13 +5209,17 @@ func (m *MuxManager) DiagSnapshot() PWP5DiagSnapshot {
 
 // DiagMatrixProbe holds the non-disruptive diagnostic probe result for one target.
 type DiagMatrixProbe struct {
-	Target     string `json:"target"`
-	TCPMs      int64  `json:"tcp_ms"`
-	TLSOK      bool   `json:"tls_ok"`
-	PhantomOK  bool   `json:"phantom_ok"`
-	Probe36KB  bool   `json:"probe36kb"`
-	Hydra4KBMs int64  `json:"hydra4kb_ms"`
-	Detail     string `json:"detail"`
+	Target            string `json:"target"`
+	TCPMs             int64  `json:"tcp_ms"`
+	TLSOK             bool   `json:"tls_ok"`
+	PhantomOK         bool   `json:"phantom_ok"`
+	Probe36KB         bool   `json:"probe36kb"`
+	Probe36KBSkipped  bool   `json:"probe36kb_skipped,omitempty"`
+	Probe36KBTimedOut bool   `json:"probe36kb_timed_out,omitempty"`
+	PinMismatch       bool   `json:"pin_mismatch,omitempty"`
+	MitmDetected      bool   `json:"mitm_detected,omitempty"`
+	Hydra4KBMs        int64  `json:"hydra4kb_ms"`
+	Detail            string `json:"detail"`
 }
 
 // DiagMatrixReport is the response contract for GET /__pixelcore/v4/diag-matrix.
@@ -5174,17 +5238,28 @@ const (
 
 func classifyDiagMatrix(probes []DiagMatrixProbe) (string, string) {
 	var (
-		directTCP       bool
-		directTLS       bool
-		directPhantomOK bool
-		directProbe36   bool
-		directFailed    int
-		cfTCP           bool
-		cfTLS           bool
-		cfProbe36       bool
-		cfHydraOK       bool
+		directTCP           bool
+		directTLS           bool
+		directPhantomOK     bool
+		directProbe36       bool
+		directProbe36Timed  bool
+		directFailed        int
+		cfTCP               bool
+		cfTLS               bool
+		cfProbe36           bool
+		cfProbe36Skipped    bool
+		cfProbe36TimedOut   bool
+		cfHydraOK           bool
+		anyPinMismatch      bool
+		anyMitmDetected     bool
 	)
 	for _, p := range probes {
+		if p.PinMismatch || strings.Contains(p.Detail, ErrCertPinMismatch.Error()) {
+			anyPinMismatch = true
+		}
+		if p.MitmDetected || strings.Contains(p.Detail, ErrMitmDetected.Error()) {
+			anyMitmDetected = true
+		}
 		lower := strings.ToLower(p.Target)
 		isCF := strings.Contains(lower, "cloudflare") || strings.Contains(lower, diagMatrixCFHost)
 		if isCF {
@@ -5196,6 +5271,12 @@ func classifyDiagMatrix(probes []DiagMatrixProbe) (string, string) {
 			}
 			if p.Probe36KB {
 				cfProbe36 = true
+			}
+			if p.Probe36KBSkipped {
+				cfProbe36Skipped = true
+			}
+			if p.Probe36KBTimedOut || strings.Contains(p.Detail, "probe_timeout") {
+				cfProbe36TimedOut = true
 			}
 			if p.Hydra4KBMs > 0 {
 				cfHydraOK = true
@@ -5215,14 +5296,23 @@ func classifyDiagMatrix(probes []DiagMatrixProbe) (string, string) {
 			directProbe36 = true
 		} else if p.Detail != "sandbox_offline" {
 			directFailed++
+			if p.Probe36KBTimedOut || strings.Contains(p.Detail, "probe_timeout") {
+				directProbe36Timed = true
+			}
 		}
 	}
 
+	if anyPinMismatch {
+		return "CERT_PIN_MISMATCH", "Не совпал SPKI-пин сертификата узла — обновите манифест или проверьте сеть."
+	}
+	if anyMitmDetected {
+		return "AV_SSL_MITM", "Обнаружена подмена TLS-сертификата (антивирус / корпоративный прокси)."
+	}
 	if !directTCP && !cfTCP {
 		return "UNKNOWN", "Нет TCP-связности до диагностических узлов; проверьте интернет-соединение."
 	}
 	if directProbe36 {
-		if cfTCP && !cfProbe36 {
+		if cfTCP && !cfProbe36 && !cfProbe36Skipped && !cfProbe36TimedOut {
 			if directFailed > 0 {
 				return "CF_ONLY_16KB", "16KB-блокировка затронула Cloudflare; один из прямых узлов недоступен, трафик идёт через резервный прямой канал 36KB."
 			}
@@ -5239,10 +5329,10 @@ func classifyDiagMatrix(probes []DiagMatrixProbe) (string, string) {
 	if (directTCP && !directTLS && !directPhantomOK) && cfHydraOK {
 		return "SNI_ONLY_BLOCK", "Прямой TLS сбрасывается по SNI, но Cloudflare Hydra-16 4KB работает."
 	}
-	if cfTCP && !cfHydraOK && !cfProbe36 && (directTLS || directPhantomOK || cfTLS) {
+	if cfTCP && !cfHydraOK && !cfProbe36 && !cfProbe36TimedOut && (directTLS || directPhantomOK || cfTLS) {
 		return "HYDRA_STALL", "Прямой 36KB-канал недоступен и Hydra-16 4KB через Cloudflare зависает."
 	}
-	if directTCP && (directTLS || directPhantomOK) && !directProbe36 {
+	if directTCP && (directTLS || directPhantomOK) && !directProbe36 && !directProbe36Timed {
 		return "FOREIGN_ASN_16KB", "Прямой TCP+TLS соединяется, но поток обрывается до 36KB (16KB DPI на зарубежном ASN)."
 	}
 	return "UNKNOWN", "Состояние сети неопределено по результатам матрицы проверок."
@@ -5258,6 +5348,7 @@ func (m *MuxManager) RunDiagMatrix(
 ) DiagMatrixReport {
 	var rootCAs *x509.CertPool
 	var insecure bool
+	var activeStrat *DPIStrategy
 	if m != nil {
 		m.mu.Lock()
 		if cfg == nil {
@@ -5269,8 +5360,14 @@ func (m *MuxManager) RunDiagMatrix(
 		if dialCtrl == nil {
 			dialCtrl = m.getDialControl()
 		}
+		if tuner := m.getAutoTuner(); tuner != nil {
+			if st, ok := tuner.ActiveStrategyStruct(); ok {
+				sc := st
+				activeStrat = &sc
+			}
+		}
 	}
-	return runDiagMatrixStandalone(ctx, cfg, resolver, rootCAs, insecure, dialCtrl)
+	return runDiagMatrixStandaloneWithStrategy(ctx, cfg, resolver, rootCAs, insecure, dialCtrl, activeStrat)
 }
 
 func runDiagMatrixStandalone(
@@ -5280,6 +5377,84 @@ func runDiagMatrixStandalone(
 	rootCAs *x509.CertPool,
 	insecure bool,
 	dialCtrl func(string, string, syscall.RawConn) error,
+) DiagMatrixReport {
+	return runDiagMatrixStandaloneWithStrategy(ctx, cfg, resolver, rootCAs, insecure, dialCtrl, nil)
+}
+
+func resolveDiagPrimaryDirectTarget(cfg *EngineConfig) diagMatrixTargetSpec {
+	if cfg != nil {
+		// Derive slot 0 dynamically from ActiveNode/V5Transports/Nodes when a non-WS direct node is present.
+		if cfg.ActiveNode.Host != "" && !isWSHost(cfg.ActiveNode) && cfg.ActiveNode.Port != 25443 && (net.ParseIP(cfg.ActiveNode.Host) != nil || !isClusterHost(cfg.ActiveNode.Host)) {
+			h := strings.TrimSpace(cfg.ActiveNode.Host)
+			p := cfg.ActiveNode.Port
+			if p <= 0 {
+				p = 443
+			}
+			reg := strings.ToUpper(strings.TrimSpace(cfg.ActiveNode.Region))
+			lbl := fmt.Sprintf("Direct (%s:%d)", h, p)
+			if reg != "" {
+				lbl = fmt.Sprintf("Direct-%s (%s:%d)", reg, h, p)
+			}
+			spec := resolveDiagDirectTarget(cfg, h, lbl, strings.ToLower(reg))
+			if spec.node == nil {
+				spec.port = p
+			}
+			return spec
+		}
+		for _, vt := range cfg.V5Transports {
+			if !isPhantomTLSCarrier(vt.Carrier) || strings.TrimSpace(vt.Endpoint) == "" {
+				continue
+			}
+			vtHost, vtPort := parseV5EndpointHostPort(vt.Endpoint)
+			if vtHost == "" || strings.HasPrefix(strings.ToLower(vtHost), "ws.") {
+				continue
+			}
+			if vtPort <= 0 {
+				vtPort = 443
+			}
+			reg := strings.ToUpper(strings.TrimSpace(vt.Region))
+			lbl := fmt.Sprintf("Direct (%s:%d)", vtHost, vtPort)
+			if reg != "" {
+				lbl = fmt.Sprintf("Direct-%s (%s:%d)", reg, vtHost, vtPort)
+			}
+			spec := resolveDiagDirectTarget(cfg, vtHost, lbl, strings.ToLower(reg))
+			if spec.node == nil {
+				spec.port = vtPort
+			}
+			return spec
+		}
+		for _, n := range cfg.Nodes {
+			h := strings.TrimSpace(n.Host)
+			if h == "" || isWSHost(n) || (net.ParseIP(h) == nil && isClusterHost(h)) || n.Port == 25443 || (!n.PWP5 && !n.Mux) {
+				continue
+			}
+			p := n.Port
+			if p <= 0 {
+				p = 443
+			}
+			reg := strings.ToUpper(strings.TrimSpace(n.Region))
+			lbl := fmt.Sprintf("Direct (%s:%d)", h, p)
+			if reg != "" {
+				lbl = fmt.Sprintf("Direct-%s (%s:%d)", reg, h, p)
+			}
+			spec := resolveDiagDirectTarget(cfg, h, lbl, strings.ToLower(reg))
+			if spec.node == nil {
+				spec.port = p
+			}
+			return spec
+		}
+	}
+	return resolveDiagDirectTarget(cfg, diagMatrixDirectNLHost, "Direct-NL (46.8.112.107:443)", "nl", "netherlands")
+}
+
+func runDiagMatrixStandaloneWithStrategy(
+	ctx context.Context,
+	cfg *EngineConfig,
+	resolver *DohResolver,
+	rootCAs *x509.CertPool,
+	insecure bool,
+	dialCtrl func(string, string, syscall.RawConn) error,
+	activeStrat *DPIStrategy,
 ) DiagMatrixReport {
 	start := time.Now()
 	if ctx == nil {
@@ -5291,28 +5466,28 @@ func runDiagMatrixStandalone(
 		defer cancel()
 	}
 
-	atTarget := resolveDiagDirectTarget(cfg, diagMatrixDirectNLHost, "Direct-NL (46.8.112.107:443)", "nl", "netherlands")
+	atTarget := resolveDiagPrimaryDirectTarget(cfg)
 	seTarget := resolveDiagSecondaryDirectTarget(cfg, atTarget.host, atTarget.port)
 	cfTarget := resolveDiagCFTarget(cfg)
 
 	probes := []DiagMatrixProbe{
-		{Target: atTarget.label, Detail: "probe_timeout"},
-		{Target: seTarget.label, Detail: "probe_timeout"},
-		{Target: cfTarget.label, Detail: "probe_timeout"},
+		{Target: atTarget.label, Detail: "probe_timeout", Probe36KBTimedOut: true},
+		{Target: seTarget.label, Detail: "probe_timeout", Probe36KBTimedOut: true},
+		{Target: cfTarget.label, Detail: "probe_timeout", Probe36KBTimedOut: true},
 	}
 	var probesMu sync.Mutex
 	var wg sync.WaitGroup
 	wg.Add(3)
 	go func() {
 		defer wg.Done()
-		p := probeDiagDirectTarget(ctx, cfg, atTarget, rootCAs, insecure, dialCtrl)
+		p := probeDiagDirectTargetWithStrategy(ctx, cfg, atTarget, rootCAs, insecure, dialCtrl, activeStrat)
 		probesMu.Lock()
 		probes[0] = p
 		probesMu.Unlock()
 	}()
 	go func() {
 		defer wg.Done()
-		p := probeDiagDirectTarget(ctx, cfg, seTarget, rootCAs, insecure, dialCtrl)
+		p := probeDiagDirectTargetWithStrategy(ctx, cfg, seTarget, rootCAs, insecure, dialCtrl, activeStrat)
 		probesMu.Lock()
 		probes[1] = p
 		probesMu.Unlock()
@@ -5600,26 +5775,55 @@ func probeDiagDirectTarget(
 	insecure bool,
 	dialCtrl func(string, string, syscall.RawConn) error,
 ) DiagMatrixProbe {
+	return probeDiagDirectTargetWithStrategy(ctx, cfg, spec, rootCAs, insecure, dialCtrl, nil)
+}
+
+func probeDiagDirectTargetWithStrategy(
+	ctx context.Context,
+	cfg *EngineConfig,
+	spec diagMatrixTargetSpec,
+	rootCAs *x509.CertPool,
+	insecure bool,
+	dialCtrl func(string, string, syscall.RawConn) error,
+	activeStrat *DPIStrategy,
+) DiagMatrixProbe {
 	res := DiagMatrixProbe{Target: spec.label}
 	if os.Getenv("PIXEL_TEST_LOCAL_SANDBOX") == "1" && !isLoopbackHost(spec.host) {
 		res.Detail = "sandbox_offline"
+		res.Probe36KBSkipped = true
 		return res
 	}
 	dialAddr := net.JoinHostPort(spec.host, strconv.Itoa(spec.port))
 	tcpMs, err := probeDiagTCP(ctx, dialAddr, dialCtrl)
 	if err != nil {
+		if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
+			res.Probe36KBTimedOut = true
+		}
 		res.Detail = "tcp_fail: " + err.Error()
 		return res
 	}
 	res.TCPMs = tcpMs
 
 	utlsProf := "chrome"
+	dpiProf := DPIProfileStandardSplit
+	enableSplit := DetectExternalPacketDesyncTool() == ""
 	var pins []string
 	if cfg != nil {
 		if strings.TrimSpace(cfg.V2.UTLSProfile) != "" {
 			utlsProf = strings.TrimSpace(cfg.V2.UTLSProfile)
 		}
 		pins = cfg.PinnedSPKI
+	}
+	if activeStrat != nil {
+		if strings.TrimSpace(activeStrat.UTLSProfile) != "" {
+			utlsProf = strings.TrimSpace(activeStrat.UTLSProfile)
+		}
+		if activeStrat.DPIProfile != 0 {
+			dpiProf = activeStrat.DPIProfile
+		}
+		if activeStrat.DisableSplit {
+			enableSplit = false
+		}
 	}
 	isDomain := net.ParseIP(spec.host) == nil
 	requirePin := len(pins) > 0 && !insecure && rootCAs == nil && !isDomain
@@ -5644,12 +5848,15 @@ func probeDiagDirectTarget(
 	}
 
 	var (
-		wg            sync.WaitGroup
-		tlsOK         bool
-		tlsDetail     string
-		phantomOK     bool
-		phantom36OK   bool
-		phantomDetail string
+		wg              sync.WaitGroup
+		tlsOK           bool
+		tlsDetail       string
+		tlsPinMismatch  bool
+		tlsMitmDetected bool
+		phantomOK       bool
+		phantom36OK     bool
+		phantomDetail   string
+		phantomTimedOut bool
 	)
 
 	wg.Add(1)
@@ -5660,8 +5867,8 @@ func probeDiagDirectTarget(
 			Address:                dialAddr,
 			SNI:                    edgeSNI,
 			Profile:                utlsProf,
-			DPIProfile:             DPIProfileStandardSplit,
-			EnableSplit:            DetectExternalPacketDesyncTool() == "",
+			DPIProfile:             dpiProf,
+			EnableSplit:            enableSplit,
 			Pins:                   pins,
 			RequirePin:             requirePin,
 			RootCAs:                rootCAs,
@@ -5672,6 +5879,12 @@ func probeDiagDirectTarget(
 		})
 		tlsCancel()
 		if tlsErr != nil {
+			if errors.Is(tlsErr, ErrCertPinMismatch) {
+				tlsPinMismatch = true
+			}
+			if errors.Is(tlsErr, ErrMitmDetected) {
+				tlsMitmDetected = true
+			}
 			tlsDetail = "tls_fail: " + tlsErr.Error()
 			return
 		}
@@ -5687,6 +5900,7 @@ func probeDiagDirectTarget(
 			defer wg.Done()
 			for _, vt := range v5Entries {
 				if ctx.Err() != nil {
+					phantomTimedOut = true
 					break
 				}
 				vtHost, vtPort := parseV5EndpointHostPort(vt.Endpoint)
@@ -5701,17 +5915,23 @@ func probeDiagDirectTarget(
 				if donorSNI == "" {
 					donorSNI = edgeSNI
 				}
+				vtPub, _, pubErr := ParseX25519PubB64(vt.Pub)
+				if pubErr != nil {
+					phantomDetail = "phantom_pub_invalid: " + pubErr.Error()
+					return
+				}
 				ptCtx, ptCancel := context.WithTimeout(ctx, 1800*time.Millisecond)
 				ptRes, ptErr := DialPhantomTLS(ptCtx, PhantomTLSClientConfig{
 					Address:            vtAddr,
 					DonorSNI:           donorSNI,
 					UTLSProfile:        utlsProf,
-					DPIProfile:         DPIProfileStandardSplit,
-					EnableSplit:        DetectExternalPacketDesyncTool() == "",
+					DPIProfile:         dpiProf,
+					EnableSplit:        enableSplit,
 					DonorRootCAs:       rootCAs,
 					InsecureSkipVerify: insecure,
 					EdgeSecret:         resolveV5EdgeSecret(vt, edgeSecret),
-					ServerStaticPub:    decodeBase64Key32(vt.Pub),
+					ServerStaticPub:    vtPub,
+					ProtoVer:           vt.ProtoVer,
 					UUID:               uuid,
 					HWID:               hwid,
 					ConnectTimeout:     1500 * time.Millisecond,
@@ -5733,8 +5953,14 @@ func probeDiagDirectTarget(
 						phantomDetail = "phantom_36kb_ok"
 						return
 					}
+					if ctx.Err() != nil || errors.Is(pErr, context.DeadlineExceeded) {
+						phantomTimedOut = true
+					}
 					phantomDetail = "phantom_36kb_fail: " + pErr.Error()
 				} else if ptErr != nil && phantomDetail == "" {
+					if ctx.Err() != nil || errors.Is(ptErr, context.DeadlineExceeded) {
+						phantomTimedOut = true
+					}
 					phantomDetail = "phantom_fail: " + ptErr.Error()
 				}
 			}
@@ -5745,6 +5971,11 @@ func probeDiagDirectTarget(
 	res.TLSOK = tlsOK
 	res.PhantomOK = phantomOK
 	res.Probe36KB = phantom36OK
+	res.PinMismatch = tlsPinMismatch
+	res.MitmDetected = tlsMitmDetected
+	if phantomTimedOut && !phantom36OK {
+		res.Probe36KBTimedOut = true
+	}
 
 	if res.Probe36KB {
 		res.Detail = phantomDetail
@@ -5758,14 +5989,18 @@ func probeDiagDirectTarget(
 		dmCtx, dmCancel := context.WithTimeout(ctx, 1600*time.Millisecond)
 		pErr := probePWP5DirectMux36KB(
 			dmCtx, dialAddr, edgeSNI, utlsProf, edgeSecret, uuid, hwid,
-			DPIProfileStandardSplit, DetectExternalPacketDesyncTool() == "",
+			dpiProf, enableSplit,
 			pins, requirePin, rootCAs, insecure, dialCtrl,
 		)
 		dmCancel()
 		if pErr == nil {
 			res.Probe36KB = true
+			res.Probe36KBTimedOut = false
 			res.Detail = "direct_36kb_ok"
 			return res
+		}
+		if ctx.Err() != nil || errors.Is(pErr, context.DeadlineExceeded) {
+			res.Probe36KBTimedOut = true
 		}
 		if phantomDetail != "" {
 			res.Detail = phantomDetail + "; direct_36kb_fail: " + pErr.Error()
@@ -5773,6 +6008,9 @@ func probeDiagDirectTarget(
 			res.Detail = "direct_36kb_fail: " + pErr.Error()
 		}
 		return res
+	}
+	if edgeSecret == "" && len(v5Entries) == 0 {
+		res.Probe36KBSkipped = true
 	}
 
 	var parts []string
@@ -5895,6 +6133,15 @@ func probeDiagCFTarget(
 	})
 	tlsCancel()
 	if tlsErr != nil {
+		if errors.Is(tlsErr, ErrCertPinMismatch) {
+			res.PinMismatch = true
+		}
+		if errors.Is(tlsErr, ErrMitmDetected) {
+			res.MitmDetected = true
+		}
+		if ctx.Err() != nil || errors.Is(tlsErr, context.DeadlineExceeded) {
+			res.Probe36KBTimedOut = true
+		}
 		res.Detail = "tls_fail: " + tlsErr.Error()
 		return res
 	}
@@ -5912,13 +6159,36 @@ func probeDiagCFTarget(
 
 	var pwg sync.WaitGroup
 	var p36OK bool
+	var p36Skipped bool
+	var p36TimedOut bool
 	var p36Detail string
 	var hydraMs int64
 	var hydraDetail string
 
-	if spec.node != nil && spec.node.Secret != "" && uuid != "" && dRes != nil && dRes.Conn != nil {
+	// Build WS probe NodeConfig allowing empty/free ClientUUID and falling back to edgeSecret.
+	var wsNode *NodeConfig
+	if spec.node != nil {
+		nc := *spec.node
+		if strings.TrimSpace(nc.Secret) == "" {
+			nc.Secret = edgeSecret
+		}
+		if strings.TrimSpace(nc.Secret) != "" {
+			wsNode = &nc
+		}
+	} else if edgeSecret != "" {
+		wsNode = &NodeConfig{
+			Name:   spec.label,
+			Host:   spec.host,
+			Port:   spec.port,
+			SNI:    spec.sni,
+			Secret: edgeSecret,
+			Mux:    true,
+		}
+	}
+
+	if wsNode != nil && dRes != nil && dRes.Conn != nil {
 		pwg.Add(1)
-		go func(dr *UTLSDialResult) {
+		go func(dr *UTLSDialResult, ncfg NodeConfig) {
 			defer pwg.Done()
 			wsCtx, wsCancel := context.WithTimeout(ctx, 2000*time.Millisecond)
 			defer wsCancel()
@@ -5934,25 +6204,34 @@ func probeDiagCFTarget(
 				mux  *ClientMuxSession
 				mErr error
 			)
-			if isWSHost(*spec.node) {
-				mux, mErr = DialPWP3Mux(dr, *spec.node, uuid, hwid, nil)
+			if isWSHost(ncfg) {
+				mux, mErr = DialPWP3Mux(dr, ncfg, uuid, hwid, nil)
 			} else {
-				mux, mErr = DialPWP4Mux(dr, *spec.node, uuid, hwid, nil)
+				mux, mErr = DialPWP4Mux(dr, ncfg, uuid, hwid, nil)
 			}
 			if mErr != nil {
+				if wsCtx.Err() == context.DeadlineExceeded || ctx.Err() != nil || errors.Is(mErr, context.DeadlineExceeded) {
+					p36TimedOut = true
+				}
 				p36Detail = "ws_mux_fail: " + mErr.Error()
 				return
 			}
 			defer mux.Close()
 			if aErr := mux.RunAntiFreezeProbe(1500 * time.Millisecond); aErr != nil {
+				if wsCtx.Err() == context.DeadlineExceeded || ctx.Err() != nil || errors.Is(aErr, context.DeadlineExceeded) {
+					p36TimedOut = true
+				}
 				p36Detail = "ws_36kb_fail: " + aErr.Error()
 				return
 			}
 			p36OK = true
 			p36Detail = "ws_36kb_ok"
-		}(dRes)
-	} else if dRes != nil && dRes.Conn != nil {
-		_ = dRes.Conn.Close()
+		}(dRes, *wsNode)
+	} else {
+		p36Skipped = true
+		if dRes != nil && dRes.Conn != nil {
+			_ = dRes.Conn.Close()
+		}
 	}
 
 	if edgeSecret != "" {
@@ -5964,11 +6243,24 @@ func probeDiagCFTarget(
 			defer hCancel()
 			var hydraPub [32]byte
 			hSec := edgeSecret
-			if strings.TrimSpace(spec.node.Secret) != "" {
+			if spec.node != nil && strings.TrimSpace(spec.node.Secret) != "" {
 				hSec = strings.TrimSpace(spec.node.Secret)
 			}
+			if spec.node != nil && strings.TrimSpace(spec.node.Pub) != "" {
+				var pubErr error
+				hydraPub, _, pubErr = ParseX25519PubB64(spec.node.Pub)
+				if pubErr != nil {
+					hydraDetail = "hydra_pub_invalid: " + pubErr.Error()
+					return
+				}
+			}
 			if spec.v5 != nil {
-				hydraPub = decodeBase64Key32(spec.v5.Pub)
+				var pubErr error
+				hydraPub, _, pubErr = ParseX25519PubB64(spec.v5.Pub)
+				if pubErr != nil {
+					hydraDetail = "hydra_pub_invalid: " + pubErr.Error()
+					return
+				}
 				if strings.TrimSpace(spec.v5.Secret) != "" {
 					hSec = strings.TrimSpace(spec.v5.Secret)
 				}
@@ -6034,6 +6326,8 @@ func probeDiagCFTarget(
 
 	pwg.Wait()
 	res.Probe36KB = p36OK
+	res.Probe36KBSkipped = p36Skipped
+	res.Probe36KBTimedOut = p36TimedOut && !p36OK
 	res.Hydra4KBMs = hydraMs
 
 	var parts []string

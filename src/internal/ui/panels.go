@@ -48,6 +48,7 @@ func (c *Controller) renderDiagPanel(
 	rep *diag.CausalReport,
 	diagMsg string,
 	autoFixSteps []diag.FixStepResult,
+	busyDiag bool,
 	busyAutoFix bool,
 	busyRestartIDE bool,
 	busyRestartCodex bool,
@@ -79,20 +80,34 @@ func (c *Controller) renderDiagPanel(
 			if strings.TrimSpace(n.Label) != "" {
 				lbl = n.Label
 			}
-			switch n.State {
-			case "ok":
-				dotCol = th.Ok
-				if n.LatencyMs > 0 {
-					stTxt = fmt.Sprintf("OK · %d мс", n.LatencyMs)
-				} else {
-					stTxt = "OK"
+			if summary := strings.TrimSpace(n.Summary); summary != "" {
+				stTxt = diag.TakeMaxRunes(summary, 15)
+				switch n.State {
+				case "ok":
+					dotCol = th.Ok
+				case "warn":
+					dotCol = th.Warn
+				case "fail":
+					dotCol = th.Err
+				default:
+					dotCol = th.Muted
 				}
-			case "warn":
-				dotCol, stTxt = th.Warn, "Внимание"
-			case "fail":
-				dotCol, stTxt = th.Err, "Сбой"
-			default:
-				dotCol, stTxt = th.Muted, "—"
+			} else {
+				switch n.State {
+				case "ok":
+					dotCol = th.Ok
+					if n.LatencyMs > 0 {
+						stTxt = fmt.Sprintf("OK · %d мс", n.LatencyMs)
+					} else {
+						stTxt = "OK"
+					}
+				case "warn":
+					dotCol, stTxt = th.Warn, "Внимание"
+				case "fail":
+					dotCol, stTxt = th.Err, "Сбой"
+				default:
+					dotCol, stTxt = th.Muted, "—"
+				}
 			}
 		}
 		canvas.FillCircle(px(nr.X+7), px(nr.Y+8), px(3.0), dotCol)
@@ -105,13 +120,17 @@ func (c *Controller) renderDiagPanel(
 	sumBorder := th.Border
 	head := "Туннель остановлен"
 	expl := "Запустите туннель или нажмите «Проверить заново»."
-	if st.State != "disconnected" && rep == nil {
+	if (busyDiag || st.State != "disconnected") && rep == nil {
 		head = "Проверка запущена…"
 		expl = "Диагностируем сеть, канал, реестр и доступ к сервисам."
 	}
+	extraActions := 0
 	if rep != nil {
 		head = rep.Headline
 		expl = rep.Explanation
+		if len(rep.Actions) > 2 {
+			extraActions = len(rep.Actions) - 2
+		}
 		switch rep.Severity {
 		case "ok":
 			sumBorder = th.OkBorder
@@ -122,7 +141,14 @@ func (c *Controller) renderDiagPanel(
 		}
 	}
 	canvas.DrawCard(px(sumRect.X), px(sumRect.Y), px(sumRect.W), px(sumRect.H), px(8), px(1), th.StatusCardBg, sumBorder)
-	addText(head, rectF{sumRect.X + 12, sumRect.Y + 8, sumRect.W - 24, 20}, th.Ink, fontBodyBold, alignLeft, true)
+	headW := sumRect.W - 24
+	if extraActions > 0 {
+		headW = sumRect.W - 24 - 64
+		badgeR := rectF{sumRect.X + sumRect.W - 12 - 58, sumRect.Y + 9, 58, 18}
+		canvas.DrawCard(px(badgeR.X), px(badgeR.Y), px(badgeR.W), px(badgeR.H), px(6), px(1), th.Well, th.Border)
+		addText(fmt.Sprintf("+%d ещё", extraActions), badgeR, th.Muted, fontBadge, alignCenter, true)
+	}
+	addText(head, rectF{sumRect.X + 12, sumRect.Y + 8, headW, 20}, th.Ink, fontBodyBold, alignLeft, true)
 	addText(expl, rectF{sumRect.X + 12, sumRect.Y + 30, sumRect.W - 24, 56}, th.Muted, fontSmall, alignLeft, false)
 
 	if busyAutoFix {
@@ -295,7 +321,21 @@ func (c *Controller) renderDiagPanel(
 	infoR := rectF{rightX, 318, colW, 86}
 	tunErr := strings.TrimSpace(st.TUNLastError)
 	envWarn := formatEnvWarning(st)
-	if tunErr != "" {
+	msg := strings.TrimSpace(diagMsg)
+	msgCol := th.Ok
+	if strings.HasPrefix(msg, "Ошибка") || strings.HasPrefix(msg, "Не удалось") {
+		msgCol = th.Err
+	}
+	if (tunErr != "" || envWarn != "") && msg != "" {
+		alertFill, alertBrd, alertCol, alertTxt := th.WarnSoft, th.WarnBorder, th.Warn, envWarn
+		if tunErr != "" {
+			alertFill, alertBrd, alertCol, alertTxt = th.ErrSoft, th.ErrBorder, th.Err, "Ошибка TUN: "+tunErr
+		}
+		canvas.DrawCard(px(infoR.X), px(infoR.Y), px(infoR.W), px(infoR.H), px(8), px(1), alertFill, alertBrd)
+		addText(alertTxt, rectF{infoR.X + 12, infoR.Y + 6, infoR.W - 24, 34}, alertCol, fontSmall, alignLeft, false)
+		canvas.DrawLineAA(px(infoR.X+10), px(infoR.Y+42), px(infoR.X+infoR.W-10), px(infoR.Y+42), px(1), th.Border)
+		addText(msg, rectF{infoR.X + 12, infoR.Y + 46, infoR.W - 24, 34}, msgCol, fontSmall, alignLeft, false)
+	} else if tunErr != "" {
 		canvas.DrawCard(px(infoR.X), px(infoR.Y), px(infoR.W), px(infoR.H), px(8), px(1), th.ErrSoft, th.ErrBorder)
 		addText("Ошибка TUN: "+tunErr, rectF{infoR.X + 12, infoR.Y + 8, infoR.W - 24, 70}, th.Err, fontSmall, alignLeft, false)
 	} else if envWarn != "" {
@@ -303,12 +343,8 @@ func (c *Controller) renderDiagPanel(
 		addText(envWarn, rectF{infoR.X + 12, infoR.Y + 8, infoR.W - 24, 70}, th.Warn, fontSmall, alignLeft, false)
 	} else {
 		canvas.DrawCard(px(infoR.X), px(infoR.Y), px(infoR.W), px(infoR.H), px(8), px(1), th.StatusCardBg, th.Border)
-		if strings.TrimSpace(diagMsg) != "" {
-			msgCol := th.Ok
-			if strings.HasPrefix(diagMsg, "Ошибка") || strings.HasPrefix(diagMsg, "Не удалось") {
-				msgCol = th.Err
-			}
-			addText(diagMsg, rectF{infoR.X + 12, infoR.Y + 8, infoR.W - 24, 70}, msgCol, fontSmall, alignLeft, false)
+		if msg != "" {
+			addText(msg, rectF{infoR.X + 12, infoR.Y + 8, infoR.W - 24, 70}, msgCol, fontSmall, alignLeft, false)
 		} else {
 			httpA := st.HTTPAddr
 			if httpA == "" {
@@ -325,27 +361,53 @@ func (c *Controller) renderDiagPanel(
 	// --- Bottom Action Bar strictly above floating toast (y=412..446, h=34) ---
 	const btnY = 412.0
 	const btnH = 34.0
-	runR := rectF{pad, btnY, 178, btnH}
-	fixR := rectF{pad + 188, btnY, 286, btnH}
-	saveR := rectF{pad + 484, btnY, 200, btnH}
+	const btnGap = 8.0
+	runR := rectF{pad, btnY, 130, btnH}
+	fixR := rectF{runR.X + runR.W + btnGap, btnY, 242, btnH}
+	copyR := rectF{fixR.X + fixR.W + btnGap, btnY, 160, btnH}
+	saveR := rectF{copyR.X + copyR.W + btnGap, btnY, 128, btnH}
 
-	runFill, runBrd := th.Surface, th.Border
-	if hoverID == "diag-run" {
+	runFill, runBrd, runInk := th.Surface, th.Border, th.Ink
+	runLbl := "Проверить"
+	if busyDiag && !busyAutoFix {
+		runLbl = "Проверка…"
+		runFill, runBrd, runInk = th.AccentSoft, th.AccentBorder, th.Accent
+	} else if busyAutoFix {
+		runFill, runBrd, runInk = th.Well, th.Border, th.Faint
+	} else if hoverID == "diag-run" {
 		runFill, runBrd = th.SurfaceHover, th.BorderStrong
 	}
 	canvas.DrawCard(px(runR.X), px(runR.Y), px(runR.W), px(runR.H), px(8), px(1), runFill, runBrd)
-	DrawIcon(canvas, "diag", px(runR.X+14), px(runR.Y+10), px(14), th.Ink)
-	addText("Проверить заново", rectF{runR.X + 34, runR.Y + 7, runR.W - 42, 20}, th.Ink, fontBodyBold, alignLeft, true)
+	DrawIcon(canvas, "diag", px(runR.X+12), px(runR.Y+10), px(14), runInk)
+	addText(runLbl, rectF{runR.X + 32, runR.Y + 7, runR.W - 40, 20}, runInk, fontBodyBold, alignLeft, true)
 	addHit("diag-run", runR, func() { c.TriggerDiagnostics() })
 
-	fixFill := th.CtaIdleBg
-	if hoverID == "diag-fix" {
+	fixFill, fixBrd, fixInk := th.CtaIdleBg, th.CtaIdleBg, th.CtaIdleInk
+	fixLbl := "Починить автоматически"
+	fixIconX := fixR.X + 24
+	if busyAutoFix {
+		fixLbl = "Починка…"
+		fixFill, fixBrd, fixInk = th.AccentSoft, th.AccentBorder, th.Accent
+		fixIconX = fixR.X + 74
+	} else if busyDiag {
+		fixFill, fixBrd, fixInk = th.Well, th.Border, th.Faint
+	} else if hoverID == "diag-fix" {
 		fixFill = Mix(th.CtaIdleBg, th.Muted, 0.20)
+		fixBrd = fixFill
 	}
-	canvas.DrawCard(px(fixR.X), px(fixR.Y), px(fixR.W), px(fixR.H), px(8), px(1), fixFill, fixFill)
-	DrawIcon(canvas, "wrench", px(fixR.X+42), px(fixR.Y+10), px(14), th.CtaIdleInk)
-	addText("Починить автоматически", rectF{fixR.X + 62, fixR.Y + 7, fixR.W - 72, 20}, th.CtaIdleInk, fontBodyBold, alignLeft, true)
+	canvas.DrawCard(px(fixR.X), px(fixR.Y), px(fixR.W), px(fixR.H), px(8), px(1), fixFill, fixBrd)
+	DrawIcon(canvas, "wrench", px(fixIconX), px(fixR.Y+10), px(14), fixInk)
+	addText(fixLbl, rectF{fixIconX + 20, fixR.Y + 7, fixR.W - (fixIconX - fixR.X) - 28, 20}, fixInk, fontBodyBold, alignLeft, true)
 	addHit("diag-fix", fixR, func() { c.TriggerAutoFix() })
+
+	copyFill, copyBrd, copyInk := th.Surface, th.Border, th.Ink
+	if hoverID == "diag-copy" {
+		copyFill, copyBrd = th.SurfaceHover, th.BorderStrong
+	}
+	canvas.DrawCard(px(copyR.X), px(copyR.Y), px(copyR.W), px(copyR.H), px(8), px(1), copyFill, copyBrd)
+	DrawIcon(canvas, "copy", px(copyR.X+39), px(copyR.Y+10), px(14), copyInk)
+	addText("Для бота", rectF{copyR.X + 59, copyR.Y + 7, copyR.W - 67, 20}, copyInk, fontBodyBold, alignLeft, true)
+	addHit("diag-copy", copyR, func() { c.CopyBotPassportCard() })
 
 	saveFill, saveBrd, saveInk := th.Surface, th.Border, th.Ink
 	if lastAutoFixFailed {
@@ -354,8 +416,8 @@ func (c *Controller) renderDiagPanel(
 		saveFill, saveBrd = th.SurfaceHover, th.BorderStrong
 	}
 	canvas.DrawCard(px(saveR.X), px(saveR.Y), px(saveR.W), px(saveR.H), px(8), px(1), saveFill, saveBrd)
-	DrawIcon(canvas, "download", px(saveR.X+34), px(saveR.Y+10), px(14), saveInk)
-	addText("Отчёт .txt", rectF{saveR.X + 54, saveR.Y + 7, saveR.W - 62, 20}, saveInk, fontBodyBold, alignLeft, true)
+	DrawIcon(canvas, "download", px(saveR.X+20), px(saveR.Y+10), px(14), saveInk)
+	addText("Отчёт .txt", rectF{saveR.X + 40, saveR.Y + 7, saveR.W - 48, 20}, saveInk, fontBodyBold, alignLeft, true)
 	addHit("diag-save", saveR, func() { c.SaveDiagReportToFile() })
 }
 

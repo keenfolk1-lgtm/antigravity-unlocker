@@ -866,3 +866,42 @@ func TestResolveStartupModeAndSmartTUNTransitions(t *testing.T) {
 		t.Fatalf("expected Smart TUN after switch_smart_tun advice, got %+v", cfg)
 	}
 }
+
+func TestAppDiagMatrixCacheAndBotPassportCard(t *testing.T) {
+	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "1")
+	app, err := NewApp(filepath.Join(t.TempDir(), "config.json"))
+	if err != nil {
+		t.Fatalf("NewApp: %v", err)
+	}
+	defer func() { _, _ = app.Disconnect() }()
+	app.storeCachedDiagMatrix(core.DiagMatrixReport{
+		Classification: "HEALTHY",
+		DurationMs:     42,
+		Probes: []core.DiagMatrixProbe{
+			{Target: "Direct-NL", TCPMs: 25, TLSOK: true, PhantomOK: true, Probe36KB: true},
+		},
+	})
+	rep := diag.CausalReport{
+		RootCauseID: "CAUSE_TUN_INACTIVE",
+		Severity:    "critical",
+		Headline:    "TUN не активен",
+		Symptom:     "tun",
+		SystemInfo:  map[string]string{"mode": "tun"},
+	}
+	fix := &diag.AutoFixOutcome{
+		Fixed:      false,
+		RolledBack: false,
+		Steps:      []diag.FixStepResult{{ID: "hygiene", Title: "Проверка", Status: "ok"}},
+	}
+	full := app.BuildSupportPassport(rep, fix)
+	if !strings.Contains(full, "DiagMatrix (HEALTHY, 42 ms):") {
+		t.Fatalf("expected cached DiagMatrix reused in BuildSupportPassport:\n%s", full)
+	}
+	card := app.BuildBotPassportCard(rep, fix)
+	if len(card) > 1200 || strings.Contains(card, "Schema: PT2") || !strings.Contains(card, "DiagMatrix: HEALTHY") {
+		t.Fatalf("unexpected bot card (%d bytes):\n%s", len(card), card)
+	}
+	if !strings.Contains(card, "AutoFixTrace (fixed=false rolledBack=false):") {
+		t.Fatalf("expected AutoFixTrace in bot card:\n%s", card)
+	}
+}

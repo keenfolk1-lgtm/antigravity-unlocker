@@ -4,6 +4,8 @@ import (
 	"container/list"
 	"context"
 	"encoding/binary"
+	"errors"
+	"io"
 	"net"
 	"strconv"
 	"strings"
@@ -49,14 +51,18 @@ type TUNOptions struct {
 
 // TUNStatusSnapshot describes current TUN runtime state for telemetry and status APIs.
 type TUNStatusSnapshot struct {
-	Enabled       bool   `json:"enabled"`
-	Active        bool   `json:"active"`
-	Status        string `json:"status"`
-	AdapterName   string `json:"adapter_name"`
-	FakeIPEntries int    `json:"fakeip_entries"`
-	UDPFlows      int    `json:"udp_flows"`
-	TCPFlows      int    `json:"tcp_flows"`
-	LastError     string `json:"last_error,omitempty"`
+	Enabled            bool   `json:"enabled"`
+	Active             bool   `json:"active"`
+	Status             string `json:"status"`
+	AdapterName        string `json:"adapter_name"`
+	FakeIPEntries      int    `json:"fakeip_entries"`
+	UDPFlows           int    `json:"udp_flows"`
+	TCPFlows           int    `json:"tcp_flows"`
+	LastError          string `json:"last_error,omitempty"`
+	WFPActive          bool   `json:"wfp_active,omitempty"`
+	WFPError           string `json:"wfp_error,omitempty"`
+	IPv6SinkholeActive bool   `json:"ipv6_sinkhole_active,omitempty"`
+	PhysIfIndex        uint32 `json:"phys_if_index,omitempty"`
 }
 
 type fakeIPEntry struct {
@@ -1027,6 +1033,10 @@ func (p *TUNPacketProcessor) ProcessPacket(pkt []byte) {
 	if p == nil || p.closed.Load() || len(pkt) < 20 {
 		return
 	}
+	if pkt[0]>>4 == 6 {
+		p.handleIPv6Packet(pkt)
+		return
+	}
 	if pkt[0]>>4 != 4 {
 		return
 	}
@@ -1125,8 +1135,7 @@ func (p *TUNPacketProcessor) handleDNSQuery(srcIP, dstIP net.IP, srcPort, dstPor
 	}
 
 	if qtype != dnsTypeA {
-		resp := buildDNSResponsePacket(dstIP, srcIP, dstPort, srcPort, dns, qEnd, 0, nil, 5)
-		p.emitPacket(resp)
+		p.handleDNSForwardWire(srcIP, dstIP, srcPort, dstPort, dns, qEnd)
 		return
 	}
 
@@ -1172,6 +1181,16 @@ func (p *TUNPacketProcessor) handleDNSQuery(srcIP, dstIP net.IP, srcPort, dstPor
 			return
 		}
 		if err != nil {
+			if errors.Is(err, ErrNXDOMAIN) {
+				resp := buildDNSResponsePacket(dstIPCopy, srcIPCopy, dstPort, srcPort, dnsCopy, qEnd, 3, nil, 20)
+				p.emitPacket(resp)
+				return
+			}
+			if errors.Is(err, ErrNODATA) {
+				resp := buildDNSResponsePacket(dstIPCopy, srcIPCopy, dstPort, srcPort, dnsCopy, qEnd, 0, nil, 20)
+				p.emitPacket(resp)
+				return
+			}
 			resp := buildDNSResponsePacket(dstIPCopy, srcIPCopy, dstPort, srcPort, dnsCopy, qEnd, 2, nil, 0)
 			p.emitPacket(resp)
 			return
@@ -1179,15 +1198,246 @@ func (p *TUNPacketProcessor) handleDNSQuery(srcIP, dstIP net.IP, srcPort, dstPor
 		var v4s []net.IP
 		for _, ip := range ips {
 			if v4 := ip.To4(); v4 != nil {
+				if p.FakeIP != nil && p.FakeIP.Contains(v4) {
+					continue
+				}
+				if IsPrivateOrReservedIP(v4) {
+					continue
+				}
 				v4s = append(v4s, v4)
 				if len(v4s) >= 4 {
 					break
 				}
 			}
 		}
+		if len(v4s) == 0 {
+			resp := buildDNSResponsePacket(dstIPCopy, srcIPCopy, dstPort, srcPort, dnsCopy, qEnd, 2, nil, 0)
+			p.emitPacket(resp)
+			return
+		}
 		resp := buildDNSResponsePacket(dstIPCopy, srcIPCopy, dstPort, srcPort, dnsCopy, qEnd, 0, v4s, 60)
 		p.emitPacket(resp)
 	}()
+}
+
+func (p *TUNPacketProcessor) handleDNSForwardWire(srcIP, dstIP net.IP, srcPort, dstPort int, dns []byte, qEnd int) {
+	if p.resolver == nil {
+		resp := buildDNSResponsePacket(dstIP, srcIP, dstPort, srcPort, dns, qEnd, 2, nil, 0)
+		p.emitPacket(resp)
+		return
+	}
+	select {
+	case p.dnsSem <- struct{}{}:
+	default:
+		resp := buildDNSResponsePacket(dstIP, srcIP, dstPort, srcPort, dns, qEnd, 2, nil, 0)
+		p.emitPacket(resp)
+		return
+	}
+	dnsCopy := append([]byte(nil), dns...)
+	srcIPCopy := append(net.IP(nil), srcIP...)
+	dstIPCopy := append(net.IP(nil), dstIP...)
+	go func() {
+		defer func() { <-p.dnsSem }()
+		qctx, cancel := context.WithTimeout(p.ctx, 4*time.Second)
+		defer cancel()
+		wireResp, err := p.resolver.ExchangeWire(qctx, dnsCopy)
+		if p.closed.Load() {
+			return
+		}
+		if err != nil || len(wireResp) < 12 {
+			resp := buildDNSResponsePacket(dstIPCopy, srcIPCopy, dstPort, srcPort, dnsCopy, qEnd, 2, nil, 0)
+			p.emitPacket(resp)
+			return
+		}
+		resp := buildIPv4UDPPacket(dstIPCopy, srcIPCopy, dstPort, srcPort, wireResp)
+		p.emitPacket(resp)
+	}()
+}
+
+func (p *TUNPacketProcessor) resolveDNSWireSync(ctx context.Context, dns []byte) []byte {
+	_, qname, qtype, qclass, qEnd, ok := parseDNSQuery(dns)
+	if !ok {
+		return nil
+	}
+	buildSimple := func(rcode byte, ips []net.IP, ttl uint32) []byte {
+		var out []byte
+		out = append(out, dns[0], dns[1])
+		out = append(out, 0x81, 0x80|(rcode&0x0F))
+		out = append(out, 0, 1)
+		out = append(out, byte(len(ips)>>8), byte(len(ips)))
+		out = append(out, 0, 0, 0, 0)
+		out = append(out, dns[12:qEnd]...)
+		for _, ip := range ips {
+			v4 := ip.To4()
+			if v4 == nil {
+				continue
+			}
+			out = append(out, 0xC0, 0x0C, 0, 1, 0, 1)
+			out = append(out, byte(ttl>>24), byte(ttl>>16), byte(ttl>>8), byte(ttl))
+			out = append(out, 0, 4)
+			out = append(out, v4...)
+		}
+		return out
+	}
+	if qclass != 1 {
+		return buildSimple(0, nil, 5)
+	}
+	if qtype == dnsTypeAAAA {
+		return buildSimple(0, nil, 5)
+	}
+	if qtype != dnsTypeA {
+		if p.resolver == nil {
+			return buildSimple(2, nil, 0)
+		}
+		wireResp, err := p.resolver.ExchangeWire(ctx, dns)
+		if err != nil || len(wireResp) < 12 {
+			return buildSimple(2, nil, 0)
+		}
+		return wireResp
+	}
+	decision := p.classifyHost(qname)
+	if strings.EqualFold(decision.Action, "PROXY") {
+		fakeIP := p.FakeIP.Assign(qname)
+		if fakeIP == nil {
+			return buildSimple(2, nil, 0)
+		}
+		return buildSimple(0, []net.IP{fakeIP}, 5)
+	}
+	if p.resolver == nil {
+		return buildSimple(2, nil, 0)
+	}
+	ips, err := p.resolver.LookupHost(ctx, qname)
+	if err != nil {
+		if errors.Is(err, ErrNXDOMAIN) {
+			return buildSimple(3, nil, 20)
+		}
+		if errors.Is(err, ErrNODATA) {
+			return buildSimple(0, nil, 20)
+		}
+		return buildSimple(2, nil, 0)
+	}
+	var v4s []net.IP
+	for _, ip := range ips {
+		if v4 := ip.To4(); v4 != nil {
+			if p.FakeIP != nil && p.FakeIP.Contains(v4) {
+				continue
+			}
+			if IsPrivateOrReservedIP(v4) {
+				continue
+			}
+			v4s = append(v4s, v4)
+			if len(v4s) >= 4 {
+				break
+			}
+		}
+	}
+	if len(v4s) == 0 {
+		return buildSimple(2, nil, 0)
+	}
+	return buildSimple(0, v4s, 60)
+}
+
+func handleRelayDNSTCP(ctx context.Context, conn net.Conn, pktProc *TUNPacketProcessor) {
+	if pktProc == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var lenBuf [2]byte
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
+			return
+		}
+		qLen := int(binary.BigEndian.Uint16(lenBuf[:]))
+		if qLen < 12 || qLen > 4096 {
+			return
+		}
+		query := make([]byte, qLen)
+		if _, err := io.ReadFull(conn, query); err != nil {
+			return
+		}
+		qctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		resp := pktProc.resolveDNSWireSync(qctx, query)
+		cancel()
+		if len(resp) < 12 || len(resp) > 65535 {
+			return
+		}
+		frame := make([]byte, 2+len(resp))
+		binary.BigEndian.PutUint16(frame[0:2], uint16(len(resp)))
+		copy(frame[2:], resp)
+		_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		if _, err := conn.Write(frame); err != nil {
+			return
+		}
+	}
+}
+
+func (p *TUNPacketProcessor) handleIPv6Packet(pkt []byte) {
+	if len(pkt) < 40 {
+		return
+	}
+	src := net.IP(pkt[8:24]).String()
+	dst := net.IP(pkt[24:40]).String()
+	if !p.allowRateLimitedQUICSignal(p.quicICMPAt, "v6:"+src+"->"+dst, 250*time.Millisecond) {
+		return
+	}
+	icmp6 := buildICMPv6AdminProhibited(pkt)
+	if icmp6 != nil {
+		p.emitPacket(icmp6)
+	}
+}
+
+// buildICMPv6AdminProhibited constructs an ICMPv6 Destination Unreachable (Type 1, Code 1)
+// reply for an IPv6 packet routed into the TUN IPv6 sinkhole.
+func buildICMPv6AdminProhibited(origIPv6Pkt []byte) []byte {
+	if len(origIPv6Pkt) < 40 || origIPv6Pkt[0]>>4 != 6 {
+		return nil
+	}
+	// Do not respond to ICMPv6 (next header 58) to avoid error loops.
+	if origIPv6Pkt[6] == 58 {
+		return nil
+	}
+	const maxQuote = 1232 // 1280 min IPv6 MTU - 40 IPv6 hdr - 8 ICMPv6 hdr
+	quoteLen := len(origIPv6Pkt)
+	if quoteLen > maxQuote {
+		quoteLen = maxQuote
+	}
+	icmpLen := 8 + quoteLen
+	out := make([]byte, 40+icmpLen)
+	// IPv6 header
+	out[0] = 0x60
+	binary.BigEndian.PutUint16(out[4:6], uint16(icmpLen))
+	out[6] = 58 // ICMPv6
+	out[7] = 64 // Hop limit
+	copy(out[8:24], origIPv6Pkt[24:40])
+	copy(out[24:40], origIPv6Pkt[8:24])
+	// ICMPv6 header: Type 1 (Destination Unreachable), Code 1 (Administratively Prohibited)
+	out[40] = 1
+	out[41] = 1
+	copy(out[48:], origIPv6Pkt[:quoteLen])
+	// RFC 4443 checksum over IPv6 pseudo-header + ICMPv6 message
+	var sum uint32
+	for i := 8; i < 40; i += 2 {
+		sum += uint32(binary.BigEndian.Uint16(out[i : i+2]))
+	}
+	sum += uint32(icmpLen)
+	sum += 58
+	for i := 40; i+1 < len(out); i += 2 {
+		sum += uint32(binary.BigEndian.Uint16(out[i : i+2]))
+	}
+	if len(out)%2 == 1 {
+		sum += uint32(out[len(out)-1]) << 8
+	}
+	for sum>>16 != 0 {
+		sum = (sum & 0xFFFF) + (sum >> 16)
+	}
+	binary.BigEndian.PutUint16(out[42:44], ^uint16(sum))
+	return out
 }
 
 func (p *TUNPacketProcessor) allowRateLimitedQUICSignal(m map[string]time.Time, key string, interval time.Duration) bool {

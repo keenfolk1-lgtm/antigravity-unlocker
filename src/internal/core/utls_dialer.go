@@ -366,9 +366,10 @@ func findSNIOffset(raw []byte, sni string) (int, int) {
 
 // UTLSDialOptions configures Chrome/Firefox uTLS dialing, DPI chunking, and cert pinning.
 type UTLSDialOptions struct {
-	Address          string // host:port or ip:port to connect TCP
-	SNI              string // ClientHello SNI hostname
-	Profile          string // "chrome" (default) or "firefox"
+	Address                string // host:port or ip:port to connect TCP
+	SNI                    string // ClientHello SNI hostname
+	ExpectedServerName     string // Expected certificate hostname when MaskedDecoySNI is true
+	Profile                string // "chrome" (default) or "firefox"
 	DPIProfile       DPIProfile
 	EnableSplit      bool
 	MaskedDecoySNI   bool           // true when dialing raw IP with non-pixelstore decoy SNI
@@ -572,82 +573,129 @@ func dialUTLSOnce(ctx context.Context, opts UTLSDialOptions, profileName string,
 			if len(rawCerts) == 0 {
 				return errors.New("server presented empty certificate chain")
 			}
+			now := time.Now()
+			isServerAuthCert := func(c *x509.Certificate) bool {
+				if now.Before(c.NotBefore) || now.After(c.NotAfter) {
+					return false
+				}
+				if len(c.ExtKeyUsage) == 0 {
+					return true
+				}
+				for _, eku := range c.ExtKeyUsage {
+					if eku == x509.ExtKeyUsageServerAuth || eku == x509.ExtKeyUsageAny {
+						return true
+					}
+				}
+				return false
+			}
+			matchesPin := func(c *x509.Certificate) bool {
+				if len(pinSet) == 0 {
+					return false
+				}
+				if _, ok := pinSet[HashSPKISHA256(c)]; ok {
+					return true
+				}
+				if _, ok := pinSet[HashCertSHA256(c)]; ok {
+					return true
+				}
+				return false
+			}
+
 			certs := make([]*x509.Certificate, 0, len(rawCerts))
+			leafPinned := false
 			for i, der := range rawCerts {
 				c, perr := x509.ParseCertificate(der)
 				if perr != nil {
 					return fmt.Errorf("parse peer cert %d: %w", i, perr)
 				}
 				certs = append(certs, c)
-				spkiHex := HashSPKISHA256(c)
-				certHex := HashCertSHA256(c)
 				if i == 0 {
-					meta.spkiHex = spkiHex
-					meta.certHex = certHex
+					meta.spkiHex = HashSPKISHA256(c)
+					meta.certHex = HashCertSHA256(c)
 					meta.issuer = c.Issuer.CommonName
 					if meta.issuer == "" && len(c.Issuer.Organization) > 0 {
 						meta.issuer = c.Issuer.Organization[0]
 					}
 					meta.subject = c.Subject.CommonName
-				}
-				if _, ok := pinSet[spkiHex]; ok {
-					meta.pinned = true
-				}
-				if _, ok := pinSet[certHex]; ok {
-					meta.pinned = true
+					if isServerAuthCert(c) && matchesPin(c) {
+						leafPinned = true
+					}
 				}
 			}
 
 			if opts.InsecureTestOnly {
+				meta.pinned = leafPinned
 				return nil
 			}
 
-			// If decoy SNI is sent over raw server IP, server returns pinned PixelStore cert.
-			if opts.MaskedDecoySNI {
-				if len(pinSet) == 0 || !meta.pinned {
-					return fmt.Errorf("%w: leaf spki=%s", ErrCertPinMismatch, meta.spkiHex)
-				}
-				return nil
+			verifyDNSName := opts.SNI
+			if opts.MaskedDecoySNI && opts.ExpectedServerName != "" {
+				verifyDNSName = opts.ExpectedServerName
 			}
 
-			// If pinning is required, fail immediately on mismatch (catches AV/corp SSL MITM proxies).
-			if opts.RequirePin && len(pinSet) > 0 && !meta.pinned {
-				return fmt.Errorf("%w: leaf spki=%s issuer=%q", ErrCertPinMismatch, meta.spkiHex, meta.issuer)
-			}
-
-			// Verify X.509 trust chain (against opts.RootCAs if provided, or system pool)
-			// unless leaf matched an explicit cryptographic pin.
-			if !meta.pinned || opts.RootCAs != nil {
-				pool := opts.RootCAs
-				if pool == nil {
-					var sysErr error
-					pool, sysErr = cachedSystemCertPool()
-					if sysErr != nil || pool == nil {
-						if meta.pinned {
-							return nil
-						}
-						return fmt.Errorf("system cert pool unavailable: %w", sysErr)
-					}
+			var verifyErr error
+			chainPinned := false
+			pool := opts.RootCAs
+			if pool == nil {
+				var sysErr error
+				pool, sysErr = cachedSystemCertPool()
+				if sysErr != nil || pool == nil {
+					verifyErr = fmt.Errorf("system cert pool unavailable: %w", sysErr)
 				}
+			}
+			if verifyErr == nil {
 				intermediates := x509.NewCertPool()
 				for _, ic := range certs[1:] {
 					intermediates.AddCert(ic)
 				}
 				verifyOpts := x509.VerifyOptions{
-					DNSName:       opts.SNI,
+					DNSName:       verifyDNSName,
 					Roots:         pool,
 					Intermediates: intermediates,
-					CurrentTime:   time.Now(),
+					CurrentTime:   now,
 				}
-				if _, err := certs[0].Verify(verifyOpts); err != nil {
-					// If pin matched with no custom test RootCAs override, allow pinned key
-					if meta.pinned && opts.RootCAs == nil {
-						return nil
+				var verifiedChains [][]*x509.Certificate
+				verifiedChains, verifyErr = certs[0].Verify(verifyOpts)
+				if verifyErr == nil && len(pinSet) > 0 {
+					for _, chain := range verifiedChains {
+						for _, c := range chain {
+							if matchesPin(c) {
+								chainPinned = true
+								break
+							}
+						}
+						if chainPinned {
+							break
+						}
 					}
-					return fmt.Errorf("%w: %v", ErrMitmDetected, err)
 				}
 			}
-			return nil
+
+			meta.pinned = leafPinned || chainPinned
+
+			if opts.MaskedDecoySNI {
+				if leafPinned || (verifyErr == nil && (chainPinned || !opts.RequirePin)) {
+					return nil
+				}
+				if verifyErr != nil && opts.RequirePin && !leafPinned {
+					return fmt.Errorf("%w: leaf spki=%s verify=%v", ErrCertPinMismatch, meta.spkiHex, verifyErr)
+				}
+				if verifyErr != nil {
+					return fmt.Errorf("%w: %v", ErrMitmDetected, verifyErr)
+				}
+				return fmt.Errorf("%w: leaf spki=%s", ErrCertPinMismatch, meta.spkiHex)
+			}
+
+			if (leafPinned && opts.RootCAs == nil) || (verifyErr == nil && (!opts.RequirePin || chainPinned)) {
+				return nil
+			}
+			if opts.RequirePin && len(pinSet) > 0 && !meta.pinned {
+				return fmt.Errorf("%w: leaf spki=%s issuer=%q", ErrCertPinMismatch, meta.spkiHex, meta.issuer)
+			}
+			if verifyErr != nil {
+				return fmt.Errorf("%w: %v", ErrMitmDetected, verifyErr)
+			}
+			return fmt.Errorf("%w: leaf spki=%s issuer=%q", ErrCertPinMismatch, meta.spkiHex, meta.issuer)
 		},
 	}
 
@@ -811,11 +859,6 @@ func sanitizeSpecForAntiDPIWithOptions(spec *utls.ClientHelloSpec, forceHTTP1, f
 		case *utls.GenericExtension:
 			// Strip ECH (0xfe0d) even if represented as a generic extension.
 			if e.Id == 0xfe0d {
-				continue
-			}
-			filtered = append(filtered, e)
-		case *utls.GREASEEncryptedClientHelloExtension:
-			if forceTLS12 {
 				continue
 			}
 			filtered = append(filtered, e)

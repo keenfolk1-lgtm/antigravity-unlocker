@@ -921,7 +921,8 @@ func TestManagerSelfUpdateLifecycleTransitionsAndLaunch(t *testing.T) {
 	mgr.SetSandboxMode(false)
 	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "")
 
-	sha := strings.Repeat("b", 64)
+	sum := sha256.Sum256([]byte("staged"))
+	sha := hex.EncodeToString(sum[:])
 	doc := testUpdateManifestDoc("4.5.0", sha)
 
 	var (
@@ -1022,7 +1023,8 @@ func TestManagerSelfUpdateFailureAndManualRetry(t *testing.T) {
 	mgr.SetSandboxMode(false)
 	t.Setenv("PIXEL_TEST_LOCAL_SANDBOX", "")
 
-	sha := strings.Repeat("c", 64)
+	sum := sha256.Sum256([]byte("bad"))
+	sha := hex.EncodeToString(sum[:])
 	doc := testUpdateManifestDoc("4.5.0", sha)
 
 	var (

@@ -71,6 +71,7 @@ func GenerateSmartPACJSWithOAuth(httpProxyPort, socksPort int, customDomains, oa
 
 	var b strings.Builder
 	b.WriteString("// PixelTunnel v4 Smart PAC (Zero local DNS queries)\n")
+	b.WriteString("var _pxFind = (function() {\n")
 	b.WriteString("var BYPASS_RULES = ")
 	b.Write(bypassJSON)
 	b.WriteString(";\nvar TEMP_OAUTH_RULES = ")
@@ -115,7 +116,7 @@ function _isPrivateIPLiteral(h) {
   return false;
 }
 
-function FindProxyForURL(url, host) {
+return function(url, host) {
   var h = (host || '').toLowerCase().replace(/\.$/, '');
   if (!h || isPlainHostName(h) || _isPrivateIPLiteral(h)) {
     return 'DIRECT';
@@ -139,6 +140,11 @@ function FindProxyForURL(url, host) {
     if (_matchRule(h, AI_PROXY_RULES[p])) return PROXY_CHAIN;
   }
   return 'DIRECT';
+};
+})();
+
+function FindProxyForURL(url, host) {
+  return _pxFind(url, host);
 }
 `)
 	return b.String()
@@ -276,10 +282,19 @@ func (p *PACServer) Start(listenAddr string) (string, error) {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/proxy.pac", func(w http.ResponseWriter, r *http.Request) {
+		if !isValidLoopbackHost(r, p.Addr()) {
+			http.Error(w, "Invalid Host", http.StatusForbidden)
+			return
+		}
+		if isDisallowedPACBrowserRequest(r) {
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
 		p.mu.RLock()
 		body := p.pacJS
 		p.mu.RUnlock()
 		w.Header().Set("Content-Type", "application/x-ns-proxy-autoconfig; charset=utf-8")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Cache-Control", "no-store")
 		_, _ = w.Write([]byte(body))
 	})
@@ -332,4 +347,33 @@ func (p *PACServer) Addr() string {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return p.addr
+}
+
+func isValidLoopbackHost(r *http.Request, boundAddr string) bool {
+	if r == nil || r.Host == "" {
+		return false
+	}
+	_, portStr, err := net.SplitHostPort(boundAddr)
+	if err != nil || portStr == "" {
+		return false
+	}
+	return r.Host == "127.0.0.1:"+portStr ||
+		strings.EqualFold(r.Host, "localhost:"+portStr) ||
+		r.Host == "[::1]:"+portStr
+}
+
+func isDisallowedPACBrowserRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if strings.TrimSpace(r.Header.Get("Origin")) != "" || strings.TrimSpace(r.Header.Get("Referer")) != "" {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Dest")), "script") {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+		return true
+	}
+	return false
 }

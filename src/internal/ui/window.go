@@ -550,7 +550,7 @@ func (c *Controller) Refresh() {
 		c.prevSampleAt = now
 	}
 
-	c.status = st
+	c.applyStatusLocked(st)
 	c.cfg = cfg
 	c.domains = doms
 	c.blockedDomains = blocked
@@ -564,6 +564,15 @@ func (c *Controller) Refresh() {
 		c.hooks.UpdateTrayTooltip(c.TrayTooltip())
 		c.hooks.SyncTimer(c.ShouldRunTimer())
 		c.hooks.RequestRender()
+	}
+}
+
+func (c *Controller) applyStatusLocked(st engine.StatusDTO) {
+	prevConnected := c.status.State == "connected"
+	nextConnected := st.State == "connected"
+	c.status = st
+	if prevConnected != nextConnected && c.diagReport != nil && c.diagReport.RootCauseID == "CAUSE_IDLE" {
+		c.diagReport = nil
 	}
 }
 
@@ -618,7 +627,7 @@ func (c *Controller) ToggleConnect() {
 		cfg := c.backend.GetConfig()
 
 		c.mu.Lock()
-		c.status = st
+		c.applyStatusLocked(st)
 		c.cfg = cfg
 		if st.State == "disconnected" {
 			c.sparkSamples = nil
@@ -694,7 +703,7 @@ func (c *Controller) SelectRegion(code string) {
 		st, err := c.backend.SetStickyRegion(code)
 		cfg := c.backend.GetConfig()
 		c.mu.Lock()
-		c.status = st
+		c.applyStatusLocked(st)
 		c.cfg = cfg
 		c.mu.Unlock()
 		if err != nil {
@@ -748,7 +757,7 @@ func (c *Controller) SetProfile(profile string) {
 		}
 		c.mu.Lock()
 		c.cfg = pub
-		c.status = st
+		c.applyStatusLocked(st)
 		c.lastProfileSwitchErr = (err != nil)
 		c.mu.Unlock()
 		if err != nil {
@@ -815,7 +824,7 @@ func (c *Controller) SetMode(mode string, fullTUN bool) {
 		newSt, err := c.backend.SetMode(mode, fullTUN)
 		cfg := c.backend.GetConfig()
 		c.mu.Lock()
-		c.status = newSt
+		c.applyStatusLocked(newSt)
 		c.cfg = cfg
 		c.mu.Unlock()
 		if err != nil {
@@ -874,7 +883,7 @@ func (c *Controller) ToggleSettingBool(key string) {
 		if err == nil {
 			c.cfg = pub
 		}
-		c.status = st
+		c.applyStatusLocked(st)
 		c.mu.Unlock()
 		if err != nil {
 			c.setToast("Ошибка настройки: "+err.Error(), "err")
@@ -930,7 +939,7 @@ func (c *Controller) TriggerDiagnostics() {
 		rep, err := c.backend.RunDiagnosticsForSymptom(sym, "")
 		st := c.backend.GetStatus()
 		c.mu.Lock()
-		c.status = st
+		c.applyStatusLocked(st)
 		if err == nil {
 			repCopy := rep
 			c.diagReport = &repCopy
@@ -993,7 +1002,7 @@ func (c *Controller) TriggerAutoFix() {
 		st := c.backend.GetStatus()
 		cfg := c.backend.GetConfig()
 		c.mu.Lock()
-		c.status = st
+		c.applyStatusLocked(st)
 		c.cfg = cfg
 		if err == nil {
 			outCopy := out
@@ -1138,7 +1147,7 @@ func (c *Controller) TriggerAdviceAction(action string) {
 		var rerunDiag bool
 		var sym string
 		c.mu.Lock()
-		c.status = st
+		c.applyStatusLocked(st)
 		c.cfg = cfg
 		c.domains = doms
 		if isProfileOrRegion {
@@ -1184,7 +1193,7 @@ func (c *Controller) TriggerAdviceAction(action string) {
 			rep, dErr := c.backend.RunDiagnosticsForSymptom(sym, "")
 			st2 := c.backend.GetStatus()
 			c.mu.Lock()
-			c.status = st2
+			c.applyStatusLocked(st2)
 			if dErr == nil {
 				repCopy := rep
 				c.diagReport = &repCopy
@@ -1210,7 +1219,7 @@ func (c *Controller) DismissActiveIncident(id string) {
 		c.backend.DismissIncident(id)
 		st := c.backend.GetStatus()
 		c.mu.Lock()
-		c.status = st
+		c.applyStatusLocked(st)
 		c.mu.Unlock()
 		if c.hooks != nil {
 			c.hooks.RequestRender()
@@ -1249,7 +1258,7 @@ func (c *Controller) TriggerRestartIDE() {
 		var rerunDiag bool
 		var sym string
 		c.mu.Lock()
-		c.status = st
+		c.applyStatusLocked(st)
 		if err != nil {
 			if c.activePanel == "diag" {
 				c.diagStatusMsg = "Ошибка рестарта IDE: " + err.Error()
@@ -1291,7 +1300,7 @@ func (c *Controller) TriggerRestartIDE() {
 			rep, dErr := c.backend.RunDiagnosticsForSymptom(sym, "")
 			st2 := c.backend.GetStatus()
 			c.mu.Lock()
-			c.status = st2
+			c.applyStatusLocked(st2)
 			if dErr == nil {
 				repCopy := rep
 				c.diagReport = &repCopy
@@ -1339,7 +1348,7 @@ func (c *Controller) TriggerRestartCodex() {
 		var rerunDiag bool
 		var sym string
 		c.mu.Lock()
-		c.status = st
+		c.applyStatusLocked(st)
 		if err != nil {
 			if c.activePanel == "diag" {
 				c.diagStatusMsg = "Ошибка рестарта Codex: " + err.Error()
@@ -1381,7 +1390,7 @@ func (c *Controller) TriggerRestartCodex() {
 			rep, dErr := c.backend.RunDiagnosticsForSymptom(sym, "")
 			st2 := c.backend.GetStatus()
 			c.mu.Lock()
-			c.status = st2
+			c.applyStatusLocked(st2)
 			if dErr == nil {
 				repCopy := rep
 				c.diagReport = &repCopy
@@ -1423,7 +1432,7 @@ func (c *Controller) StartUpdate() {
 		err := c.backend.StartUpdate()
 		st := c.backend.GetStatus()
 		c.mu.Lock()
-		c.status = st
+		c.applyStatusLocked(st)
 		c.mu.Unlock()
 		if err != nil {
 			c.setToast("Ошибка обновления: "+err.Error(), "err")
@@ -1449,12 +1458,69 @@ func (c *Controller) DismissUpdate() {
 		c.backend.DismissUpdate()
 		st := c.backend.GetStatus()
 		c.mu.Lock()
-		c.status = st
+		c.applyStatusLocked(st)
 		c.mu.Unlock()
 		if c.hooks != nil {
 			c.hooks.SyncTimer(c.ShouldRunTimer())
 			c.hooks.RequestRender()
 		}
+	})
+}
+
+func buildDiagReportSnapshot(rep *diag.CausalReport, st engine.StatusDTO) diag.CausalReport {
+	if rep != nil {
+		return *rep
+	}
+	return diag.CausalReport{
+		RootCauseID: "UNCHECKED",
+		Severity:    "info",
+		Symptom:     "full",
+		Headline:    "Сохранён быстрый слепок (диагностика ещё не запускалась)",
+		GeneratedAt: time.Now().Format(time.RFC3339),
+		SystemInfo: map[string]string{
+			"mode":            st.Mode,
+			"tun_active":      fmt.Sprintf("%v", st.TUNActive),
+			"tun_last_error":  st.TUNLastError,
+			"external_desync": st.ExternalDesyncTool,
+			"clamped_16kb":    "false",
+		},
+	}
+}
+
+// CopyBotPassportCard builds the compact secret-free bot diagnostic card and copies it to the clipboard.
+func (c *Controller) CopyBotPassportCard() {
+	c.mu.Lock()
+	rep := c.diagReport
+	fix := c.lastAutoFix
+	st := c.status
+	c.mu.Unlock()
+
+	if c.hooks == nil {
+		return
+	}
+	c.goRun("CopyBotPassportCard", func() {
+		repVal := buildDiagReportSnapshot(rep, st)
+		var content string
+		if bb, ok := c.backend.(interface {
+			BuildBotPassportCard(rep diag.CausalReport, fix *diag.AutoFixOutcome) string
+		}); ok {
+			content = bb.BuildBotPassportCard(repVal, fix)
+		}
+		if strings.TrimSpace(content) == "" {
+			content = diag.BuildBotPassportCard(repVal, fix, diag.PassportEnv{
+				AppVersion:   core.AppVersion,
+				Mode:         st.Mode,
+				ActiveRegion: st.ActiveRegion,
+			})
+		}
+		if err := c.hooks.CopyToClipboard(content); err != nil {
+			c.setToast("Не удалось скопировать: "+err.Error(), "err")
+			return
+		}
+		c.mu.Lock()
+		c.diagStatusMsg = "Карточка для бота скопирована в буфер обмена."
+		c.mu.Unlock()
+		c.setToast("Карточка для бота скопирована", "ok")
 	})
 }
 
@@ -1484,25 +1550,7 @@ func (c *Controller) SaveDiagReportToFile() {
 			c.busySave = false
 			c.mu.Unlock()
 		}()
-		var repVal diag.CausalReport
-		if rep != nil {
-			repVal = *rep
-		} else {
-			repVal = diag.CausalReport{
-				RootCauseID: "UNCHECKED",
-				Severity:    "info",
-				Symptom:     "full",
-				Headline:    "Сохранён быстрый слепок (диагностика ещё не запускалась)",
-				GeneratedAt: time.Now().Format(time.RFC3339),
-				SystemInfo: map[string]string{
-					"mode":            st.Mode,
-					"tun_active":      fmt.Sprintf("%v", st.TUNActive),
-					"tun_last_error":  st.TUNLastError,
-					"external_desync": st.ExternalDesyncTool,
-					"clamped_16kb":    "false",
-				},
-			}
-		}
+		repVal := buildDiagReportSnapshot(rep, st)
 		content := c.backend.BuildSupportPassport(repVal, fix)
 		if strings.TrimSpace(content) == "" {
 			content = repVal.PlainReport
@@ -1844,6 +1892,7 @@ func (c *Controller) RenderLogicalFrame(canvas *Canvas, dpiScale float64) []Text
 	diagRep := c.diagReport
 	diagMsg := c.diagStatusMsg
 	fixSteps := append([]diag.FixStepResult(nil), c.autoFixSteps...)
+	busyDiag := c.busyDiag
 	busyAutoFix := c.busyAutoFix
 	busyRestartIDE := c.busyRestartIDE
 	busyRestartCodex := c.busyRestartCodex
@@ -1904,7 +1953,7 @@ func (c *Controller) RenderLogicalFrame(canvas *Canvas, dpiScale float64) []Text
 
 	switch panel {
 	case "diag":
-		c.renderDiagPanel(canvas, th, s, hoverID, st, diagSym, diagRep, diagMsg, fixSteps, busyAutoFix, busyRestartIDE, busyRestartCodex, lastFixFailed, addText, addHit)
+		c.renderDiagPanel(canvas, th, s, hoverID, st, diagSym, diagRep, diagMsg, fixSteps, busyDiag, busyAutoFix, busyRestartIDE, busyRestartCodex, lastFixFailed, addText, addHit)
 	case "domains":
 		domainEditVisible, domainEditRect = c.renderDomainsPanel(canvas, th, s, hoverID, doms, domPage, siteDeps, blockedDomains, addText, addHit)
 	case "settings":

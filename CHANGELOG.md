@@ -1,5 +1,12 @@
 # История версий PixelTunnel
 
+## v4.4.1
+
+- **Усиление безопасности TLS/SPKI и транспорта (`internal/core/utls_dialer.go`, `transport_phantomtls.go`, `audit_security_test.go`):** добавлено пиннинг TLS/SPKI с диагностическим кодом `CAUSE_CERT_PIN_MISMATCH` (`CertPinMismatch`) и усиленный opt-in режим `Phantom-TLS v2` без ослабления проверок сертификатов.
+- **Защита от утечек DNS и IPv6 в режиме TUN (`internal/core/wfp_windows.go`, `tun_windows.go`):** внедрены правила Windows Filtering Platform (WFP) и `IPv6Sinkhole` для блокировки обходных DNS/IPv6-запросов при активном TUN-туннеле.
+- **Точная Диагностика 3.0 и кнопка «Для бота» (`internal/diag/`, `internal/ui/panels.go`, `window.go`):** исправлена проба `DIAG-01` (`ws_36kb` с пустым UUID), добавлены честный статус `OK_HEALTHY`, коды `CAUSE_TUN_GEO_UNVERIFIED`, `CAUSE_FAIL_CLOSED_REGION`, `CAUSE_CLOCK_SKEW`, `CAUSE_WAF_CHALLENGE`/429, различение `SNI_ONLY_BLOCK`/`HYDRA_STALL`, параллельное выполнение проб, очистка PII, быстрый выход AutoFix при здоровом состоянии, безопасный de-elevated перезапуск `Cursor`/`Windsurf` без правки `User/settings.json` и кнопка «Для бота» для копирования компактной паспорт-карточки в буфер обмена.
+- **Манифесты:** встроенный офлайн-манифест обновлён до `v179606034`, опубликованный `manifest/nodes_v3.enc` — до `v179606035` (`latest_version: "v4.4.1"`, `platform_assets` для Windows x64, Linux `amd64`/`arm64` и macOS `amd64`/`arm64`).
+
 ## v4.4.0
 
 - **Умный Multi-Exit по AI-провайдерам (`internal/core/multi_exit.go`, `smart_routing.go`, `pwp5_manager.go`):** при гео-блоке 403/451 или деградации одного AI-провайдера (`Gemini`, `Claude`, `OpenAI`) на активном сервере клиент лениво поднимает один дополнительный выходной слот на чистом сервере только для заблокированного провайдера, оставляя остальные сервисы на быстром основном узле (во время окна «Чистый вход (OAuth)» трафик сворачивается на единый IP, а при `Fail-closed` строгом регионе границы страны не нарушаются).

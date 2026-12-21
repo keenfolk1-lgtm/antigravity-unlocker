@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -1017,9 +1018,13 @@ func (s *SmartNodeSelector) probeHTTPNodeAIPulse(ctx context.Context, node NodeC
 		secret = cfg.ActiveNode.Secret
 	}
 
+	var dialCtrl func(network, address string, c syscall.RawConn) error
+	if resolver != nil {
+		dialCtrl = resolver.currentDialControl()
+	}
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
-		resp, resynced, err := probeHTTPNodeAIPulseOnce(ctx, dialHost, port, sni, utlsProfile, pins, rootCAs, insecure, secret, clockPtr)
+		resp, resynced, err := probeHTTPNodeAIPulseOnce(ctx, dialHost, port, sni, utlsProfile, pins, rootCAs, insecure, secret, clockPtr, dialCtrl)
 		if err == nil {
 			return resp, nil
 		}
@@ -1041,6 +1046,7 @@ func probeHTTPNodeAIPulseOnce(
 	insecure bool,
 	secret string,
 	clockPtr *atomic.Int64,
+	dialControl func(network, address string, c syscall.RawConn) error,
 ) (AIPulseResponse, bool, error) {
 	res, err := DialUTLS(ctx, UTLSDialOptions{
 		Address:          net.JoinHostPort(dialHost, strconv.Itoa(port)),
@@ -1052,6 +1058,7 @@ func probeHTTPNodeAIPulseOnce(
 		ForceHTTP1ALPN:   true,
 		InsecureTestOnly: insecure,
 		ConnectTimeout:   4 * time.Second,
+		DialControl:      dialControl,
 	})
 	if err != nil {
 		return AIPulseResponse{}, false, fmt.Errorf("ai-pulse dial: %w", err)

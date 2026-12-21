@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/sha256"
@@ -57,6 +58,7 @@ type V5TransportEntry struct {
 	SNIs        []string `json:"snis,omitempty"`
 	Pub         string   `json:"pub,omitempty"`
 	Secret      string   `json:"secret,omitempty"`
+	ProtoVer    int      `json:"proto_ver,omitempty"`
 	Region      string   `json:"region,omitempty"`
 	Roles       []string `json:"roles,omitempty"`
 	Emergency   bool     `json:"emergency,omitempty"`
@@ -111,6 +113,7 @@ type ManifestDocument struct {
 	Ver            int64                    `json:"ver"`
 	Version        int64                    `json:"version,omitempty"`
 	Secret         string                   `json:"secret,omitempty"`
+	Pub            string                   `json:"pub,omitempty"`
 	IssuedUTC      string                   `json:"issued_utc"`
 	LatestVersion  string                   `json:"latest_version,omitempty"`
 	UpdateURL      string                   `json:"update_url,omitempty"`
@@ -162,6 +165,73 @@ func (d *ManifestDocument) normalize() {
 			}
 		}
 	}
+	topPub := strings.TrimSpace(d.Pub)
+	if topPub != "" {
+		d.Pub = topPub
+		for i := range d.Nodes {
+			if strings.TrimSpace(d.Nodes[i].Pub) == "" {
+				d.Nodes[i].Pub = topPub
+			}
+		}
+		for i := range d.V5Transports {
+			if strings.TrimSpace(d.V5Transports[i].Pub) == "" {
+				d.V5Transports[i].Pub = topPub
+			}
+		}
+	}
+}
+
+// ParseX25519PubB64 validates and decodes a base64-encoded 32-byte X25519 public key.
+// Empty input returns (zero, false, nil) for backward compatibility with legacy manifests.
+// Any non-empty malformed, wrong-length, or all-zero value returns an error (fail closed).
+func ParseX25519PubB64(raw string) ([32]byte, bool, error) {
+	var out [32]byte
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return out, false, nil
+	}
+	for _, dec := range []*base64.Encoding{
+		base64.StdEncoding,
+		base64.RawStdEncoding,
+		base64.URLEncoding,
+		base64.RawURLEncoding,
+	} {
+		if b, err := dec.DecodeString(s); err == nil && len(b) == 32 {
+			var nonZero byte
+			for _, x := range b {
+				nonZero |= x
+			}
+			if nonZero == 0 {
+				return out, false, errors.New("X25519 public key is all zeros")
+			}
+			if _, err := ecdh.X25519().NewPublicKey(b); err != nil {
+				return out, false, fmt.Errorf("invalid X25519 public key: %w", err)
+			}
+			copy(out[:], b)
+			return out, true, nil
+		}
+	}
+	return out, false, fmt.Errorf("malformed base64 X25519 pub key (len=%d)", len(s))
+}
+
+func validateManifestPubKeys(doc *ManifestDocument) error {
+	if doc == nil {
+		return nil
+	}
+	if _, _, err := ParseX25519PubB64(doc.Pub); err != nil {
+		return fmt.Errorf("manifest pub: %w", err)
+	}
+	for i, n := range doc.Nodes {
+		if _, _, err := ParseX25519PubB64(n.Pub); err != nil {
+			return fmt.Errorf("manifest node[%d] (%s) pub: %w", i, n.Name, err)
+		}
+	}
+	for i, vt := range doc.V5Transports {
+		if _, _, err := ParseX25519PubB64(vt.Pub); err != nil {
+			return fmt.Errorf("manifest v5_transport[%d] (%s) pub: %w", i, vt.ID, err)
+		}
+	}
+	return nil
 }
 
 // ManifestVerifierOptions allows sandbox unit tests to override keys or version persistence paths.
@@ -278,13 +348,19 @@ func VerifyAndDecryptPTM3(envelope string, opts ManifestVerifierOptions) (*Manif
 	if doc.Ver <= 0 || len(doc.Nodes) == 0 {
 		return nil, errors.New("manifest missing ver or nodes")
 	}
+	if err := validateManifestPubKeys(&doc); err != nil {
+		return nil, err
+	}
 
 	nowFn := opts.ClockNow
 	if nowFn == nil {
 		nowFn = time.Now
 	}
 	nowUTC := nowFn().UTC()
-	if doc.IssuedUTC != "" && !opts.AllowExpired {
+	if !opts.AllowExpired {
+		if strings.TrimSpace(doc.IssuedUTC) == "" {
+			return nil, fmt.Errorf("%w: missing issued_utc", ErrManifestExpired)
+		}
 		issued, perr := parseFlexibleUTCTime(doc.IssuedUTC)
 		if perr != nil {
 			return nil, fmt.Errorf("%w: %v", ErrManifestExpired, perr)
@@ -587,24 +663,32 @@ func WithPrivateNodesOverlay(doc *ManifestDocument, overlayPath string) *Manifes
 		return base
 	}
 
-	out.SPKISHA256 = appendUniqueStrings(out.SPKISHA256, overlay.SPKISHA256)
-	out.CertPins = appendUniqueStrings(out.CertPins, overlay.CertPins)
+	// CLI-12: overlay pins stay scoped strictly to appended overlay entries (never merged into global out.SPKISHA256/CertPins).
+	overlayPins := appendUniqueStrings(nil, overlay.SPKISHA256)
+	overlayPins = appendUniqueStrings(overlayPins, overlay.CertPins)
 
 	for _, vt := range overlay.V5Transports {
 		if strings.TrimSpace(vt.Endpoint) == "" {
 			continue
 		}
 		vt = cloneV5TransportEntry(vt)
-		replaced := false
+		vt.Emergency = true
+		if len(overlayPins) > 0 {
+			vt.Pins = appendUniqueStrings(vt.Pins, overlayPins)
+		}
 		vtID := strings.ToLower(strings.TrimSpace(vt.ID))
+		exists := false
 		for i := range out.V5Transports {
 			if vtID != "" && strings.ToLower(strings.TrimSpace(out.V5Transports[i].ID)) == vtID {
-				out.V5Transports[i] = vt
-				replaced = true
+				exists = true
+				break
+			}
+			if strings.EqualFold(strings.TrimSpace(out.V5Transports[i].Endpoint), strings.TrimSpace(vt.Endpoint)) {
+				exists = true
 				break
 			}
 		}
-		if !replaced {
+		if !exists {
 			out.V5Transports = append(out.V5Transports, vt)
 		}
 	}
@@ -614,18 +698,21 @@ func WithPrivateNodesOverlay(doc *ManifestDocument, overlayPath string) *Manifes
 			continue
 		}
 		n = cloneNodeConfig(n)
-		replaced := false
+		n.Emergency = true
+		if len(overlayPins) > 0 {
+			n.Pins = appendUniqueStrings(n.Pins, overlayPins)
+		}
 		nName := strings.ToLower(strings.TrimSpace(n.Name))
+		exists := false
 		for i := range out.Nodes {
 			cur := out.Nodes[i]
 			if (nName != "" && strings.ToLower(strings.TrimSpace(cur.Name)) == nName) ||
 				(strings.EqualFold(strings.TrimSpace(cur.Host), strings.TrimSpace(n.Host)) && cur.Port == n.Port) {
-				out.Nodes[i] = n
-				replaced = true
+				exists = true
 				break
 			}
 		}
-		if !replaced {
+		if !exists {
 			out.Nodes = append(out.Nodes, n)
 		}
 	}
@@ -794,6 +881,7 @@ func LoadCachedOrEmbeddedManifest(opts ManifestVerifierOptions) (*ManifestDocume
 		cachePaths = defaultManifestCachePaths()
 	}
 
+	prevVer := ReadPersistedManifestVersion(opts.VersionFilePath)
 	var bestCached *ManifestDocument
 	for _, cp := range cachePaths {
 		raw, err := os.ReadFile(cp)
@@ -807,6 +895,9 @@ func LoadCachedOrEmbeddedManifest(opts ManifestVerifierOptions) (*ManifestDocume
 			AllowExpired: true,
 		})
 		if verr != nil || !manifestHasUsableSecret(parsed) {
+			continue
+		}
+		if prevVer > 0 && parsed.Ver < prevVer {
 			continue
 		}
 		if bestCached == nil || ManifestDocBetter(parsed, bestCached) {
@@ -926,6 +1017,7 @@ func newManifestHTTPClient(resolver *DohResolver, forcedSNI, decoySNI string) (*
 		if forcedSNI != "" {
 			sni = forcedSNI
 		}
+		expectedSNI := sni
 		if decoySNI != "" {
 			sni = decoySNI
 		}
@@ -952,6 +1044,7 @@ func newManifestHTTPClient(resolver *DohResolver, forcedSNI, decoySNI string) (*
 		}
 		if decoySNI != "" {
 			uOpts.MaskedDecoySNI = true
+			uOpts.ExpectedServerName = expectedSNI
 			uOpts.Pins = []string{DefaultPinnedSPKISHA256}
 			uOpts.RequirePin = true
 		}
@@ -1226,6 +1319,13 @@ collectLoop:
 		}
 	}
 
+	if opts.VersionFilePath != "" {
+		prevVer := ReadPersistedManifestVersion(opts.VersionFilePath)
+		if prevVer > 0 && (bestDoc.Ver < prevVer || (!opts.AllowSameVer && bestDoc.Ver == prevVer)) {
+			return nil, "", fmt.Errorf("%w: got ver=%d, persisted=%d", ErrManifestRollback, bestDoc.Ver, prevVer)
+		}
+	}
+
 	if bestSrc == "doh_txt" && len(bestDoc.V5Transports) == 0 && existingCached != nil && len(existingCached.V5Transports) > 0 {
 		if bestDoc.Ver <= existingCached.Ver {
 			return existingCached, "cache", nil
@@ -1233,17 +1333,16 @@ collectLoop:
 		return bestDoc, bestSrc, nil
 	}
 
-	if opts.VersionFilePath != "" {
-		prevVer := ReadPersistedManifestVersion(opts.VersionFilePath)
-		if prevVer > 0 && (bestDoc.Ver < prevVer || (!opts.AllowSameVer && bestDoc.Ver == prevVer)) {
-			return nil, "", fmt.Errorf("%w: got ver=%d, persisted=%d", ErrManifestRollback, bestDoc.Ver, prevVer)
+	if opts.CacheFilePath != "" && (existingCached == nil || ManifestDocBetter(bestDoc, existingCached)) {
+		if werr := writeCachedManifestEnvelopeLocked(opts.CacheFilePath, bestEnv); werr == nil && opts.VersionFilePath != "" {
+			if verr := writePersistedManifestVersionLocked(opts.VersionFilePath, bestDoc.Ver); verr != nil {
+				return nil, "", fmt.Errorf("persist manifest version: %w", verr)
+			}
 		}
+	} else if opts.CacheFilePath == "" && opts.VersionFilePath != "" {
 		if werr := writePersistedManifestVersionLocked(opts.VersionFilePath, bestDoc.Ver); werr != nil {
 			return nil, "", fmt.Errorf("persist manifest version: %w", werr)
 		}
-	}
-	if opts.CacheFilePath != "" && (existingCached == nil || ManifestDocBetter(bestDoc, existingCached)) {
-		_ = writeCachedManifestEnvelopeLocked(opts.CacheFilePath, bestEnv)
 	}
 	return bestDoc, bestSrc, nil
 }

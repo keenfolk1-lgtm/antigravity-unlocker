@@ -171,6 +171,13 @@ func (s *stubBackend) BuildSupportPassport(rep diag.CausalReport, fix *diag.Auto
 	}
 	return diag.BuildSupportPassport(rep, fix, diag.PassportEnv{AppVersion: "v4.2"})
 }
+func (s *stubBackend) BuildBotPassportCard(rep diag.CausalReport, fix *diag.AutoFixOutcome) string {
+	return diag.BuildBotPassportCard(rep, fix, diag.PassportEnv{
+		AppVersion:   core.AppVersion,
+		Mode:         s.status.Mode,
+		ActiveRegion: s.status.ActiveRegion,
+	})
+}
 func (s *stubBackend) StartOAuthWindow() engine.StatusDTO        { return s.GetStatus() }
 func (s *stubBackend) StopOAuthWindow() engine.StatusDTO         { return s.GetStatus() }
 func (s *stubBackend) LaunchCleanOAuthBrowser() engine.StatusDTO { return s.GetStatus() }
@@ -3253,5 +3260,184 @@ func TestV44EngineManagerDonateFilterAndOAuthCollapse(t *testing.T) {
 	stOAuthStop := mgr.StopOAuthWindow()
 	if stOAuthStop.OAuthActive {
 		t.Fatalf("expected OAuth window stopped")
+	}
+}
+
+func TestDiagBottomBarBotCardSummaryBadgeEnvWarnAndIdleInvalidation(t *testing.T) {
+	b := &stubBackend{
+		status: engine.StatusDTO{
+			State:              "connected",
+			Mode:               "pac",
+			ActiveRegion:       "Нидерланды (NL)",
+			ExternalDesyncTool: "GoodbyeDPI",
+		},
+		cfg: config.PublicConfigDTO{Mode: "pac", Theme: "dark"},
+	}
+	hooks := &stubHooks{}
+	ctrl := NewController(b, hooks)
+	ctrl.diagReport = &diag.CausalReport{
+		RootCauseID: "CAUSE_AI_GEOBLOCK_403",
+		Severity:    "critical",
+		Symptom:     "full",
+		Headline:    "Сервис отклонил регион выхода",
+		Explanation: "Попробуйте сменить регион выхода или повторить проверку.",
+		Nodes: []diag.NodeStatus{
+			{Label: "Сеть", State: "ok", Summary: "OK · 12 мс"},
+			{Label: "Туннель", State: "ok", Summary: "PixelTunnel v4 UP · IP 198.51.100.77"},
+			{Label: "Маршрут", State: "warn", Summary: "Ожидается переключение маршрута"},
+			{Label: "Система", State: "ok", Summary: "PAC OK"},
+			{Label: "Сервисы", State: "fail", Summary: "HTTP 403 гео-блок"},
+		},
+		Services: []diag.ServiceCheck{
+			{Name: "Antigravity IDE", OK: true, LatencyMs: 42, Detail: "HTTP 200"},
+			{Name: "Gemini API", OK: false, GeoBlock: true, Detail: "HTTP 403"},
+			{Name: "Claude API", OK: true, LatencyMs: 55, Detail: "HTTP 200"},
+			{Name: "Telegram", OK: true, LatencyMs: 48, Detail: "SOCKS5 OK"},
+		},
+		Actions: []diag.AdviceCard{
+			{ID: "a1", Severity: "critical", Title: "Сменить на AT", Detail: "Переключит выход", ButtonLabel: "AT", Action: "switch_region:AT"},
+			{ID: "a2", Severity: "warn", Title: "Открыть домены", Detail: "Проверить правила", ButtonLabel: "Домены", Action: "open_domains"},
+			{ID: "a3", Severity: "info", Title: "Проверить сеть", Detail: "Доп. совет 3", ButtonLabel: "OK", Action: "open_diag"},
+			{ID: "a4", Severity: "info", Title: "Сохранить отчёт", Detail: "Доп. совет 4", ButtonLabel: "OK", Action: "open_diag"},
+		},
+	}
+	ctrl.diagStatusMsg = "Отчёт сохранён в файл."
+	ctrl.SetPanel("diag")
+
+	// Wait a beat? No, SetPanel only sets diagStatusMsg="" when panel=="diag". Restore diagStatusMsg after SetPanel.
+	ctrl.mu.Lock()
+	ctrl.diagStatusMsg = "Отчёт сохранён в файл."
+	ctrl.mu.Unlock()
+
+	expectedSummary := diag.TakeMaxRunes("PixelTunnel v4 UP · IP 198.51.100.77", 15)
+	for _, scale := range []float64{1.0, 1.25, 1.5, 2.0} {
+		cw := int(math.Round(float64(BaseWindowWidth) * scale))
+		ch := int(math.Round(float64(BaseWindowHeight) * scale))
+		canvas := NewCanvas(cw, ch)
+		items := ctrl.RenderLogicalFrame(canvas, scale)
+
+		if !hasTextContaining(items, expectedSummary) {
+			t.Fatalf("[scale=%.2f] expected truncated node summary %q", scale, expectedSummary)
+		}
+		if !hasTextContaining(items, "+2 ещё") {
+			t.Fatalf("[scale=%.2f] expected inline '+2 ещё' badge when len(Actions)==4", scale)
+		}
+		if !hasTextContaining(items, "GoodbyeDPI") || !hasTextContaining(items, "Отчёт сохранён в файл.") {
+			t.Fatalf("[scale=%.2f] envWarn must not shadow diagStatusMsg", scale)
+		}
+		if !hasTextContaining(items, "Проверить") || !hasTextContaining(items, "Починить") || !hasTextContaining(items, "Для бота") || !hasTextContaining(items, ".txt") {
+			t.Fatalf("[scale=%.2f] expected all 4 bottom action bar labels", scale)
+		}
+
+		var nonMono []TextItem
+		for _, it := range items {
+			if it.Rect.Y+it.Rect.H > 448.0*scale+0.5 {
+				t.Fatalf("[diag4 @ %.2f] text %q intrudes into toast zone: %+v", scale, it.Text, it.Rect)
+			}
+			if it.Font != fontMono {
+				nonMono = append(nonMono, it)
+			}
+		}
+		for i := 0; i < len(nonMono); i++ {
+			for j := i + 1; j < len(nonMono); j++ {
+				if rectsOverlap(nonMono[i].Rect, nonMono[j].Rect) {
+					t.Fatalf("[diag4 @ %.2f] overlapping texts: %q %+v vs %q %+v", scale, nonMono[i].Text, nonMono[i].Rect, nonMono[j].Text, nonMono[j].Rect)
+				}
+			}
+		}
+
+		ctrl.mu.Lock()
+		hits := append([]hitAction(nil), ctrl.hits...)
+		ctrl.mu.Unlock()
+		wantIDs := map[string]rectF{}
+		for _, h := range hits {
+			if h.ID == "diag-run" || h.ID == "diag-fix" || h.ID == "diag-copy" || h.ID == "diag-save" {
+				if h.Rect.Y+h.Rect.H > 448.0 {
+					t.Fatalf("[diag4 @ %.2f] button %q intrudes into toast zone: %+v", scale, h.ID, h.Rect)
+				}
+				if h.Rect.X < 0 || h.Rect.X+h.Rect.W > float64(BaseWindowWidth) {
+					t.Fatalf("[diag4 @ %.2f] button %q out of width bounds: %+v", scale, h.ID, h.Rect)
+				}
+				wantIDs[h.ID] = h.Rect
+			}
+		}
+		for _, id := range []string{"diag-run", "diag-fix", "diag-copy", "diag-save"} {
+			if _, ok := wantIDs[id]; !ok {
+				t.Fatalf("[diag4 @ %.2f] missing bottom button hit %q", scale, id)
+			}
+		}
+		ids := []string{"diag-run", "diag-fix", "diag-copy", "diag-save"}
+		for i := 0; i < len(ids); i++ {
+			for j := i + 1; j < len(ids); j++ {
+				if rectsOverlap(wantIDs[ids[i]], wantIDs[ids[j]]) {
+					t.Fatalf("[diag4 @ %.2f] overlapping bottom buttons %q vs %q", scale, ids[i], ids[j])
+				}
+			}
+		}
+	}
+
+	// Verify busyDiag and busyAutoFix states reflect in button labels.
+	ctrl.mu.Lock()
+	ctrl.busyDiag = true
+	ctrl.busyAutoFix = false
+	ctrl.mu.Unlock()
+	busyItems := ctrl.RenderLogicalFrame(NewCanvas(BaseWindowWidth, BaseWindowHeight), 1.0)
+	if !hasTextContaining(busyItems, "Проверка…") {
+		t.Fatal("expected 'Проверка…' when busyDiag=true")
+	}
+
+	ctrl.mu.Lock()
+	ctrl.busyAutoFix = true
+	ctrl.mu.Unlock()
+	fixItems := ctrl.RenderLogicalFrame(NewCanvas(BaseWindowWidth, BaseWindowHeight), 1.0)
+	if !hasTextContaining(fixItems, "Починка…") {
+		t.Fatal("expected 'Починка…' when busyAutoFix=true")
+	}
+
+	ctrl.mu.Lock()
+	ctrl.busyDiag = false
+	ctrl.busyAutoFix = false
+	ctrl.mu.Unlock()
+
+	// Verify clicking diag-copy calls BuildBotPassportCard and copies to clipboard with expected toast.
+	ctrl.CopyBotPassportCard()
+	ctrl.WaitBackground()
+	hooks.mu.Lock()
+	copied := hooks.copied
+	hooks.mu.Unlock()
+	if strings.TrimSpace(copied) == "" {
+		t.Fatal("expected non-empty bot passport card copied to clipboard")
+	}
+	if len(copied) > 1200 {
+		t.Fatalf("expected bot passport card <=1200B, got %d", len(copied))
+	}
+	if strings.Contains(copied, "Schema: PT2") {
+		t.Fatalf("bot passport card must not include Schema: PT2, got %q", copied)
+	}
+	ctrl.mu.Lock()
+	gotToast := ctrl.toast
+	ctrl.mu.Unlock()
+	if gotToast != "Карточка для бота скопирована" {
+		t.Fatalf("expected toast %q, got %q", "Карточка для бота скопирована", gotToast)
+	}
+
+	// Verify stale CAUSE_IDLE report auto-invalidates on connection transition, while non-IDLE persists.
+	ctrl.mu.Lock()
+	ctrl.status.State = "disconnected"
+	ctrl.diagReport = &diag.CausalReport{RootCauseID: "CAUSE_IDLE"}
+	ctrl.applyStatusLocked(engine.StatusDTO{State: "connected"})
+	afterIdleConnect := ctrl.diagReport
+	ctrl.mu.Unlock()
+	if afterIdleConnect != nil {
+		t.Fatal("expected stale CAUSE_IDLE report invalidated on disconnected -> connected")
+	}
+
+	ctrl.mu.Lock()
+	ctrl.diagReport = &diag.CausalReport{RootCauseID: "CAUSE_AI_GEOBLOCK_403"}
+	ctrl.applyStatusLocked(engine.StatusDTO{State: "disconnected"})
+	afterNonIdle := ctrl.diagReport
+	ctrl.mu.Unlock()
+	if afterNonIdle == nil || afterNonIdle.RootCauseID != "CAUSE_AI_GEOBLOCK_403" {
+		t.Fatal("expected non-CAUSE_IDLE report preserved on connection transition")
 	}
 }

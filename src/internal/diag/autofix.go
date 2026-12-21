@@ -41,6 +41,27 @@ type AutoFixOps interface {
 	RunCheck(ctx context.Context, symptom string) CausalReport
 }
 
+// Optional sub-interfaces keep AutoFixOps backward-compatible with existing test fakes.
+type AutoFixDNSFlusher interface {
+	FlushOSDNS() error
+}
+
+type AutoFixTUNRefresher interface {
+	RefreshTUNPhysicalInterface() error
+}
+
+type AutoFixManifestRefresher interface {
+	RefreshManifestPTM3(ctx context.Context) error
+}
+
+type AutoFixLiveOverrideClearer interface {
+	ClearLiveOverrides(clearProfile, clearRegion bool)
+}
+
+type AutoFixQuickVerifier interface {
+	RunQuickVerify(ctx context.Context, symptom string) CausalReport
+}
+
 func hasRootCause(rep CausalReport, id string) bool {
 	if rep.RootCauseID == id {
 		return true
@@ -176,24 +197,51 @@ func RunAutoFixPlaybook(ctx context.Context, symptom string, ops AutoFixOps, onS
 
 	// Step 1: Deterministic OS/hygiene repairs (never rolled back once fixed).
 	t0 := time.Now()
+	curMode := origMode
+	var step1Errs []string
 	if strings.EqualFold(origMode, "tun") && strings.TrimSpace(extDesync) != "" {
-		_ = ops.SwitchToPACAndSave()
+		if err := ops.SwitchToPACAndSave(); err != nil {
+			step1Errs = append(step1Errs, "TUN->PAC: "+err.Error())
+		} else {
+			curMode = "pac"
+		}
 	}
-	if !origApplySys {
-		_ = ops.EnableApplySystemProxy()
+	// Only enable WinINet system proxy when NOT in TUN mode (evaluated AFTER TUN->PAC fallback).
+	if !origApplySys && !strings.EqualFold(curMode, "tun") {
+		if err := ops.EnableApplySystemProxy(); err != nil {
+			step1Errs = append(step1Errs, "ApplySystemProxy: "+err.Error())
+		}
+	}
+	if strings.EqualFold(curMode, "tun") {
+		if tr, ok := ops.(AutoFixTUNRefresher); ok {
+			if err := tr.RefreshTUNPhysicalInterface(); err != nil {
+				step1Errs = append(step1Errs, "TUN NIC: "+err.Error())
+			}
+		}
+	}
+	if df, ok := ops.(AutoFixDNSFlusher); ok {
+		_ = df.FlushOSDNS()
 	}
 	if !origRunning {
 		if err := ops.StartEngine(ctx); err != nil {
-			emit(FixStepResult{ID: "hygiene", Title: "Запуск обхода и Smart PAC", Status: "fail", Detail: err.Error(), DurationMs: time.Since(t0).Milliseconds()})
+			step1Errs = append(step1Errs, err.Error())
+			emit(FixStepResult{ID: "hygiene", Title: "Запуск обхода и Smart PAC", Status: "fail", Detail: strings.Join(step1Errs, "; "), DurationMs: time.Since(t0).Milliseconds()})
+		} else if len(step1Errs) > 0 {
+			emit(FixStepResult{ID: "hygiene", Title: "Запуск обхода и Smart PAC", Status: "fail", Detail: strings.Join(step1Errs, "; "), DurationMs: time.Since(t0).Milliseconds()})
 		} else {
 			emit(FixStepResult{ID: "hygiene", Title: "Запуск обхода и Smart PAC", Status: "ok", Detail: "Локальный прокси и PAC запущены", DurationMs: time.Since(t0).Milliseconds()})
 		}
 	} else {
 		if origPort != 17890 {
-			_ = ops.ReclaimPrimaryPortIfFree(ctx)
+			if err := ops.ReclaimPrimaryPortIfFree(ctx); err != nil {
+				step1Errs = append(step1Errs, "Port 17890: "+err.Error())
+			}
 		}
 		if err := ops.ForceReapplySystemProxy(); err != nil {
-			emit(FixStepResult{ID: "hygiene", Title: "Проверка реестра PAC и AG_LS_PROXY", Status: "fail", Detail: err.Error(), DurationMs: time.Since(t0).Milliseconds()})
+			step1Errs = append(step1Errs, err.Error())
+			emit(FixStepResult{ID: "hygiene", Title: "Проверка реестра PAC и AG_LS_PROXY", Status: "fail", Detail: strings.Join(step1Errs, "; "), DurationMs: time.Since(t0).Milliseconds()})
+		} else if len(step1Errs) > 0 {
+			emit(FixStepResult{ID: "hygiene", Title: "Проверка реестра PAC и AG_LS_PROXY", Status: "fail", Detail: strings.Join(step1Errs, "; "), DurationMs: time.Since(t0).Milliseconds()})
 		} else {
 			emit(FixStepResult{ID: "hygiene", Title: "Проверка реестра PAC и AG_LS_PROXY", Status: "ok", Detail: "Реестр Windows и AG_LS_PROXY обновлены", DurationMs: time.Since(t0).Milliseconds()})
 		}
@@ -206,6 +254,23 @@ func RunAutoFixPlaybook(ctx context.Context, symptom string, ops AutoFixOps, onS
 		outcome.FinalReport = rep
 		return outcome
 	}
+	// Fast-exit on hard external blockers (CAUSE_AV_SSL_MITM ONLY when critical, never when warn + healthy).
+	if hasCriticalCause(rep, "CAUSE_AV_SSL_MITM") || hasRootCause(rep, "CAUSE_CLOCK_SKEW") || hasRootCause(rep, "CAUSE_CAPTIVE_PORTAL") {
+		outcome.Fixed = false
+		outcome.FinalReport = rep
+		return outcome
+	}
+	// If cert pin mismatch, try refreshing PTM3 manifest if supported.
+	if hasRootCause(rep, "CAUSE_CERT_PIN_MISMATCH") {
+		if mr, ok := ops.(AutoFixManifestRefresher); ok {
+			tm := time.Now()
+			if err := mr.RefreshManifestPTM3(ctx); err != nil {
+				emit(FixStepResult{ID: "refresh_manifest", Title: "Обновление манифеста серверов", Status: "fail", Detail: err.Error(), DurationMs: time.Since(tm).Milliseconds()})
+			} else {
+				emit(FixStepResult{ID: "refresh_manifest", Title: "Обновление манифеста серверов", Status: "ok", Detail: "Манифест PTM3 обновлён", DurationMs: time.Since(tm).Milliseconds()})
+			}
+		}
+	}
 	// If all probed tunnel services are healthy and only manual/IDE-relaunch warnings remain
 	// (e.g. CAUSE_IDE_LAUNCHED_BEFORE_TUNNEL on "antigravity"/"full"), do not churn profiles/regions.
 	if len(rep.Services) > 0 && allServicesOK(rep.Services) && hasOnlyAdvisoryWarnings(rep) {
@@ -214,17 +279,18 @@ func RunAutoFixPlaybook(ctx context.Context, symptom string, ops AutoFixOps, onS
 		return outcome
 	}
 
-	// Step 1b: If the pinned StickyRegion is absent from the active manifest's available regions,
-	// reset it to "auto" before transport trials so reconnect/profile probes are not blocked by
-	// ErrRegionUnavailable ("region XX unavailable").
-	if staleReg := strings.ToUpper(strings.TrimSpace(origRegion)); staleReg != "" && staleReg != "AUTO" && len(availRegions) > 0 && !containsRegionCode(availRegions, staleReg) {
+	// Step 1b: If the pinned StickyRegion is absent from the active manifest's available regions
+	// or blocked by FailClosedRegion, reset it to "auto" before transport trials.
+	staleReg := strings.ToUpper(strings.TrimSpace(origRegion))
+	needRegionReset := staleReg != "" && staleReg != "AUTO" && ((len(availRegions) > 0 && !containsRegionCode(availRegions, staleReg)) || hasRootCause(rep, "CAUSE_FAIL_CLOSED_REGION"))
+	if needRegionReset {
 		tr := time.Now()
 		title := fmt.Sprintf("Сброс недоступного региона (%s → Авто)", staleReg)
 		if err := ops.TrySwitchRegion(ctx, "auto", false, true); err != nil {
 			emit(FixStepResult{ID: "reset_stale_region", Title: title, Status: "fail", Detail: err.Error(), DurationMs: time.Since(tr).Milliseconds()})
 		} else {
 			origRegion = "auto"
-			emit(FixStepResult{ID: "reset_stale_region", Title: title, Status: "ok", Detail: "Регион отсутствует в манифесте; переключено на Авто", DurationMs: time.Since(tr).Milliseconds()})
+			emit(FixStepResult{ID: "reset_stale_region", Title: title, Status: "ok", Detail: "Регион недоступен; переключено на Авто", DurationMs: time.Since(tr).Milliseconds()})
 			rep = ops.RunCheck(ctx, sym)
 			updateMatrix(rep)
 			if reportHealthyForSymptom(rep, sym) {
@@ -277,8 +343,9 @@ func RunAutoFixPlaybook(ctx context.Context, symptom string, ops AutoFixOps, onS
 		// Step 2: Resuscitate session & purge stale negative caches for current network.
 		if !has403 {
 			t1 := time.Now()
-			if err := ops.ReconnectSession(ctx); err != nil {
-				emit(FixStepResult{ID: "reconnect", Title: "Сброс кэшей и реконнект PWP-5", Status: "fail", Detail: err.Error(), DurationMs: time.Since(t1).Milliseconds()})
+			reconnErr := ops.ReconnectSession(ctx)
+			if reconnErr != nil {
+				emit(FixStepResult{ID: "reconnect", Title: "Сброс кэшей и реконнект PWP-5", Status: "fail", Detail: reconnErr.Error(), DurationMs: time.Since(t1).Milliseconds()})
 			} else {
 				curTrialProfile = origProfile
 				emit(FixStepResult{ID: "reconnect", Title: "Сброс кэшей и реконнект PWP-5", Status: "ok", Detail: "Кэш очищен, сессия обновлена", DurationMs: time.Since(t1).Milliseconds()})
@@ -286,7 +353,7 @@ func RunAutoFixPlaybook(ctx context.Context, symptom string, ops AutoFixOps, onS
 			rep = ops.RunCheck(ctx, sym)
 			updateMatrix(rep)
 			if reportHealthyForSymptom(rep, sym) {
-				if switchedProfile {
+				if switchedProfile && reconnErr == nil {
 					ops.CommitProfileAndRegion(origProfile, origRegion)
 				}
 				outcome.Fixed = true
@@ -399,23 +466,52 @@ func RunAutoFixPlaybook(ctx context.Context, symptom string, ops AutoFixOps, onS
 	// Step 5: Safe Rollback of ephemeral profile/region trials (only when an ephemeral switch actually occurred).
 	if triedEphemeral {
 		rbStart := time.Now()
+		var rbErrs []string
 		if switchedProfile {
 			rbProfCtx, rbProfCancel := context.WithTimeout(context.Background(), 4*time.Second)
-			_ = ops.TrySwitchProfile(rbProfCtx, origProfile, true)
+			if err := ops.TrySwitchProfile(rbProfCtx, origProfile, true); err != nil {
+				rbErrs = append(rbErrs, "profile: "+err.Error())
+			}
 			rbProfCancel()
 		}
 		if switchedRegion {
 			rbRegCtx, rbRegCancel := context.WithTimeout(context.Background(), 4*time.Second)
-			_ = ops.TrySwitchRegion(rbRegCtx, origRegion, false, true)
+			if err := ops.TrySwitchRegion(rbRegCtx, origRegion, false, true); err != nil {
+				rbErrs = append(rbErrs, "region: "+err.Error())
+			}
 			rbRegCancel()
 		}
-		outcome.RolledBack = true
-		emit(FixStepResult{ID: "rollback", Title: "Безопасный откат пробных изменений", Status: "ok", Detail: fmt.Sprintf("Восстановлен профиль %s / регион %s", nonEmptyStr(origProfile, "auto"), nonEmptyStr(origRegion, "auto")), DurationMs: time.Since(rbStart).Milliseconds()})
-		rep = ops.RunCheck(ctx, sym)
+		if len(rbErrs) > 0 {
+			if cl, ok := ops.(AutoFixLiveOverrideClearer); ok {
+				cl.ClearLiveOverrides(true, true)
+			}
+			outcome.RolledBack = false
+			emit(FixStepResult{ID: "rollback", Title: "Безопасный откат пробных изменений", Status: "fail", Detail: strings.Join(rbErrs, "; "), DurationMs: time.Since(rbStart).Milliseconds()})
+		} else {
+			outcome.RolledBack = true
+			emit(FixStepResult{ID: "rollback", Title: "Безопасный откат пробных изменений", Status: "ok", Detail: fmt.Sprintf("Восстановлен профиль %s / регион %s", nonEmptyStr(origProfile, "auto"), nonEmptyStr(origRegion, "auto")), DurationMs: time.Since(rbStart).Milliseconds()})
+		}
+		if qv, ok := ops.(AutoFixQuickVerifier); ok {
+			rep = qv.RunQuickVerify(ctx, sym)
+		} else {
+			rep = ops.RunCheck(ctx, sym)
+		}
 	}
 	outcome.FinalReport = rep
 	outcome.Fixed = reportHealthyForSymptom(rep, sym)
 	return outcome
+}
+
+func hasCriticalCause(rep CausalReport, id string) bool {
+	if rep.RootCauseID == id && rep.Severity == "critical" {
+		return true
+	}
+	for _, rc := range rep.RootCauses {
+		if rc.ID == id && rc.Severity == "critical" {
+			return true
+		}
+	}
+	return false
 }
 
 func containsRegionCode(avail []string, code string) bool {

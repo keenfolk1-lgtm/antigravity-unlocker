@@ -362,6 +362,7 @@ type NodeConfig struct {
 	PWP4Path       string   `json:"pwp4_path,omitempty"`
 	PWP5           bool     `json:"pwp5,omitempty"`
 	Hydra16        string   `json:"hydra16,omitempty"`
+	Pub            string   `json:"pub,omitempty"`
 	Secret         string   `json:"secret"`
 	UUID           string   `json:"uuid,omitempty"`
 	TLS            bool     `json:"-"`
@@ -387,6 +388,7 @@ type nodeConfigWire struct {
 	PWP4Path    string   `json:"pwp4_path,omitempty"`
 	PWP5        bool     `json:"pwp5,omitempty"`
 	Hydra16     string   `json:"hydra16,omitempty"`
+	Pub         string   `json:"pub,omitempty"`
 	Secret      string   `json:"secret"`
 	UUID        string   `json:"uuid,omitempty"`
 	TLS         *bool    `json:"tls"`
@@ -421,6 +423,7 @@ func (n *NodeConfig) UnmarshalJSON(data []byte) error {
 	n.PWP4Path = w.PWP4Path
 	n.PWP5 = w.PWP5
 	n.Hydra16 = w.Hydra16
+	n.Pub = w.Pub
 	n.Secret = w.Secret
 	n.UUID = w.UUID
 	n.TLS = boolPtrDefault(w.TLS, true)
@@ -449,6 +452,7 @@ func (n NodeConfig) MarshalJSON() ([]byte, error) {
 		PWP4Path:    n.PWP4Path,
 		PWP5:        n.PWP5,
 		Hydra16:     n.Hydra16,
+		Pub:         n.Pub,
 		Secret:      n.Secret,
 		UUID:        n.UUID,
 		TLS:         &tls,
@@ -2304,8 +2308,20 @@ func IsPrivateOrReservedIP(ip net.IP) bool {
 		return true
 	}
 	if v4 := ip.To4(); v4 != nil {
+		// 0.0.0.0/8 ("this host on this network")
+		if v4[0] == 0 {
+			return true
+		}
 		// 100.64.0.0/10 (CGNAT / carrier sinkhole range)
 		if v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
+			return true
+		}
+		// 198.18.0.0/15 (RFC 2544 benchmarking / FakeIP TUN range)
+		if v4[0] == 198 && (v4[1] == 18 || v4[1] == 19) {
+			return true
+		}
+		// 240.0.0.0/4 (reserved for future use / broadcast)
+		if v4[0] >= 240 {
 			return true
 		}
 	}

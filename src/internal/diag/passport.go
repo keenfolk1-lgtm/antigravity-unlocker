@@ -12,7 +12,10 @@ import (
 	"pixeltunnel-v4/internal/core"
 )
 
-const maxSupportPassportBytes = 24 * 1024
+const (
+	maxSupportPassportBytes = 24 * 1024
+	maxBotPassportBytes     = 1200
+)
 
 // PassportEnv carries non-secret runtime environment context for Support Passport (.txt).
 type PassportEnv struct {
@@ -37,31 +40,42 @@ type PassportEnv struct {
 }
 
 var (
-	reUUID         = regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
-	reLongHex      = regexp.MustCompile(`(?i)\b[0-9a-f]{32,}\b`)
-	rePixelKey     = regexp.MustCompile(`(?i)\bPX-[A-Za-z0-9_-]{8,}\b`)
-	reXPixelToken  = regexp.MustCompile(`(?i)\bX-Pixel-Token\s*[:=]\s*[^\s"'<>]+`)
-	reAuthBasic    = regexp.MustCompile(`(?i)\bAuthorization\s*:\s*Basic\s+[^\s"'<>]+`)
-	reBasicCred    = regexp.MustCompile(`(?i)\bBasic\s+[A-Za-z0-9+/]{12,}={0,2}`)
-	reBearerToken  = regexp.MustCompile(`(?i)\bBearer\s+[^\s"'<>]+`)
-	reURLUserInfo  = regexp.MustCompile(`(?i)(https?://)[^\s/@"'<>]+@`)
-	reURLQuery     = regexp.MustCompile(`(?i)(https?://[^\s?#"'<>]+)\?[^\s#"'<>]*`)
-	reEmail        = regexp.MustCompile(`\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b`)
-	reWinUserPath  = regexp.MustCompile(`(?i)[A-Z]:\\Users\\[^\\/:*?"<>|\r\n]+`)
-	reUnixHomePath = regexp.MustCompile(`/home/[^/\s]+|/Users/[^/\s]+`)
-	reIPv4Octets   = regexp.MustCompile(`\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b`)
+	reUUID            = regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
+	reLongHex         = regexp.MustCompile(`(?i)\b[0-9a-f]{32,}\b`)
+	rePixelKey        = regexp.MustCompile(`(?i)\bPX-[A-Za-z0-9_-]{8,}\b`)
+	reXPixelHeader    = regexp.MustCompile(`(?i)\bX-Pixel-[A-Za-z0-9-]+\s*[:=]\s*[^\s"'<>]+`)
+	reCookieHeader    = regexp.MustCompile(`(?i)\bCookie\s*:\s*[^\r\n]+`)
+	rePEMBlock        = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]+-----.*?-----END [A-Z0-9 ]+-----`)
+	reJWT             = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
+	reAPIKey          = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|ghp_[A-Za-z0-9]{20,})\b`)
+	reAuthBasic       = regexp.MustCompile(`(?i)\bAuthorization\s*:\s*Basic\s+[^\s"'<>]+`)
+	reBasicCred       = regexp.MustCompile(`(?i)\bBasic\s+[A-Za-z0-9+/]{12,}={0,2}`)
+	reBearerToken     = regexp.MustCompile(`(?i)\bBearer\s+[^\s"'<>]+`)
+	reURLUserInfo     = regexp.MustCompile(`(?i)((?:https?|socks[45]a?|ftp)://)[^\s/@"'<>]+@`)
+	reWinINetUserInfo = regexp.MustCompile(`(?i)((?:http|https|socks)=)[^\s/@;"'<>]+@`)
+	reURLQuery        = regexp.MustCompile(`(?i)(https?://[^\s?#"'<>]+)\?[^\s#"'<>]*`)
+	reEmail           = regexp.MustCompile(`\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b`)
+	reWinUserPath     = regexp.MustCompile(`(?i)[A-Z]:[\\/]+Users[\\/]+[^\\/:*?"<>|\r\n]+`)
+	reUnixHomePath    = regexp.MustCompile(`(?i)(?:/home/|/Users/)[^/\s]+`)
+	reIPv4Octets      = regexp.MustCompile(`\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b`)
+	reIPv6Candidate   = regexp.MustCompile(`(?i)\b(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{0,4}\b|::[0-9a-f:]+`)
 )
 
-// SanitizePassportText scrubs usernames, Bearer/Basic auth, Pixel keys/tokens, URL credentials/queries, emails, UUIDs, long hex secrets, and bare public IPv4s.
+// SanitizePassportText scrubs usernames, Bearer/Basic auth, Pixel keys/tokens, JWT/API keys, PEM blocks, Cookie headers, URL/SOCKS credentials/queries, emails, UUIDs, long hex secrets, and bare public IPv4/IPv6 addresses.
 func SanitizePassportText(in string) string {
-	out := reWinUserPath.ReplaceAllString(in, `%USERPROFILE%`)
+	out := rePEMBlock.ReplaceAllString(in, `<PEM-REDACTED>`)
+	out = reWinUserPath.ReplaceAllString(out, `%USERPROFILE%`)
 	out = reUnixHomePath.ReplaceAllString(out, `$HOME`)
 	out = reAuthBasic.ReplaceAllString(out, `Authorization: Basic <CRED-REDACTED>`)
 	out = reBasicCred.ReplaceAllString(out, `Basic <CRED-REDACTED>`)
-	out = reXPixelToken.ReplaceAllString(out, `X-Pixel-Token: <TOKEN-REDACTED>`)
+	out = reCookieHeader.ReplaceAllString(out, `Cookie: <COOKIE-REDACTED>`)
+	out = reXPixelHeader.ReplaceAllString(out, `X-Pixel-Header: <TOKEN-REDACTED>`)
+	out = reJWT.ReplaceAllString(out, `<JWT-REDACTED>`)
+	out = reAPIKey.ReplaceAllString(out, `<APIKEY-REDACTED>`)
 	out = rePixelKey.ReplaceAllString(out, `<PX-KEY-REDACTED>`)
 	out = reBearerToken.ReplaceAllString(out, `Bearer <TOKEN-REDACTED>`)
 	out = reURLUserInfo.ReplaceAllString(out, `${1}<USER-REDACTED>@`)
+	out = reWinINetUserInfo.ReplaceAllString(out, `${1}<USER-REDACTED>@`)
 	out = reURLQuery.ReplaceAllString(out, `${1}?<QUERY-REDACTED>`)
 	out = reEmail.ReplaceAllString(out, `<EMAIL-REDACTED>`)
 	out = reUUID.ReplaceAllString(out, `<UUID-REDACTED>`)
@@ -77,6 +91,16 @@ func SanitizePassportText(in string) string {
 		}
 		return `<IP-REDACTED>`
 	})
+	out = reIPv6Candidate.ReplaceAllStringFunc(out, func(match string) string {
+		ip := net.ParseIP(match)
+		if ip == nil || ip.To4() != nil {
+			return match
+		}
+		if ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsPrivate() {
+			return match
+		}
+		return `<IPV6-REDACTED>`
+	})
 	return out
 }
 
@@ -89,13 +113,26 @@ func MaskPublicIPv4(ip string) string {
 	return reIPv4Octets.ReplaceAllString(s, `$1.$2.*.*`)
 }
 
-// BuildSupportPassport produces a compact (<=24KB), zero-secrets, zero-browsing-history .txt passport
-// for escalation ONLY after diagnostics / closed-loop AutoFix.
-func BuildSupportPassport(rep CausalReport, fix *AutoFixOutcome, env PassportEnv) string {
+// BuildBotPassportCard produces a compact (<=1.2KB), secret-free, zero-history summary card
+// suitable for pasting directly into the Telegram helper bot (no "Schema: PT2" header).
+func BuildBotPassportCard(rep CausalReport, fix *AutoFixOutcome, env PassportEnv) string {
 	var b strings.Builder
-	appVer := nonEmptyStr(env.AppVersion, "v4.2")
-	b.WriteString(fmt.Sprintf("=== PIXELTUNNEL %s SUPPORT PASSPORT (ZERO-SECRETS / ZERO-HISTORY) ===\n", appVer))
-	b.WriteString(fmt.Sprintf("Time: %s | OS: %s/%s | Symptom: %s\n", rep.GeneratedAt, runtime.GOOS, runtime.GOARCH, nonEmptyStr(rep.Symptom, "full")))
+	writePassportCore(&b, rep, fix, env, true)
+	sanitized := SanitizePassportText(b.String())
+	if len(sanitized) <= maxBotPassportBytes {
+		return sanitized
+	}
+	return truncatePassportUTF8(sanitized, maxBotPassportBytes)
+}
+
+func writePassportCore(b *strings.Builder, rep CausalReport, fix *AutoFixOutcome, env PassportEnv, compact bool) {
+	appVer := nonEmptyStr(env.AppVersion, core.AppVersion)
+	if compact {
+		b.WriteString(fmt.Sprintf("PixelTunnel %s | %s/%s | Symptom: %s\n", appVer, runtime.GOOS, runtime.GOARCH, nonEmptyStr(rep.Symptom, "full")))
+	} else {
+		b.WriteString(fmt.Sprintf("=== PIXELTUNNEL %s SUPPORT PASSPORT (ZERO-SECRETS / ZERO-HISTORY) ===\n", appVer))
+		b.WriteString(fmt.Sprintf("Time: %s | OS: %s/%s | Symptom: %s\n", rep.GeneratedAt, runtime.GOOS, runtime.GOARCH, nonEmptyStr(rep.Symptom, "full")))
+	}
 	b.WriteString(fmt.Sprintf("Mode: %s | Profile: %s (%s) | StickyRegion: %s | ActiveRegion: %s\n",
 		nonEmptyStr(env.Mode, rep.SystemInfo["mode"]),
 		nonEmptyStr(env.Profile, "auto"),
@@ -103,15 +140,20 @@ func BuildSupportPassport(rep CausalReport, fix *AutoFixOutcome, env PassportEnv
 		nonEmptyStr(env.StickyRegion, "auto"),
 		nonEmptyStr(env.ActiveRegion, "auto"),
 	))
-	b.WriteString(fmt.Sprintf("Manifest: PTM3 v%d | UptimeSec: %d | Elevated: %s | ClockOffsetSec: %s\n",
-		env.ManifestVersion, env.UptimeSec, rep.SystemInfo["is_elevated"], rep.SystemInfo["clock_skew_sec"]))
-	b.WriteString(fmt.Sprintf("Ports: %s | Desync: %s | Port17890Owner: %s\n",
-		rep.SystemInfo["ports"], rep.SystemInfo["external_desync"], nonEmptyStr(rep.SystemInfo["port_17890_owner"], "none")))
-	b.WriteString(fmt.Sprintf("RegistryPAC: %s | AG_LS_PROXY: %s | ManualProxy: %s\n",
-		rep.SystemInfo["pac_registry"], rep.SystemInfo["ag_ls_proxy"], nonEmptyStr(rep.SystemInfo["manual_proxy"], "none")))
-	b.WriteString(fmt.Sprintf("Clamped16KB: %s | DPIStrategy: %s | IPv6Leak: %s | IDELeakedSockets: %s | IneligibleTiers: %s\n",
-		rep.SystemInfo["clamped_16kb"], nonEmptyStr(env.DiagSnap.Carrier, "none"),
-		rep.SystemInfo["ipv6_leak"], nonEmptyStr(rep.SystemInfo["ide_leaked_sockets"], "0"), rep.SystemInfo["ineligible_tiers"]))
+	if !compact {
+		b.WriteString(fmt.Sprintf("Manifest: PTM3 v%d | UptimeSec: %d | Elevated: %s | ClockOffsetSec: %s\n",
+			env.ManifestVersion, env.UptimeSec, rep.SystemInfo["is_elevated"], rep.SystemInfo["clock_skew_sec"]))
+		b.WriteString(fmt.Sprintf("Ports: %s | Desync: %s | Port17890Owner: %s\n",
+			rep.SystemInfo["ports"], rep.SystemInfo["external_desync"], nonEmptyStr(rep.SystemInfo["port_17890_owner"], "none")))
+		b.WriteString(fmt.Sprintf("RegistryPAC: %s | AG_LS_PROXY: %s | ManualProxy: %s\n",
+			rep.SystemInfo["pac_registry"], rep.SystemInfo["ag_ls_proxy"], nonEmptyStr(rep.SystemInfo["manual_proxy"], "none")))
+		b.WriteString(fmt.Sprintf("Clamped16KB: %s | DPIStrategy: %s | IPv6Leak: %s | IDELeakedSockets: %s | IneligibleTiers: %s\n",
+			rep.SystemInfo["clamped_16kb"], nonEmptyStr(env.DiagSnap.Carrier, "none"),
+			rep.SystemInfo["ipv6_leak"], nonEmptyStr(rep.SystemInfo["ide_leaked_sockets"], "0"), rep.SystemInfo["ineligible_tiers"]))
+		if cpa := strings.TrimSpace(rep.SystemInfo["conflicting_proxy_apps"]); cpa != "" {
+			b.WriteString(fmt.Sprintf("ConflictingProxyApps: %s\n", cpa))
+		}
+	}
 
 	tunScope := strings.TrimSpace(rep.SystemInfo["tun_scope"])
 	if tunScope == "" {
@@ -122,53 +164,78 @@ func BuildSupportPassport(rep CausalReport, fix *AutoFixOutcome, env PassportEnv
 			tunScope = "smart"
 		}
 	}
+	tunExtra := ""
+	if wfpVal := strings.TrimSpace(rep.SystemInfo["tun_wfp_active"]); wfpVal != "" {
+		tunExtra += " | wfp_smhnr=" + wfpVal
+	}
+	if v6Val := strings.TrimSpace(rep.SystemInfo["tun_ipv6_sinkhole"]); v6Val != "" {
+		tunExtra += " | v6_sinkhole=" + v6Val
+	}
 	if rawIP, ok := rep.SystemInfo["tun_direct_ip"]; ok && rawIP != "" {
 		if tunScope != "" {
-			b.WriteString(fmt.Sprintf("TUN: active=%s | up=%s | direct_ip=%s | last_err=%s | scope=%s\n",
+			b.WriteString(fmt.Sprintf("TUN: active=%s | up=%s | direct_ip=%s | last_err=%s | scope=%s%s\n",
 				rep.SystemInfo["tun_active"], nonEmptyStr(rep.SystemInfo["tun_adapter_up"], "n/a"),
-				MaskPublicIPv4(rawIP), nonEmptyStr(rep.SystemInfo["tun_last_error"], "none"), tunScope))
+				MaskPublicIPv4(rawIP), nonEmptyStr(rep.SystemInfo["tun_last_error"], "none"), tunScope, tunExtra))
 		} else {
-			b.WriteString(fmt.Sprintf("TUN: active=%s | up=%s | direct_ip=%s | last_err=%s\n",
+			b.WriteString(fmt.Sprintf("TUN: active=%s | up=%s | direct_ip=%s | last_err=%s%s\n",
 				rep.SystemInfo["tun_active"], nonEmptyStr(rep.SystemInfo["tun_adapter_up"], "n/a"),
-				MaskPublicIPv4(rawIP), nonEmptyStr(rep.SystemInfo["tun_last_error"], "none")))
+				MaskPublicIPv4(rawIP), nonEmptyStr(rep.SystemInfo["tun_last_error"], "none"), tunExtra))
 		}
 	} else if tunScope != "" || rep.SystemInfo["tun_last_error"] != "" {
-		b.WriteString(fmt.Sprintf("TUN: active=%s | up=%s | direct_ip=%s | last_err=%s | scope=%s\n",
+		b.WriteString(fmt.Sprintf("TUN: active=%s | up=%s | direct_ip=%s | last_err=%s | scope=%s%s\n",
 			nonEmptyStr(rep.SystemInfo["tun_active"], "false"), nonEmptyStr(rep.SystemInfo["tun_adapter_up"], "n/a"),
-			"n/a", nonEmptyStr(rep.SystemInfo["tun_last_error"], "none"), nonEmptyStr(tunScope, "smart")))
+			"n/a", nonEmptyStr(rep.SystemInfo["tun_last_error"], "none"), nonEmptyStr(tunScope, "smart"), tunExtra))
 	}
-	if av := rep.SystemInfo["av_mitm"]; av != "" {
-		b.WriteString(fmt.Sprintf("AV_SSL_MITM: %s\n", av))
-	}
-	if h := rep.SystemInfo["hosts_anomalies"]; h != "" {
-		b.WriteString(fmt.Sprintf("HostsAnomalies: %s\n", h))
-	}
-	if gc := strings.TrimSpace(rep.SystemInfo["google_geo_country"]); gc != "" {
-		b.WriteString(fmt.Sprintf("GoogleTermsGeo: %s\n", gc))
-	}
-	if gb := strings.TrimSpace(rep.SystemInfo["google_geo_bypass"]); gb != "" {
-		b.WriteString(fmt.Sprintf("GoogleTermsBypass: %s\n", gb))
-	}
-	if ge := strings.TrimSpace(rep.SystemInfo["google_geo_err"]); ge != "" {
-		b.WriteString(fmt.Sprintf("GoogleTermsErr: %s\n", ge))
-	}
-	if rep.SystemInfo["google_geo_tun_unverified"] == "true" {
-		b.WriteString("GoogleTermsTUNUnverified: true\n")
+
+	if !compact {
+		if av := rep.SystemInfo["av_mitm"]; av != "" {
+			b.WriteString(fmt.Sprintf("AV_SSL_MITM: %s\n", av))
+		}
+		if h := rep.SystemInfo["hosts_anomalies"]; h != "" {
+			b.WriteString(fmt.Sprintf("HostsAnomalies: %s\n", h))
+		}
+		if gc := strings.TrimSpace(rep.SystemInfo["google_geo_country"]); gc != "" {
+			b.WriteString(fmt.Sprintf("GoogleTermsGeo: %s\n", gc))
+		}
+		if gb := strings.TrimSpace(rep.SystemInfo["google_geo_bypass"]); gb != "" {
+			b.WriteString(fmt.Sprintf("GoogleTermsBypass: %s\n", gb))
+		}
+		if ge := strings.TrimSpace(rep.SystemInfo["google_geo_err"]); ge != "" {
+			b.WriteString(fmt.Sprintf("GoogleTermsErr: %s\n", ge))
+		}
+		if rep.SystemInfo["google_geo_tun_unverified"] == "true" {
+			b.WriteString("GoogleTermsTUNUnverified: true\n")
+		}
 	}
 
 	b.WriteString(fmt.Sprintf("PrimaryCause: %s (%s) — %s\n", rep.RootCauseID, rep.Severity, rep.Headline))
-	if len(rep.RootCauses) > 1 {
+	if !compact && len(rep.RootCauses) > 1 {
 		b.WriteString("AllRootCauses:\n")
 		for _, rc := range rep.RootCauses {
 			b.WriteString(fmt.Sprintf("  - [%s] %s: %s\n", rc.Severity, rc.ID, rc.Headline))
 		}
 	}
 
+	if compact {
+		if env.DiagMatrix.Classification != "" {
+			b.WriteString(fmt.Sprintf("DiagMatrix: %s\n", env.DiagMatrix.Classification))
+		}
+		b.WriteString(fmt.Sprintf("PWP5Diag: carrier=%s node=%s\n",
+			nonEmptyStr(env.DiagSnap.Carrier, "none"), nonEmptyStr(env.DiagSnap.Node, "none")))
+		if fix != nil && len(fix.Steps) > 0 {
+			b.WriteString(fmt.Sprintf("AutoFixTrace (fixed=%v rolledBack=%v):\n", fix.Fixed, fix.RolledBack))
+			for _, st := range fix.Steps {
+				b.WriteString(fmt.Sprintf("  - [%s] %s\n", st.Status, TakeMaxRunes(st.Title, 40)))
+			}
+		}
+		return
+	}
+
 	b.WriteString(fmt.Sprintf("RouteRadarCounts (aggregate only, no history): total=%d direct=%d proxied=%d suspected_blocked=%d\n",
 		env.RadarTotal, env.RadarDirect, env.RadarProxied, env.RadarBlockedCount))
 
 	b.WriteString(fmt.Sprintf("PWP5Diag: carrier=%s node=%s reqs=%d stalls=%d decoy=%d retrans=%d ooo=%d streams=%d+%d txq=%dB unacked_ms=%d last_rx_ms=%d dpi_trace=%v\n",
-		env.DiagSnap.Carrier, env.DiagSnap.Node, env.DiagSnap.HydraReqs, env.DiagSnap.HydraBodyStalls,
+		nonEmptyStr(env.DiagSnap.Carrier, "none"), nonEmptyStr(env.DiagSnap.Node, "none"), env.DiagSnap.HydraReqs, env.DiagSnap.HydraBodyStalls,
 		env.DiagSnap.HydraDecoyHTML, env.DiagSnap.Retransmits, env.DiagSnap.RxOOOLen,
 		env.DiagSnap.AIStreams, env.DiagSnap.BulkStreams, env.DiagSnap.HydraTXQueueBytes,
 		env.DiagSnap.OldestUnackedMs, env.DiagSnap.LastRxAgeMs, env.DiagSnap.DPITrace))
@@ -199,6 +266,13 @@ func BuildSupportPassport(rep CausalReport, fix *AutoFixOutcome, env PassportEnv
 			b.WriteString(fmt.Sprintf("  - [%s] %s: %s (%d ms)\n", st.Status, st.Title, st.Detail, st.DurationMs))
 		}
 	}
+}
+
+// BuildSupportPassport produces a compact (<=24KB), zero-secrets, zero-browsing-history .txt passport
+// for escalation ONLY after diagnostics / closed-loop AutoFix.
+func BuildSupportPassport(rep CausalReport, fix *AutoFixOutcome, env PassportEnv) string {
+	var b strings.Builder
+	writePassportCore(&b, rep, fix, env, false)
 	if len(env.RecentXRayEvents) > 0 {
 		b.WriteString("RecentXRayEvents:\n")
 		start := 0

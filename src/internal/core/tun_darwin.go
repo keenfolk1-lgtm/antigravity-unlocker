@@ -120,6 +120,9 @@ func (c *TUNController) detectPhysicalNIC() error {
 // PhysicalDialControl pins direct outbound sockets to the physical NIC via IP_BOUND_IF.
 func (c *TUNController) PhysicalDialControl() func(network, address string, raw syscall.RawConn) error {
 	return func(network, _ string, raw syscall.RawConn) error {
+		if !c.active.Load() {
+			return nil
+		}
 		c.physMu.RLock()
 		idx := c.physIdx
 		c.physMu.RUnlock()
@@ -265,4 +268,17 @@ func (c *TUNController) teardownLocked() {
 		_ = c.tunFile.Close()
 	}
 	c.tunFile = nil
+	c.physMu.Lock()
+	c.physIf = ""
+	c.physIdx = 0
+	c.physGW = nil
+	c.physMu.Unlock()
+}
+
+// RefreshPhysicalInterface re-detects the active physical interface after network transitions.
+func (c *TUNController) RefreshPhysicalInterface() error {
+	if !c.active.Load() {
+		return nil
+	}
+	return c.detectPhysicalNIC()
 }

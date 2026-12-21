@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,11 +22,13 @@ import (
 
 	utls "github.com/refraction-networking/utls"
 	"golang.org/x/crypto/chacha20"
+	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/crypto/hkdf"
 )
 
 const (
-	PWP5ProtoVerECDH byte = 0x51
+	PWP5ProtoVerECDH   byte = 0x51
+	PWP5ProtoVerV2     byte = 0x52
 
 	phantomClientRecordApp byte = 0x17
 	phantomClientRecordCCS byte = 0x14
@@ -91,6 +94,157 @@ func SealPhantomSessionID(
 	fullSum := macFull.Sum(nil)
 	copy(sid[16:32], fullSum[0:16])
 	return sid, sharedSS, nil
+}
+
+// SealPhantomSessionIDV2 constructs an indistinguishable masked 32B SessionID (version 0x52).
+// Mask is derived strictly from (edgeSecret, clientRandom, sid[16:32]) WITHOUT sharedSS so the
+// server can unmask sid[0:16] prior to computing ECDH.
+func SealPhantomSessionIDV2(
+	edgeSecret string,
+	staticPub [32]byte,
+	clientEphPriv *ecdh.PrivateKey,
+	clientRandom [32]byte,
+	now time.Time,
+) (sid [32]byte, sharedSS []byte, err error) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	var zeroPub [32]byte
+	if staticPub == zeroPub || clientEphPriv == nil {
+		return sid, nil, errors.New("phantomtls v2 requires non-zero ServerStaticPub and client ephemeral key")
+	}
+	srvPub, err := ecdh.X25519().NewPublicKey(staticPub[:])
+	if err != nil {
+		return sid, nil, err
+	}
+	sharedSS, err = clientEphPriv.ECDH(srvPub)
+	if err != nil {
+		return sid, nil, err
+	}
+
+	var salt [8]byte
+	if _, err := rand.Read(salt[:]); err != nil {
+		return sid, nil, err
+	}
+	var sidPlain [16]byte
+	sidPlain[0] = PWP5ProtoVerV2
+	binary.BigEndian.PutUint32(sidPlain[4:8], uint32(now.Unix()))
+	copy(sidPlain[8:16], salt[:])
+
+	macTag := hmac.New(sha256.New, []byte(edgeSecret))
+	macTag.Write([]byte("ptls-v2-tag"))
+	macTag.Write(sidPlain[0:1])
+	macTag.Write(sidPlain[4:16])
+	copy(sidPlain[1:4], macTag.Sum(nil)[0:3])
+
+	macFull := hmac.New(sha256.New, []byte(edgeSecret))
+	macFull.Write([]byte("ptls-v2-full"))
+	macFull.Write(sidPlain[0:16])
+	macFull.Write(clientRandom[:])
+	if len(sharedSS) > 0 {
+		macFull.Write(sharedSS)
+	}
+	copy(sid[16:32], macFull.Sum(nil)[0:16])
+
+	macMask := hmac.New(sha256.New, []byte(edgeSecret))
+	macMask.Write([]byte("ptls-v2-mask"))
+	macMask.Write(clientRandom[:])
+	macMask.Write(sid[16:32])
+	mask := macMask.Sum(nil)
+	for i := 0; i < 16; i++ {
+		sid[i] = sidPlain[i] ^ mask[i]
+	}
+	return sid, sharedSS, nil
+}
+
+// DerivePhantomV2HSKeys derives symmetric ChaCha20-Poly1305 keys for Phantom-TLS v2 0x17 handshake framing.
+func DerivePhantomV2HSKeys(edgeSecret string, sharedSS []byte, clientRandom, serverRandom [32]byte) (c2sKey, s2cKey [32]byte, err error) {
+	info := make([]byte, 0, len("ptls-v2-hs-keys-v1")+64)
+	info = append(info, "ptls-v2-hs-keys-v1"...)
+	info = append(info, clientRandom[:]...)
+	info = append(info, serverRandom[:]...)
+	var mat [64]byte
+	r := hkdf.New(sha256.New, sharedSS, []byte(edgeSecret), info)
+	if _, err := io.ReadFull(r, mat[:]); err != nil {
+		return c2sKey, s2cKey, err
+	}
+	copy(c2sKey[:], mat[0:32])
+	copy(s2cKey[:], mat[32:64])
+	return c2sKey, s2cKey, nil
+}
+
+func phantomV2HSLenMask(hsKey [32]byte, mark [8]byte) uint16 {
+	mac := hmac.New(sha256.New, hsKey[:])
+	mac.Write([]byte("ptls-v2-hslen"))
+	mac.Write(mark[:])
+	sum := mac.Sum(nil)
+	return binary.BigEndian.Uint16(sum[:2])
+}
+
+func sealPhantomV2HSRecord(hsKey [32]byte, mark [8]byte, innerPayload []byte) ([]byte, error) {
+	var padB [1]byte
+	if _, err := rand.Read(padB[:]); err != nil {
+		return nil, err
+	}
+	padLen := 16 + int(padB[0]%113) // [16..128]
+	pt := make([]byte, 2+padLen+len(innerPayload))
+	binary.BigEndian.PutUint16(pt[0:2], uint16(padLen))
+	if _, err := rand.Read(pt[2 : 2+padLen]); err != nil {
+		return nil, err
+	}
+	copy(pt[2+padLen:], innerPayload)
+
+	aead, err := chacha20poly1305.New(hsKey[:])
+	if err != nil {
+		return nil, err
+	}
+	ctLen := len(pt) + aead.Overhead()
+	if ctLen > 65535 {
+		return nil, fmt.Errorf("phantomtls v2 hs record too large: %d", ctLen)
+	}
+	maskedLen := uint16(ctLen) ^ phantomV2HSLenMask(hsKey, mark)
+
+	out := make([]byte, 8+2+ctLen)
+	copy(out[0:8], mark[:])
+	binary.BigEndian.PutUint16(out[8:10], maskedLen)
+	var nonce [chacha20poly1305.NonceSize]byte
+	aead.Seal(out[10:10], nonce[:], pt, out[0:10])
+	return out, nil
+}
+
+func openPhantomV2HSRecord(hsKey [32]byte, mark [8]byte, r io.Reader) ([]byte, error) {
+	var maskedLenBuf [2]byte
+	if _, err := io.ReadFull(r, maskedLenBuf[:]); err != nil {
+		return nil, err
+	}
+	ctLen := int(binary.BigEndian.Uint16(maskedLenBuf[:]) ^ phantomV2HSLenMask(hsKey, mark))
+	if ctLen < 2+chacha20poly1305.Overhead || ctLen > 8192 {
+		return nil, fmt.Errorf("phantomtls v2 invalid hs ct length %d", ctLen)
+	}
+	ct := make([]byte, ctLen)
+	if _, err := io.ReadFull(r, ct); err != nil {
+		return nil, err
+	}
+	aead, err := chacha20poly1305.New(hsKey[:])
+	if err != nil {
+		return nil, err
+	}
+	var aad [10]byte
+	copy(aad[0:8], mark[:])
+	copy(aad[8:10], maskedLenBuf[:])
+	var nonce [chacha20poly1305.NonceSize]byte
+	pt, err := aead.Open(nil, nonce[:], ct, aad[:])
+	if err != nil {
+		return nil, fmt.Errorf("phantomtls v2 hs auth failed: %w", err)
+	}
+	if len(pt) < 2 {
+		return nil, errors.New("phantomtls v2 hs plaintext truncated")
+	}
+	padLen := int(binary.BigEndian.Uint16(pt[0:2]))
+	if 2+padLen > len(pt) {
+		return nil, errors.New("phantomtls v2 hs padding out of bounds")
+	}
+	return pt[2+padLen:], nil
 }
 
 // DerivePhantomHelloMark computes the 8B XOR mark applied to ServerHello.Random[24:32].
@@ -324,6 +478,7 @@ type PhantomTLSClientConfig struct {
 	InsecureSkipVerify bool
 	EdgeSecret         string
 	ServerStaticPub    [32]byte
+	ProtoVer           int
 	UUID               string
 	HWID               string
 	ConnectTimeout     time.Duration
@@ -509,7 +664,16 @@ func dialPhantomTLSOnce(
 	var cliRand [32]byte
 	copy(cliRand[:], uconn.HandshakeState.Hello.Random)
 
-	sid, sharedSS, err := SealPhantomSessionID(cfg.EdgeSecret, cfg.ServerStaticPub, ecdhePriv, cliRand, time.Now())
+	var zeroPub [32]byte
+	hasStaticPub := cfg.ServerStaticPub != zeroPub
+	useV2 := (cfg.ProtoVer >= 2 || os.Getenv("PIXEL_PHANTOM_V2") == "1") && hasStaticPub && ecdhePriv != nil
+	var sid [32]byte
+	var sharedSS []byte
+	if useV2 {
+		sid, sharedSS, err = SealPhantomSessionIDV2(cfg.EdgeSecret, cfg.ServerStaticPub, ecdhePriv, cliRand, time.Now())
+	} else {
+		sid, sharedSS, err = SealPhantomSessionID(cfg.EdgeSecret, cfg.ServerStaticPub, ecdhePriv, cliRand, time.Now())
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -555,12 +719,29 @@ func dialPhantomTLSOnce(
 		binary.BigEndian.PutUint64(innerPayload[17:25], peerSackMask)
 		copy(innerPayload[25:25+PWP5ResumeTicketWireLen], resumeTicket)
 		copy(innerPayload[prefix:], initWire)
+	} else if useV2 {
+		innerPayload = make([]byte, 1+len(initWire))
+		innerPayload[0] = 0x00
+		copy(innerPayload[1:], initWire)
 	}
 
-	out := make([]byte, 8+2+len(innerPayload))
-	copy(out[0:8], c2sMark[:])
-	binary.BigEndian.PutUint16(out[8:10], uint16(len(innerPayload)))
-	copy(out[10:], innerPayload)
+	var c2sHSKey, s2cHSKey [32]byte
+	var out []byte
+	if useV2 {
+		c2sHSKey, s2cHSKey, err = DerivePhantomV2HSKeys(cfg.EdgeSecret, sharedSS, cliRand, tagConn.srvRandom)
+		if err != nil {
+			return nil, fmt.Errorf("phantomtls v2 derive hs keys: %w", err)
+		}
+		out, err = sealPhantomV2HSRecord(c2sHSKey, c2sMark, innerPayload)
+		if err != nil {
+			return nil, fmt.Errorf("phantomtls v2 seal inner SessionInit: %w", err)
+		}
+	} else {
+		out = make([]byte, 8+2+len(innerPayload))
+		copy(out[0:8], c2sMark[:])
+		binary.BigEndian.PutUint16(out[8:10], uint16(len(innerPayload)))
+		copy(out[10:], innerPayload)
+	}
 	if err := pwp5WriteFull(framer, out); err != nil {
 		return nil, fmt.Errorf("phantomtls write inner SessionInit: %w", err)
 	}
@@ -569,17 +750,25 @@ func dialPhantomTLSOnce(
 		return nil, fmt.Errorf("phantomtls sync s2c ready mark: %w", err)
 	}
 
-	var respLenBuf [2]byte
-	if _, err := io.ReadFull(framer, respLenBuf[:]); err != nil {
-		return nil, fmt.Errorf("phantomtls read resp length: %w", err)
-	}
-	respLen := int(binary.BigEndian.Uint16(respLenBuf[:]))
-	if respLen < 60 || respLen > 8192 {
-		return nil, fmt.Errorf("phantomtls invalid resp length %d", respLen)
-	}
-	respWire := make([]byte, respLen)
-	if _, err := io.ReadFull(framer, respWire); err != nil {
-		return nil, fmt.Errorf("phantomtls read resp wire: %w", err)
+	var respWire []byte
+	if useV2 {
+		respWire, err = openPhantomV2HSRecord(s2cHSKey, s2cMark, framer)
+		if err != nil {
+			return nil, fmt.Errorf("phantomtls v2 open resp: %w", err)
+		}
+	} else {
+		var respLenBuf [2]byte
+		if _, err := io.ReadFull(framer, respLenBuf[:]); err != nil {
+			return nil, fmt.Errorf("phantomtls read resp length: %w", err)
+		}
+		respLen := int(binary.BigEndian.Uint16(respLenBuf[:]))
+		if respLen < 60 || respLen > 8192 {
+			return nil, fmt.Errorf("phantomtls invalid resp length %d", respLen)
+		}
+		respWire = make([]byte, respLen)
+		if _, err := io.ReadFull(framer, respWire); err != nil {
+			return nil, fmt.Errorf("phantomtls read resp wire: %w", err)
+		}
 	}
 
 	respFields, ikm, salt, err := OpenPWP5SessionResp(ephPriv, initKey, cfg.EdgeSecret, respWire)

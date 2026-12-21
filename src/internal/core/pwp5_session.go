@@ -1089,6 +1089,7 @@ func (re *pwp5Reliability) CollectDueRetransmissionsLimited(now time.Time, maxCo
 		cp := ent.frame
 		cp.AckBase = ackBase
 		cp.SackMask = sack
+		cp.PadLen = 0
 		cp.Payload = slices.Clone(ent.frame.Payload)
 		out = append(out, cp)
 	}
@@ -1117,6 +1118,7 @@ func (re *pwp5Reliability) SnapshotAllUnackedForMigration(now time.Time) []PWP5F
 		cp := ent.frame
 		cp.AckBase = ackBase
 		cp.SackMask = sack
+		cp.PadLen = 0
 		cp.Payload = slices.Clone(ent.frame.Payload)
 		out = append(out, cp)
 	}
@@ -1432,8 +1434,15 @@ func (s *PWP5Stream) Write(p []byte) (int, error) {
 
 	for len(rem) > 0 {
 		maxChunk := PWP5MaxFramePayload
-		if s.sess.ActiveCarrierName() == "hydra-16" {
+		switch s.sess.ActiveCarrierName() {
+		case "hydra-16":
 			maxChunk = 2400
+		case "phantom-tls":
+			if s.sess.cfg.HasHydra16Fallback {
+				maxChunk = 3840
+			} else {
+				maxChunk = 6144
+			}
 		}
 		chunkMax := min(len(rem), maxChunk)
 		stepBuf := rem[:chunkMax]
@@ -1473,7 +1482,7 @@ func (s *PWP5Stream) Write(p []byte) (int, error) {
 			// Keep every segment <= PWP5MaxFramePayload.
 			part := seg.Payload
 			for len(part) > 0 || (len(seg.Payload) == 0 && seg.PadLen > 0) {
-				take := min(len(part), PWP5MaxFramePayload)
+				take := min(len(part), maxChunk)
 				pad := 0
 				if take == len(part) {
 					pad = seg.PadLen
@@ -1642,8 +1651,9 @@ type PWP5SessionConfig struct {
 	ResumeTicket   []byte
 	MaxReplayBytes int
 	MaxQueueBytes  int
-	MaxStreams     int
-	Shaper         *DynamicShaper
+	MaxStreams         int
+	HasHydra16Fallback bool
+	Shaper             *DynamicShaper
 	OnDatagram     PWP5DatagramHandler
 	OnCarrierErr   func(c PWP5Carrier, err error)
 	OnMigration    func(oldCarrier, newCarrier string, unackedReplayed int)

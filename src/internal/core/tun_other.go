@@ -62,3 +62,8 @@ func (c *TUNController) Status() TUNStatusSnapshot {
 func (c *TUNController) PhysicalDialControl() func(network, address string, c syscall.RawConn) error {
 	return nil
 }
+
+// RefreshPhysicalInterface is a no-op on platforms without active TUN routing.
+func (c *TUNController) RefreshPhysicalInterface() error {
+	return nil
+}

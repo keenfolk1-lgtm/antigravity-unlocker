@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"pixeltunnel-v4/internal/config"
@@ -32,6 +33,28 @@ type App struct {
 	relaunchCodexHook       func(httpPort int) (core.CodexRelaunchResult, error)
 	relaunchElectronIDEHook func(ideName string, httpPort int) (string, error)
 	copyClipboardHook       func(text string) error
+
+	diagMatrixMu       sync.Mutex
+	cachedDiagMatrix   core.DiagMatrixReport
+	cachedDiagMatrixAt time.Time
+}
+
+const diagMatrixCacheTTL = 30 * time.Second
+
+func (a *App) storeCachedDiagMatrix(rep core.DiagMatrixReport) {
+	a.diagMatrixMu.Lock()
+	a.cachedDiagMatrix = rep
+	a.cachedDiagMatrixAt = time.Now()
+	a.diagMatrixMu.Unlock()
+}
+
+func (a *App) getCachedDiagMatrix() (core.DiagMatrixReport, bool) {
+	a.diagMatrixMu.Lock()
+	defer a.diagMatrixMu.Unlock()
+	if a.cachedDiagMatrixAt.IsZero() || time.Since(a.cachedDiagMatrixAt) > diagMatrixCacheTTL {
+		return core.DiagMatrixReport{}, false
+	}
+	return a.cachedDiagMatrix, true
 }
 
 // NewApp creates an isolated App instance with its own config store and engine manager.
@@ -93,7 +116,6 @@ func (a *App) SetMode(mode string, fullTUN bool) (engine.StatusDTO, error) {
 		return a.manager.Status(), err
 	}
 	if err := a.manager.ApplyMode(mode, fullTUN); err != nil {
-		_, _ = a.store.SetMode("pac", false)
 		return a.manager.Status(), err
 	}
 	return a.manager.Status(), nil
@@ -146,6 +168,8 @@ func (a *App) UpdateSettings(patch config.SettingsPatch) (config.PublicConfigDTO
 			_ = core.SetWindowsAutostart(*patch.Autostart, exePath)
 		}
 	}
+	// CLI-18: decouple Profile, StickyRegion, and FailClosedRegion so simultaneous updates all apply.
+	var firstErr error
 	if patch.Profile != nil {
 		prof := pub.Profile
 		a.manager.ClearLiveOverrides(true, false)
@@ -163,15 +187,30 @@ func (a *App) UpdateSettings(patch config.SettingsPatch) (config.PublicConfigDTO
 			rErr = a.manager.ReconnectForProfile(a.workCtx(), prof)
 		}
 		if rErr != nil {
-			return pub, fmt.Errorf("переключение профиля %s: %w", prof, rErr)
+			firstErr = fmt.Errorf("переключение профиля %s: %w", prof, rErr)
 		}
-	} else if patch.StickyRegion != nil {
+	}
+	if patch.StickyRegion != nil {
 		a.manager.ClearLiveOverrides(false, true)
-		if rErr := a.manager.SwitchRegion(a.workCtx(), *patch.StickyRegion, false); rErr != nil {
-			return pub, fmt.Errorf("переключение региона %s: %w", *patch.StickyRegion, rErr)
+		if rErr := a.manager.SwitchRegion(a.workCtx(), *patch.StickyRegion, false); rErr != nil && firstErr == nil {
+			firstErr = fmt.Errorf("переключение региона %s: %w", *patch.StickyRegion, rErr)
 		}
-	} else {
+	} else if patch.FailClosedRegion != nil && *patch.FailClosedRegion {
+		targetReg := strings.TrimSpace(pub.StickyRegion)
+		if targetReg != "" && !strings.EqualFold(targetReg, "auto") {
+			activeReg := strings.TrimSpace(a.manager.Status().ActiveRegion)
+			if !strings.EqualFold(activeReg, targetReg) {
+				if rErr := a.manager.SwitchRegion(a.workCtx(), targetReg, false); rErr != nil && firstErr == nil {
+					firstErr = fmt.Errorf("применение fail-closed региона %s: %w", targetReg, rErr)
+				}
+			}
+		}
+	}
+	if patch.Profile == nil && patch.StickyRegion == nil {
 		a.manager.ApplyLiveSettings()
+	}
+	if firstErr != nil {
+		return pub, firstErr
 	}
 	return pub, nil
 }
@@ -270,11 +309,15 @@ func (a *App) RunDiagnosticsForSymptom(symptom, customHost string) (diag.CausalR
 		if a.diagMatrixHook != nil {
 			hook := a.diagMatrixHook
 			diagMatrixFn = func(dmCtx context.Context) string {
-				return hook(dmCtx).Classification
+				m := hook(dmCtx)
+				a.storeCachedDiagMatrix(m)
+				return m.Classification
 			}
 		} else if !a.manager.IsSandbox() && os.Getenv("PIXEL_TEST_LOCAL_SANDBOX") != "1" {
 			diagMatrixFn = func(dmCtx context.Context) string {
-				return a.manager.RunDiagMatrix(dmCtx).Classification
+				m := a.manager.RunDiagMatrix(dmCtx)
+				a.storeCachedDiagMatrix(m)
+				return m.Classification
 			}
 		}
 	}
@@ -309,6 +352,15 @@ func (a *App) RunDiagnosticsForSymptom(symptom, customHost string) (diag.CausalR
 		TUNActive:                 st.TUNActive,
 		TUNAdapterName:            st.TUNAdapterName,
 		TUNLastError:              st.TUNLastError,
+		TUNWFPActive:              st.TUNWFPActive,
+		TUNWFPError:               st.TUNWFPError,
+		TUNIPv6SinkholeActive:     st.TUNIPv6SinkholeActive,
+		TUNPhysIfIndex:            st.TUNPhysIfIndex,
+		FailClosedRegion:          st.FailClosedRegion,
+		LastRegionError:           st.LastRegionError,
+		LastConnectError:          st.LastConnectError,
+		AIPulseDegraded:           st.AIPulseDegraded,
+		ConflictingProxyApps:      st.ConflictingProxyApps,
 		IsElevated:                st.IsElevated,
 		ClockOffsetSec:            a.manager.ClockOffsetSec(),
 		Clamped16KB:               a.manager.Clamped16KB(),
@@ -326,10 +378,15 @@ func (a *App) RunDiagnosticsForSymptom(symptom, customHost string) (diag.CausalR
 	return rep, nil
 }
 
-// TestSite checks Smart PAC routing and direct TLS reachability for a domain.
+// TestSite checks Smart PAC routing and direct TLS reachability for a domain using live TUN state and proxy port.
 func (a *App) TestSite(target string) (diag.SiteTestResult, error) {
 	cfg := a.store.Snapshot()
-	return diag.TestSite(a.workCtx(), target, cfg.CustomDomains, a.manager.BypassHosts())
+	st := a.manager.Status()
+	proxyPort := 0
+	if st.State != "disconnected" {
+		proxyPort, _ = a.manager.ActualPorts()
+	}
+	return diag.TestSiteWithTUN(a.workCtx(), target, cfg.CustomDomains, a.manager.BypassHosts(), st.TUNActive, proxyPort)
 }
 
 // DiscoverSiteDeps inspects a site and resolves companion API/Auth/CDN hosts for 1-click addition.
@@ -439,7 +496,7 @@ func (a *App) OpenTelegramProxy() error {
 	tgURL := fmt.Sprintf("tg://socks?server=127.0.0.1&port=%d", socksPort)
 	switch runtime.GOOS {
 	case "windows":
-		return exec.Command("rundll32", "url.dll,FileProtocolHandler", tgURL).Start()
+		return core.LaunchDeElevated(core.System32Exe("rundll32.exe"), []string{"url.dll,FileProtocolHandler", tgURL}, "", nil)
 	case "darwin":
 		return exec.Command("open", tgURL).Start()
 	default:
@@ -542,6 +599,14 @@ func (o appAutoFixOps) CommitProfileAndRegion(profile, stickyRegion string) {
 	}
 	o.app.manager.ClearLiveOverrides(true, true)
 	o.app.manager.ApplyLiveSettings()
+}
+
+func (o appAutoFixOps) RefreshTUNPhysicalInterface() error {
+	return o.app.manager.RefreshTUNPhysicalInterface()
+}
+
+func (o appAutoFixOps) ClearLiveOverrides(clearProfile, clearRegion bool) {
+	o.app.manager.ClearLiveOverrides(clearProfile, clearRegion)
 }
 
 func (o appAutoFixOps) RunCheck(_ context.Context, symptom string) diag.CausalReport {
@@ -685,13 +750,13 @@ func (a *App) ExecuteAdviceAction(actionID string) (string, error) {
 	case act == "open_hosts_dir":
 		if runtime.GOOS == "windows" && !a.manager.IsSandbox() {
 			etcDir := filepath.Join(os.Getenv("SystemRoot"), "System32", "drivers", "etc")
-			_ = exec.Command("explorer.exe", etcDir).Start()
+			_ = core.LaunchDeElevated(core.WindowsExplorerExe(), []string{etcDir}, "", nil)
 		}
 		return "Открыта папка hosts", nil
 	case act == "reveal_exe":
 		if runtime.GOOS == "windows" && !a.manager.IsSandbox() {
 			if exe, err := os.Executable(); err == nil {
-				_ = exec.Command("explorer.exe", "/select,"+exe).Start()
+				_ = core.LaunchDeElevated(core.WindowsExplorerExe(), []string{"/select," + exe}, "", nil)
 			}
 		}
 		return "Открыта папка программы", nil
@@ -700,19 +765,24 @@ func (a *App) ExecuteAdviceAction(actionID string) (string, error) {
 	}
 }
 
-// BuildSupportPassport builds the secret-free, zero-history .txt diagnostic passport for support escalation.
-func (a *App) BuildSupportPassport(rep diag.CausalReport, fix *diag.AutoFixOutcome) string {
+func (a *App) passportEnvFor(rep diag.CausalReport) diag.PassportEnv {
 	st := a.manager.Status()
 	cfg := a.store.Snapshot()
 	total, direct, proxied, blocked, _ := a.manager.RadarStats()
 	snap := a.manager.DiagSnapshot()
-	var matrix core.DiagMatrixReport
-	if !a.manager.IsSandbox() {
-		ctx, cancel := context.WithTimeout(a.workCtx(), 2500*time.Millisecond)
-		matrix = a.manager.RunDiagMatrix(ctx)
-		cancel()
+	matrix, ok := a.getCachedDiagMatrix()
+	if !ok && !a.manager.IsSandbox() && os.Getenv("PIXEL_TEST_LOCAL_SANDBOX") != "1" {
+		if a.diagMatrixHook != nil {
+			matrix = a.diagMatrixHook(a.workCtx())
+			a.storeCachedDiagMatrix(matrix)
+		} else {
+			ctx, cancel := context.WithTimeout(a.workCtx(), 4800*time.Millisecond)
+			matrix = a.manager.RunDiagMatrix(ctx)
+			cancel()
+			a.storeCachedDiagMatrix(matrix)
+		}
 	}
-	return diag.BuildSupportPassport(rep, fix, diag.PassportEnv{
+	return diag.PassportEnv{
 		AppVersion:        core.AppVersion,
 		StickyRegion:      cfg.StickyRegion,
 		ActiveRegion:      st.ActiveRegion,
@@ -731,7 +801,17 @@ func (a *App) BuildSupportPassport(rep diag.CausalReport, fix *diag.AutoFixOutco
 		RecentXRayEvents:  a.manager.RecentXRayEvents(15),
 		RecentEngineLogs:  a.manager.RecentLogs(20),
 		CrashLogPath:      filepath.Join(core.DefaultStateDir(), "crash.log"),
-	})
+	}
+}
+
+// BuildSupportPassport builds the secret-free, zero-history .txt diagnostic passport for support escalation.
+func (a *App) BuildSupportPassport(rep diag.CausalReport, fix *diag.AutoFixOutcome) string {
+	return diag.BuildSupportPassport(rep, fix, a.passportEnvFor(rep))
+}
+
+// BuildBotPassportCard builds the compact (<=1.2KB) secret-free summary card for pasting into the Telegram helper bot.
+func (a *App) BuildBotPassportCard(rep diag.CausalReport, fix *diag.AutoFixOutcome) string {
+	return diag.BuildBotPassportCard(rep, fix, a.passportEnvFor(rep))
 }
 
 // DismissIncident hides the currently active Ghost-Bar incident notification.
@@ -855,13 +935,21 @@ func (a *App) RelaunchElectronIDE(ideName string) (string, error) {
 	if exePath == "" {
 		return "", fmt.Errorf("%s не найден; запустите вручную с --proxy-server=%s --disable-quic", name, proxyURL)
 	}
-	cmd := exec.Command(exePath,
-		"--proxy-server="+proxyURL,
+	// Never terminate running Cursor/Windsurf instances (zero-kill invariant: protects unsaved buffers & shells).
+	exeBase := filepath.Base(exePath)
+	if runtime.GOOS == "windows" && core.IsNamedProcessRunning(exeBase) {
+		flags := fmt.Sprintf("--proxy-server=%s --disable-quic", proxyURL)
+		if a.copyClipboardHook != nil {
+			_ = a.copyClipboardHook(flags)
+		}
+		return "", fmt.Errorf("Закройте %s и повторите, либо включите Точечный TUN (флаги: %s)", name, flags)
+	}
+	args := []string{
+		"--proxy-server=" + proxyURL,
 		"--disable-quic",
-	)
-	cmd.Dir = filepath.Dir(exePath)
-	cmd.Env = mergeProcessProxyEnv(os.Environ(), proxyURL)
-	if err := cmd.Start(); err != nil {
+	}
+	env := mergeProcessProxyEnv(os.Environ(), proxyURL)
+	if err := core.LaunchDeElevated(exePath, args, filepath.Dir(exePath), env); err != nil {
 		a.manager.AddLog("WARN", fmt.Sprintf("Не удалось запустить %s", name), err.Error())
 		return "", fmt.Errorf("не удалось запустить %s: %w", name, err)
 	}

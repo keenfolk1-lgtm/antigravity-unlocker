@@ -486,10 +486,29 @@ func TestAntigravityRelaunchCustomDirPatchesAfterStop(t *testing.T) {
 
 	// Point standard roots to an empty temp dir so ONLY the custom install dir exists.
 	emptyBase := t.TempDir()
-	t.Setenv("LOCALAPPDATA", filepath.Join(emptyBase, "empty_local"))
+	localApp := filepath.Join(emptyBase, "LocalAppData")
+	t.Setenv("LOCALAPPDATA", localApp)
 	t.Setenv("ProgramFiles", filepath.Join(emptyBase, "empty_pf"))
 
-	customDir := filepath.Join(t.TempDir(), "CustomApps", "MyAG")
+	// CLI-06: arbitrary running process path outside candidate install roots must NOT be trusted.
+	untrustedDir := filepath.Join(t.TempDir(), "CustomApps", "MyAG")
+	if err := os.MkdirAll(untrustedDir, 0755); err != nil {
+		t.Fatalf("mkdir untrusted dir: %v", err)
+	}
+	untrustedExe := filepath.Join(untrustedDir, "Antigravity.exe")
+	if err := os.WriteFile(untrustedExe, []byte("stub-ag"), 0644); err != nil {
+		t.Fatalf("write untrustedExe: %v", err)
+	}
+	antigravityHooksMu.Lock()
+	agListProcsHook = func() []runningWindowsProc {
+		return []runningWindowsProc{{pid: 9000, exeName: "Antigravity.exe", imgPath: untrustedExe}}
+	}
+	antigravityHooksMu.Unlock()
+	if got := DiscoverAntigravityExePath(); got != "" {
+		t.Fatalf("CLI-06: expected untrusted path outside install roots rejected, got %q", got)
+	}
+
+	customDir := filepath.Join(localApp, "Programs", "Antigravity IDE")
 	lsDir := filepath.Join(customDir, "resources", "bin")
 	if err := os.MkdirAll(lsDir, 0755); err != nil {
 		t.Fatalf("mkdir custom dir: %v", err)

@@ -22,6 +22,8 @@ import (
 var (
 	ErrSinkholeIP     = errors.New("doh resolved loopback/private/sinkhole IP")
 	ErrDohUnavailable = errors.New("all DoH upstream endpoints failed")
+	ErrNXDOMAIN       = errors.New("dns NXDOMAIN")
+	ErrNODATA         = errors.New("dns NODATA")
 )
 
 const (
@@ -30,6 +32,7 @@ const (
 	dnsTypeAAAA        uint16 = 28
 	maxDohCacheEntries        = 512
 	dohStaleGrace             = 30 * time.Minute
+	dohNegativeCacheTTL       = 20 * time.Second
 	dohStaggerDelay           = 350 * time.Millisecond
 	dohCooldownWindow         = 15 * time.Second
 )
@@ -52,6 +55,7 @@ var defaultDohEndpoints = []DohEndpoint{
 type cachedDNS struct {
 	ips        []net.IP
 	txts       []string
+	err        error
 	expiresAt  time.Time
 	staleUntil time.Time
 }
@@ -296,10 +300,17 @@ func (r *DohResolver) LookupHost(ctx context.Context, host string) ([]net.IP, er
 		r.inflight = make(map[string]*dohCall)
 	}
 	ent, ok := r.cache[cacheKey]
-	if ok && len(ent.ips) > 0 && now.Before(ent.expiresAt) {
-		out := append([]net.IP(nil), ent.ips...)
-		r.mu.Unlock()
-		return out, nil
+	if ok && now.Before(ent.expiresAt) {
+		if ent.err != nil {
+			err := ent.err
+			r.mu.Unlock()
+			return nil, err
+		}
+		if len(ent.ips) > 0 {
+			out := append([]net.IP(nil), ent.ips...)
+			r.mu.Unlock()
+			return out, nil
+		}
 	}
 	if ok && len(ent.ips) > 0 && now.Before(ent.staleUntil) {
 		out := append([]net.IP(nil), ent.ips...)
@@ -359,6 +370,13 @@ func (r *DohResolver) startSingleflightLocked(host, cacheKey string, budget time
 			call.ips = append([]net.IP(nil), ips...)
 		} else {
 			r.mu.Lock()
+			if errors.Is(err, ErrNXDOMAIN) {
+				now := time.Now()
+				r.setCachedLocked(cacheKey, cachedDNS{
+					err:       ErrNXDOMAIN,
+					expiresAt: now.Add(dohNegativeCacheTTL),
+				})
+			}
 			delete(r.inflight, cacheKey)
 			r.mu.Unlock()
 			call.err = err
@@ -441,9 +459,15 @@ func (r *DohResolver) queryA(ctx context.Context, host string) ([]net.IP, time.D
 	if err == nil && len(recs.ips) > 0 {
 		return filterCleanIPs(recs.ips, ttl)
 	}
+	if errors.Is(err, ErrNXDOMAIN) {
+		return nil, ttl, ErrNXDOMAIN
+	}
 	recs6, ttl6, err6 := r.queryWire(ctx, host, dnsTypeAAAA)
 	if err6 == nil && len(recs6.ips) > 0 {
 		return filterCleanIPs(recs6.ips, ttl6)
+	}
+	if errors.Is(err, ErrNODATA) || errors.Is(err6, ErrNODATA) {
+		return nil, ttl, ErrNODATA
 	}
 	if err != nil {
 		return nil, 0, err
@@ -452,6 +476,39 @@ func (r *DohResolver) queryA(ctx context.Context, host string) ([]net.IP, time.D
 		return nil, ttl6, err6
 	}
 	return nil, 0, fmt.Errorf("%w: no records for %s", ErrDohUnavailable, host)
+}
+
+// ExchangeWire forwards a raw RFC 1035 DNS wire query over DoH and returns the raw wire response.
+func (r *DohResolver) ExchangeWire(ctx context.Context, queryWire []byte) ([]byte, error) {
+	if r == nil || len(queryWire) < 12 {
+		return nil, ErrDohUnavailable
+	}
+	ordered := r.orderedEndpointIndices()
+	if len(ordered) == 0 {
+		return nil, ErrDohUnavailable
+	}
+	var lastErr error
+	for _, epIdx := range ordered {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		resp, err := r.postDohWire(ctx, r.endpoints[epIdx], queryWire)
+		if err == nil && len(resp) >= 12 {
+			r.markEndpointSuccess(epIdx)
+			return resp, nil
+		}
+		if err == nil {
+			err = errors.New("doh response too short")
+		}
+		lastErr = err
+		if ctx.Err() == nil {
+			r.markEndpointCooldown(epIdx, dohCooldownWindow)
+		}
+	}
+	if lastErr == nil {
+		lastErr = ErrDohUnavailable
+	}
+	return nil, lastErr
 }
 
 func filterCleanIPs(in []net.IP, ttl time.Duration) ([]net.IP, time.Duration, error) {
@@ -579,6 +636,10 @@ func (r *DohResolver) queryWire(ctx context.Context, name string, qtype uint16) 
 	if len(ordered) == 1 {
 		res, ttl, qerr := r.querySingleEndpoint(ctx, ordered[0], pkt, id, qtype)
 		if qerr != nil {
+			if errors.Is(qerr, ErrNXDOMAIN) || errors.Is(qerr, ErrNODATA) {
+				r.markEndpointSuccess(ordered[0])
+				return parsedDNSResp{}, ttl, qerr
+			}
 			if ctx.Err() == nil {
 				r.markEndpointCooldown(ordered[0], dohCooldownWindow)
 			}
@@ -633,12 +694,12 @@ func (r *DohResolver) queryWire(ctx context.Context, name string, qtype uint16) 
 
 		case out := <-resCh:
 			inflight--
-			if out.err == nil {
+			if out.err == nil || errors.Is(out.err, ErrNXDOMAIN) || errors.Is(out.err, ErrNODATA) {
 				staggerTimer.Stop()
 				raceCancel()
 				drainRes(inflight)
 				r.markEndpointSuccess(out.epIdx)
-				return out.res, out.ttl, nil
+				return out.res, out.ttl, out.err
 			}
 			lastErr = out.err
 			if ctx.Err() == nil {
@@ -660,9 +721,9 @@ func (r *DohResolver) queryWire(ctx context.Context, name string, qtype uint16) 
 		aCtx, aCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 		res, ttl, qerr := r.querySingleEndpoint(aCtx, epIdx, pkt, id, qtype)
 		aCancel()
-		if qerr == nil {
+		if qerr == nil || errors.Is(qerr, ErrNXDOMAIN) || errors.Is(qerr, ErrNODATA) {
 			r.markEndpointSuccess(epIdx)
-			return res, ttl, nil
+			return res, ttl, qerr
 		}
 		lastErr = qerr
 		if ctx.Err() == nil {
@@ -737,6 +798,9 @@ func parseDNSResponseWire(pkt []byte, expectedID uint16, wantType uint16) (parse
 		return parsedDNSResp{}, 0, errors.New("dns response id mismatch")
 	}
 	rcode := pkt[3] & 0x0F
+	if rcode == 3 {
+		return parsedDNSResp{}, dohNegativeCacheTTL, ErrNXDOMAIN
+	}
 	if rcode != 0 {
 		return parsedDNSResp{}, 0, fmt.Errorf("dns rcode %d", rcode)
 	}
@@ -806,6 +870,9 @@ func parseDNSResponseWire(pkt []byte, expectedID uint16, wantType uint16) (parse
 				out.txts = append(out.txts, joined.String())
 			}
 		}
+	}
+	if (wantType == dnsTypeA || wantType == dnsTypeAAAA) && len(out.ips) == 0 {
+		return out, time.Duration(minTTL) * time.Second, ErrNODATA
 	}
 	return out, time.Duration(minTTL) * time.Second, nil
 }

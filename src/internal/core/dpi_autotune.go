@@ -77,9 +77,10 @@ type DPIAutoTuner struct {
 	ioMu           sync.Mutex
 	cachePath      string
 	entries        map[string]cachedDPIStrategy
-	promotions     atomic.Int64
-	activeStrategy atomic.Value
-	clockNow       func() time.Time
+	promotions           atomic.Int64
+	activeStrategy       atomic.Value
+	activeStrategyStruct atomic.Value
+	clockNow             func() time.Time
 	traceMu        sync.Mutex
 	recentTrace    []string
 }
@@ -95,6 +96,7 @@ func NewDPIAutoTuner(cachePath string) *DPIAutoTuner {
 		clockNow:  time.Now,
 	}
 	t.activeStrategy.Store("")
+	t.activeStrategyStruct.Store(DPIStrategy{})
 	if cachePath != "" {
 		t.loadFromDisk()
 	}
@@ -122,6 +124,17 @@ func (t *DPIAutoTuner) ActiveStrategy() string {
 		return v
 	}
 	return ""
+}
+
+// ActiveStrategyStruct returns the most recently successful DPIStrategy struct.
+func (t *DPIAutoTuner) ActiveStrategyStruct() (DPIStrategy, bool) {
+	if t == nil {
+		return DPIStrategy{}, false
+	}
+	if v, ok := t.activeStrategyStruct.Load().(DPIStrategy); ok && (v.UTLSProfile != "" || v.DPIProfile != 0 || v.DisableSplit || v.ForceTLS12 || v.UseDecoySNI) {
+		return v, true
+	}
+	return DPIStrategy{}, false
 }
 
 // Trace returns a copy of the most recent DPIAutoTuner escalation steps.
@@ -186,6 +199,7 @@ func (t *DPIAutoTuner) RecordSuccess(netFP, addr string, s DPIStrategy, promoted
 		return
 	}
 	t.activeStrategy.Store(s.Label())
+	t.activeStrategyStruct.Store(s)
 	if promoted {
 		t.promotions.Add(1)
 	}
@@ -551,6 +565,7 @@ func (t *DPIAutoTuner) DialAdaptiveTLS(ctx context.Context, opts AdaptiveDialOpt
 		}
 
 		targetSNI := opts.SNI
+		expectedSNI := opts.SNI
 		maskedDecoy := false
 		if cand.UseDecoySNI {
 			targetSNI = cand.DecoySNI
@@ -564,9 +579,10 @@ func (t *DPIAutoTuner) DialAdaptiveTLS(ctx context.Context, opts AdaptiveDialOpt
 		stepStart := time.Now()
 		stepCtx, stepCancel := context.WithTimeout(ctx, stepTimeout)
 		res, err := dialUTLSOnce(stepCtx, UTLSDialOptions{
-			Address:          opts.Address,
-			SNI:              targetSNI,
-			Profile:          cand.UTLSProfile,
+			Address:            opts.Address,
+			SNI:                targetSNI,
+			ExpectedServerName: expectedSNI,
+			Profile:            cand.UTLSProfile,
 			DPIProfile:       cand.DPIProfile,
 			EnableSplit:      enableSplit,
 			MaskedDecoySNI:   maskedDecoy,
