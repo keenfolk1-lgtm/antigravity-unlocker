@@ -1,5 +1,11 @@
 # История версий PixelTunnel
 
+## v4.4.2
+
+- **Исправлен ложный `CAUSE_CERT_PIN_MISMATCH` при per-node SPKI-пинах (`internal/core/pwp5_manager.go`, `internal/diag/causality.go`):** `DiagMatrix` теперь предпочитает публичные узлы флота вместо `Emergency`-оверлеев и проверяет пин конкретного узла (`nodeEffectivePins`), а один сбойный слот больше не перекрывает рабочий 36KB-канал.
+- **Защита `StickyRegion` в AutoFix (`internal/diag/autofix.go`, `app.go`):** AutoFix больше не сбрасывает закреплённую страну выхода (например, `US → Авто`) и не поднимает критическую ошибку сертификата, если все проверенные сервисы работают; добавлен сброс 30с кэша `DiagMatrix` при переключении региона/профиля, реконнекте и обновлении манифеста.
+- **Манифесты:** встроенный офлайн-манифест обновлён до `v179606036`, опубликованный `manifest/nodes_v3.enc` — до `v179606037` (`latest_version: "v4.4.2"`, `platform_assets` для Windows x64, Linux `amd64`/`arm64` и macOS `amd64`/`arm64`).
+
 ## v4.4.1
 
 - **Усиление безопасности TLS/SPKI и транспорта (`internal/core/utls_dialer.go`, `transport_phantomtls.go`, `audit_security_test.go`):** добавлено пиннинг TLS/SPKI с диагностическим кодом `CAUSE_CERT_PIN_MISMATCH` (`CertPinMismatch`) и усиленный opt-in режим `Phantom-TLS v2` без ослабления проверок сертификатов.

@@ -282,7 +282,8 @@ func RunAutoFixPlaybook(ctx context.Context, symptom string, ops AutoFixOps, onS
 	// Step 1b: If the pinned StickyRegion is absent from the active manifest's available regions
 	// or blocked by FailClosedRegion, reset it to "auto" before transport trials.
 	staleReg := strings.ToUpper(strings.TrimSpace(origRegion))
-	needRegionReset := staleReg != "" && staleReg != "AUTO" && ((len(availRegions) > 0 && !containsRegionCode(availRegions, staleReg)) || hasRootCause(rep, "CAUSE_FAIL_CLOSED_REGION"))
+	servicesHealthy := len(rep.Services) > 0 && allServicesOK(rep.Services)
+	needRegionReset := !servicesHealthy && staleReg != "" && staleReg != "AUTO" && ((len(availRegions) > 0 && !containsRegionCode(availRegions, staleReg)) || hasRootCause(rep, "CAUSE_FAIL_CLOSED_REGION"))
 	if needRegionReset {
 		tr := time.Now()
 		title := fmt.Sprintf("Сброс недоступного региона (%s → Авто)", staleReg)

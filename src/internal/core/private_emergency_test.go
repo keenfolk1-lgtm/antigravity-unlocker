@@ -332,11 +332,15 @@ func TestLiveUSEmergencyEndpoint_OptIn(t *testing.T) {
 	}
 	t.Logf("Negative PhantomTLS wrong-secret rejection OK")
 
-	// 3. DirectMux (:8443) with SPKI pin + private secret
+	// 3. DirectMux (:8443) with scoped SPKI pin + private secret
 	dmAddr := net.JoinHostPort(node.Host, "8443")
+	dmPins := nodeEffectivePins(node, nil)
+	if len(dmPins) == 0 {
+		dmPins = overlay.SPKISHA256
+	}
 	dmCtx, dmCancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer dmCancel()
-	dmCar, _, _, _, dmErr := DialPWP5DirectMux(dmCtx, dmAddr, node.SNI, "chrome", node.Secret, "", hwid, [32]byte{}, DPIProfileStandardSplit, true, overlay.SPKISHA256, true, nil, false, nil)
+	dmCar, _, _, _, dmErr := DialPWP5DirectMux(dmCtx, dmAddr, node.SNI, "chrome", node.Secret, "", hwid, [32]byte{}, DPIProfileStandardSplit, true, dmPins, true, nil, false, nil)
 	if dmErr != nil || dmCar == nil {
 		t.Fatalf("DialPWP5DirectMux (:8443) failed: %v", dmErr)
 	}
@@ -346,7 +350,7 @@ func TestLiveUSEmergencyEndpoint_OptIn(t *testing.T) {
 	// 4. Negative DirectMux (:8443) wrong-secret check
 	dmNegCtx, dmNegCancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer dmNegCancel()
-	if cBad, _, _, _, badErr := DialPWP5DirectMux(dmNegCtx, dmAddr, node.SNI, "chrome", "1111111111111111111111111111111111111111111111111111111111111111", "", hwid, [32]byte{}, DPIProfileStandardSplit, true, overlay.SPKISHA256, true, nil, false, nil); badErr == nil && cBad != nil {
+	if cBad, _, _, _, badErr := DialPWP5DirectMux(dmNegCtx, dmAddr, node.SNI, "chrome", "1111111111111111111111111111111111111111111111111111111111111111", "", hwid, [32]byte{}, DPIProfileStandardSplit, true, dmPins, true, nil, false, nil); badErr == nil && cBad != nil {
 		_ = cBad.Close()
 		t.Fatalf("expected DirectMux with wrong secret to be rejected")
 	}

@@ -57,6 +57,13 @@ func (a *App) getCachedDiagMatrix() (core.DiagMatrixReport, bool) {
 	return a.cachedDiagMatrix, true
 }
 
+func (a *App) invalidateCachedDiagMatrix() {
+	a.diagMatrixMu.Lock()
+	a.cachedDiagMatrix = core.DiagMatrixReport{}
+	a.cachedDiagMatrixAt = time.Time{}
+	a.diagMatrixMu.Unlock()
+}
+
 // NewApp creates an isolated App instance with its own config store and engine manager.
 func NewApp(storePath string) (*App, error) {
 	store, err := config.NewStore(storePath)
@@ -555,10 +562,12 @@ func (o appAutoFixOps) ReclaimPrimaryPortIfFree(ctx context.Context) error {
 }
 
 func (o appAutoFixOps) ClearNegativeCaches() {
+	o.app.invalidateCachedDiagMatrix()
 	o.app.manager.ClearNegativeCachesForNetFP()
 }
 
 func (o appAutoFixOps) ReconnectSession(ctx context.Context) error {
+	o.app.invalidateCachedDiagMatrix()
 	cfg := o.app.store.Snapshot()
 	st := o.app.manager.Status()
 	if st.State == "disconnected" {
@@ -569,6 +578,7 @@ func (o appAutoFixOps) ReconnectSession(ctx context.Context) error {
 }
 
 func (o appAutoFixOps) TrySwitchProfile(ctx context.Context, profile string, commit bool) error {
+	o.app.invalidateCachedDiagMatrix()
 	if err := o.app.manager.SwitchTransportProfile(ctx, profile); err != nil {
 		return err
 	}
@@ -580,6 +590,7 @@ func (o appAutoFixOps) TrySwitchProfile(ctx context.Context, profile string, com
 }
 
 func (o appAutoFixOps) TrySwitchRegion(ctx context.Context, region string, hardCut bool, commit bool) error {
+	o.app.invalidateCachedDiagMatrix()
 	if err := o.app.manager.SwitchRegion(ctx, region, hardCut); err != nil {
 		return err
 	}
@@ -587,6 +598,12 @@ func (o appAutoFixOps) TrySwitchRegion(ctx context.Context, region string, hardC
 		_, err := o.app.store.SetStickyRegion(region)
 		return err
 	}
+	return nil
+}
+
+func (o appAutoFixOps) RefreshManifestPTM3(ctx context.Context) error {
+	o.app.invalidateCachedDiagMatrix()
+	o.app.manager.RefreshManifest(ctx, true)
 	return nil
 }
 

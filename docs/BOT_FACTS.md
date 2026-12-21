@@ -1,11 +1,11 @@
-# PixelTunnel v4.4.1
+# PixelTunnel v4.4.2
 - Скачать: https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest
 - Open-source split-tunneling прокси (Go): AI/IDE/TG/свои домены->туннель; .ru/.рф/.su/.by/банки/LAN->DIRECT.
 - Без ключа (открытый бесплатный режим, PRO-ключи не нужны). Поддержка проекта (кнопка "Донат" в футере): Telegram Tribute https://t.me/tribute/app?startapp=dU4B или карта МИР 2200 1537 7651 3229.
 
 ## Windows (PixelTunnel_v4.exe)
 - 1 EXE (~13МБ, Go Win32 GDI, без .NET/WebView2); SmartScreen: SHA256SUMS.txt.
-- Шапка: v4.4.1, "Диагностика", "Настройки", тема, × (трей; выход: "Выйти из PixelTunnel"/трей->"Выход").
+- Шапка: v4.4.2, "Диагностика", "Настройки", тема, × (трей; выход: "Выйти из PixelTunnel"/трей->"Выход").
 - Главный: "Запустить туннель"/"Остановить туннель"; плашка "Доступна версия" ("Обновить"/"×"); футер: Telegram-канал + "Донат ->" (экран "Поддержать проект": Tribute и копирование карты).
 - Режимы: "Точечный (PAC)" (дефолт, :17890/proxy.pac, "Свои домены") | "Точечный (TUN)" (TUN-дефолт: AI/Codex/Claude/IDE, UAC) + "Весь ПК (VPN): Выкл/Вкл"->"Весь ПК (TUN)" (IPv4 кроме РФ/LAN, сброс DNS).
 - "Страна выхода": до 8 чипов (AUTO, FI Финляндия, SE Швеция, NL Нидерланды, US США и др., обн. 5м).

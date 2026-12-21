@@ -5302,10 +5302,10 @@ func classifyDiagMatrix(probes []DiagMatrixProbe) (string, string) {
 		}
 	}
 
-	if anyPinMismatch {
+	if anyPinMismatch && !directProbe36 && !cfProbe36 {
 		return "CERT_PIN_MISMATCH", "Не совпал SPKI-пин сертификата узла — обновите манифест или проверьте сеть."
 	}
-	if anyMitmDetected {
+	if anyMitmDetected && !directProbe36 && !cfProbe36 {
 		return "AV_SSL_MITM", "Обнаружена подмена TLS-сертификата (антивирус / корпоративный прокси)."
 	}
 	if !directTCP && !cfTCP {
@@ -5383,8 +5383,8 @@ func runDiagMatrixStandalone(
 
 func resolveDiagPrimaryDirectTarget(cfg *EngineConfig) diagMatrixTargetSpec {
 	if cfg != nil {
-		// Derive slot 0 dynamically from ActiveNode/V5Transports/Nodes when a non-WS direct node is present.
-		if cfg.ActiveNode.Host != "" && !isWSHost(cfg.ActiveNode) && cfg.ActiveNode.Port != 25443 && (net.ParseIP(cfg.ActiveNode.Host) != nil || !isClusterHost(cfg.ActiveNode.Host)) {
+		// Derive slot 0 dynamically from non-emergency public fleet nodes first.
+		if !cfg.ActiveNode.Emergency && cfg.ActiveNode.Host != "" && !isWSHost(cfg.ActiveNode) && cfg.ActiveNode.Port != 25443 && (net.ParseIP(cfg.ActiveNode.Host) != nil || !isClusterHost(cfg.ActiveNode.Host)) {
 			h := strings.TrimSpace(cfg.ActiveNode.Host)
 			p := cfg.ActiveNode.Port
 			if p <= 0 {
@@ -5401,47 +5401,49 @@ func resolveDiagPrimaryDirectTarget(cfg *EngineConfig) diagMatrixTargetSpec {
 			}
 			return spec
 		}
-		for _, vt := range cfg.V5Transports {
-			if !isPhantomTLSCarrier(vt.Carrier) || strings.TrimSpace(vt.Endpoint) == "" {
-				continue
+		for _, allowEmergency := range []bool{false, true} {
+			for _, vt := range cfg.V5Transports {
+				if vt.Emergency != allowEmergency || !isPhantomTLSCarrier(vt.Carrier) || strings.TrimSpace(vt.Endpoint) == "" {
+					continue
+				}
+				vtHost, vtPort := parseV5EndpointHostPort(vt.Endpoint)
+				if vtHost == "" || strings.HasPrefix(strings.ToLower(vtHost), "ws.") {
+					continue
+				}
+				if vtPort <= 0 {
+					vtPort = 443
+				}
+				reg := strings.ToUpper(strings.TrimSpace(vt.Region))
+				lbl := fmt.Sprintf("Direct (%s:%d)", vtHost, vtPort)
+				if reg != "" {
+					lbl = fmt.Sprintf("Direct-%s (%s:%d)", reg, vtHost, vtPort)
+				}
+				spec := resolveDiagDirectTarget(cfg, vtHost, lbl, strings.ToLower(reg))
+				if spec.node == nil {
+					spec.port = vtPort
+				}
+				return spec
 			}
-			vtHost, vtPort := parseV5EndpointHostPort(vt.Endpoint)
-			if vtHost == "" || strings.HasPrefix(strings.ToLower(vtHost), "ws.") {
-				continue
+			for _, n := range cfg.Nodes {
+				h := strings.TrimSpace(n.Host)
+				if n.Emergency != allowEmergency || h == "" || isWSHost(n) || (net.ParseIP(h) == nil && isClusterHost(h)) || n.Port == 25443 || (!n.PWP5 && !n.Mux) {
+					continue
+				}
+				p := n.Port
+				if p <= 0 {
+					p = 443
+				}
+				reg := strings.ToUpper(strings.TrimSpace(n.Region))
+				lbl := fmt.Sprintf("Direct (%s:%d)", h, p)
+				if reg != "" {
+					lbl = fmt.Sprintf("Direct-%s (%s:%d)", reg, h, p)
+				}
+				spec := resolveDiagDirectTarget(cfg, h, lbl, strings.ToLower(reg))
+				if spec.node == nil {
+					spec.port = p
+				}
+				return spec
 			}
-			if vtPort <= 0 {
-				vtPort = 443
-			}
-			reg := strings.ToUpper(strings.TrimSpace(vt.Region))
-			lbl := fmt.Sprintf("Direct (%s:%d)", vtHost, vtPort)
-			if reg != "" {
-				lbl = fmt.Sprintf("Direct-%s (%s:%d)", reg, vtHost, vtPort)
-			}
-			spec := resolveDiagDirectTarget(cfg, vtHost, lbl, strings.ToLower(reg))
-			if spec.node == nil {
-				spec.port = vtPort
-			}
-			return spec
-		}
-		for _, n := range cfg.Nodes {
-			h := strings.TrimSpace(n.Host)
-			if h == "" || isWSHost(n) || (net.ParseIP(h) == nil && isClusterHost(h)) || n.Port == 25443 || (!n.PWP5 && !n.Mux) {
-				continue
-			}
-			p := n.Port
-			if p <= 0 {
-				p = 443
-			}
-			reg := strings.ToUpper(strings.TrimSpace(n.Region))
-			lbl := fmt.Sprintf("Direct (%s:%d)", h, p)
-			if reg != "" {
-				lbl = fmt.Sprintf("Direct-%s (%s:%d)", reg, h, p)
-			}
-			spec := resolveDiagDirectTarget(cfg, h, lbl, strings.ToLower(reg))
-			if spec.node == nil {
-				spec.port = p
-			}
-			return spec
 		}
 	}
 	return resolveDiagDirectTarget(cfg, diagMatrixDirectNLHost, "Direct-NL (46.8.112.107:443)", "nl", "netherlands")
@@ -5557,59 +5559,61 @@ func parseV5EndpointHostPort(endpoint string) (string, int) {
 
 func resolveDiagSecondaryDirectTarget(cfg *EngineConfig, primaryHost string, primaryPort int) diagMatrixTargetSpec {
 	if cfg != nil {
-		for _, vt := range cfg.V5Transports {
-			if !isPhantomTLSCarrier(vt.Carrier) || strings.TrimSpace(vt.Endpoint) == "" {
-				continue
+		for _, allowEmergency := range []bool{false, true} {
+			for _, vt := range cfg.V5Transports {
+				if vt.Emergency != allowEmergency || !isPhantomTLSCarrier(vt.Carrier) || strings.TrimSpace(vt.Endpoint) == "" {
+					continue
+				}
+				vtHost, vtPort := parseV5EndpointHostPort(vt.Endpoint)
+				if vtHost == "" || strings.HasPrefix(strings.ToLower(vtHost), "ws.") {
+					continue
+				}
+				if vtPort <= 0 {
+					vtPort = 443
+				}
+				if strings.EqualFold(vtHost, primaryHost) && (!isLoopbackHost(vtHost) || vtPort == primaryPort) {
+					continue
+				}
+				reg := strings.ToUpper(strings.TrimSpace(vt.Region))
+				lbl := fmt.Sprintf("Standby (%s:%d)", vtHost, vtPort)
+				hints := []string{"standby"}
+				if reg != "" {
+					lbl = fmt.Sprintf("Standby-%s (%s:%d)", reg, vtHost, vtPort)
+					hints = []string{strings.ToLower(reg), "standby"}
+				}
+				spec := resolveDiagDirectTarget(cfg, vtHost, lbl, hints...)
+				if spec.node == nil {
+					spec.port = vtPort
+				}
+				return spec
 			}
-			vtHost, vtPort := parseV5EndpointHostPort(vt.Endpoint)
-			if vtHost == "" || strings.HasPrefix(strings.ToLower(vtHost), "ws.") {
-				continue
+			for _, n := range collectCfgNodes(cfg) {
+				h := strings.TrimSpace(n.Host)
+				if n.Emergency != allowEmergency || h == "" || isWSHost(n) || (net.ParseIP(h) == nil && isClusterHost(h)) || n.Port == 25443 || (!n.PWP5 && !n.Mux) {
+					continue
+				}
+				p := n.Port
+				if p <= 0 {
+					p = 443
+				}
+				if strings.EqualFold(h, primaryHost) && (!isLoopbackHost(h) || p == primaryPort) {
+					continue
+				}
+				reg := strings.ToUpper(strings.TrimSpace(n.Region))
+				lbl := fmt.Sprintf("Standby (%s:%d)", h, p)
+				hints := []string{"standby"}
+				if reg != "" {
+					lbl = fmt.Sprintf("Standby-%s (%s:%d)", reg, h, p)
+					hints = []string{strings.ToLower(reg), "standby"}
+				} else if strings.TrimSpace(n.Name) != "" {
+					lbl = fmt.Sprintf("%s (%s:%d)", strings.TrimSpace(n.Name), h, p)
+				}
+				spec := resolveDiagDirectTarget(cfg, h, lbl, hints...)
+				if spec.node == nil {
+					spec.port = p
+				}
+				return spec
 			}
-			if vtPort <= 0 {
-				vtPort = 443
-			}
-			if strings.EqualFold(vtHost, primaryHost) && (!isLoopbackHost(vtHost) || vtPort == primaryPort) {
-				continue
-			}
-			reg := strings.ToUpper(strings.TrimSpace(vt.Region))
-			lbl := fmt.Sprintf("Standby (%s:%d)", vtHost, vtPort)
-			hints := []string{"standby"}
-			if reg != "" {
-				lbl = fmt.Sprintf("Standby-%s (%s:%d)", reg, vtHost, vtPort)
-				hints = []string{strings.ToLower(reg), "standby"}
-			}
-			spec := resolveDiagDirectTarget(cfg, vtHost, lbl, hints...)
-			if spec.node == nil {
-				spec.port = vtPort
-			}
-			return spec
-		}
-		for _, n := range collectCfgNodes(cfg) {
-			h := strings.TrimSpace(n.Host)
-			if h == "" || isWSHost(n) || (net.ParseIP(h) == nil && isClusterHost(h)) || n.Port == 25443 || (!n.PWP5 && !n.Mux) {
-				continue
-			}
-			p := n.Port
-			if p <= 0 {
-				p = 443
-			}
-			if strings.EqualFold(h, primaryHost) && (!isLoopbackHost(h) || p == primaryPort) {
-				continue
-			}
-			reg := strings.ToUpper(strings.TrimSpace(n.Region))
-			lbl := fmt.Sprintf("Standby (%s:%d)", h, p)
-			hints := []string{"standby"}
-			if reg != "" {
-				lbl = fmt.Sprintf("Standby-%s (%s:%d)", reg, h, p)
-				hints = []string{strings.ToLower(reg), "standby"}
-			} else if strings.TrimSpace(n.Name) != "" {
-				lbl = fmt.Sprintf("%s (%s:%d)", strings.TrimSpace(n.Name), h, p)
-			}
-			spec := resolveDiagDirectTarget(cfg, h, lbl, hints...)
-			if spec.node == nil {
-				spec.port = p
-			}
-			return spec
 		}
 	}
 	return resolveDiagDirectTarget(cfg, diagMatrixStandbyFI, "Standby-FI (78.17.144.143:443)", "fi", "finland", "standby")
@@ -5812,7 +5816,6 @@ func probeDiagDirectTargetWithStrategy(
 		if strings.TrimSpace(cfg.V2.UTLSProfile) != "" {
 			utlsProf = strings.TrimSpace(cfg.V2.UTLSProfile)
 		}
-		pins = cfg.PinnedSPKI
 	}
 	if activeStrat != nil {
 		if strings.TrimSpace(activeStrat.UTLSProfile) != "" {
@@ -5826,7 +5829,18 @@ func probeDiagDirectTargetWithStrategy(
 		}
 	}
 	isDomain := net.ParseIP(spec.host) == nil
-	requirePin := len(pins) > 0 && !insecure && rootCAs == nil && !isDomain
+	var requirePin bool
+	if spec.node != nil {
+		pins = nodeEffectivePins(*spec.node, cfg)
+		requirePin = nodeRequirePin(*spec.node, pins, rootCAs, insecure, false)
+	} else {
+		if spec.v5 != nil && len(spec.v5.Pins) > 0 {
+			pins = append([]string(nil), spec.v5.Pins...)
+		} else if cfg != nil && len(cfg.PinnedSPKI) > 0 {
+			pins = append([]string(nil), cfg.PinnedSPKI...)
+		}
+		requirePin = len(pins) > 0 && !insecure && rootCAs == nil && !isDomain
+	}
 	edgeSNI := strings.TrimSpace(spec.edgeSNI)
 	if edgeSNI == "" {
 		edgeSNI = spec.sni

@@ -496,7 +496,8 @@ func EvaluateCausality(s SignalSnapshot) CausalReport {
 				Action:      "relax_fail_closed",
 			})
 	}
-	if (s.CertPinMismatch || matrixClass == "CERT_PIN_MISMATCH") && !isDisconnected {
+	servicesAllOK := len(s.Services) > 0 && allServicesOK(s.Services)
+	if (s.CertPinMismatch || matrixClass == "CERT_PIN_MISMATCH") && !isDisconnected && !servicesAllOK {
 		addCause("CAUSE_CERT_PIN_MISMATCH", "critical",
 			"Не совпал сертификат узла",
 			"SPKI-пин сервера не совпадает с манифестом. Обновите список серверов или запустите автопочинку.",

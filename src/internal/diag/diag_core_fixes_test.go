@@ -237,3 +237,60 @@ func TestFormatPlainPassportSanitizesDirectIP(t *testing.T) {
 		t.Fatalf("expected dynamic AppVersion %q in plain passport:\n%s", core.AppVersion, txt)
 	}
 }
+
+type healthyStickyUSOps struct {
+	regionSwitchCalls int
+}
+
+func (o *healthyStickyUSOps) SnapshotState() (string, string, string, bool, bool, int, []string, string) {
+	return "pac", "auto", "US", true, true, 17890, []string{"FI", "SE", "NL"}, ""
+}
+func (o *healthyStickyUSOps) SwitchToPACAndSave() error                { return nil }
+func (o *healthyStickyUSOps) EnableApplySystemProxy() error            { return nil }
+func (o *healthyStickyUSOps) ForceReapplySystemProxy() error           { return nil }
+func (o *healthyStickyUSOps) StartEngine(context.Context) error        { return nil }
+func (o *healthyStickyUSOps) ReclaimPrimaryPortIfFree(context.Context) error { return nil }
+func (o *healthyStickyUSOps) ClearNegativeCaches()                     {}
+func (o *healthyStickyUSOps) ReconnectSession(context.Context) error   { return nil }
+func (o *healthyStickyUSOps) TrySwitchProfile(context.Context, string, bool) error { return nil }
+func (o *healthyStickyUSOps) TrySwitchRegion(context.Context, string, bool, bool) error {
+	o.regionSwitchCalls++
+	return nil
+}
+func (o *healthyStickyUSOps) CommitProfileAndRegion(string, string) {}
+func (o *healthyStickyUSOps) RunCheck(_ context.Context, sym string) CausalReport {
+	return CausalReport{
+		RootCauseID:     "CAUSE_CERT_PIN_MISMATCH",
+		Severity:        "critical",
+		Symptom:         sym,
+		DiagMatrixClass: "CERT_PIN_MISMATCH",
+		Services: []ServiceCheck{
+			{Name: "Antigravity", OK: true},
+			{Name: "Gemini API", OK: true},
+		},
+	}
+}
+
+func TestHealthyServicesSuppressCertPinAndStickyRegionReset(t *testing.T) {
+	rep := EvaluateCausality(SignalSnapshot{
+		Symptom:           "full",
+		InternetReachable: true,
+		PACReachable:      true,
+		EngineState:       "connected",
+		CertPinMismatch:   true,
+		DiagMatrixClass:   "CERT_PIN_MISMATCH",
+		Services: []ServiceCheck{
+			{Name: "Antigravity", OK: true},
+			{Name: "Gemini API", OK: true},
+		},
+	})
+	if hasRootCause(rep, "CAUSE_CERT_PIN_MISMATCH") {
+		t.Fatalf("expected CAUSE_CERT_PIN_MISMATCH suppressed when all probed services are OK, got %+v", rep.RootCauses)
+	}
+
+	ops := &healthyStickyUSOps{}
+	_ = RunAutoFixPlaybook(context.Background(), "full", ops, nil)
+	if ops.regionSwitchCalls != 0 {
+		t.Fatalf("expected AutoFix NOT to reset StickyRegion US->auto when all services are OK, got %d calls", ops.regionSwitchCalls)
+	}
+}
