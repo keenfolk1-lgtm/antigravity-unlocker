@@ -40,36 +40,90 @@ type PassportEnv struct {
 }
 
 var (
-	reUUID            = regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
-	reLongHex         = regexp.MustCompile(`(?i)\b[0-9a-f]{32,}\b`)
-	rePixelKey        = regexp.MustCompile(`(?i)\bPX-[A-Za-z0-9_-]{8,}\b`)
-	reXPixelHeader    = regexp.MustCompile(`(?i)\bX-Pixel-[A-Za-z0-9-]+\s*[:=]\s*[^\s"'<>]+`)
-	reCookieHeader    = regexp.MustCompile(`(?i)\bCookie\s*:\s*[^\r\n]+`)
-	rePEMBlock        = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]+-----.*?-----END [A-Z0-9 ]+-----`)
-	reJWT             = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
-	reAPIKey          = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|ghp_[A-Za-z0-9]{20,})\b`)
-	reAuthBasic       = regexp.MustCompile(`(?i)\bAuthorization\s*:\s*Basic\s+[^\s"'<>]+`)
-	reBasicCred       = regexp.MustCompile(`(?i)\bBasic\s+[A-Za-z0-9+/]{12,}={0,2}`)
-	reBearerToken     = regexp.MustCompile(`(?i)\bBearer\s+[^\s"'<>]+`)
-	reURLUserInfo     = regexp.MustCompile(`(?i)((?:https?|socks[45]a?|ftp)://)[^\s/@"'<>]+@`)
-	reWinINetUserInfo = regexp.MustCompile(`(?i)((?:http|https|socks)=)[^\s/@;"'<>]+@`)
-	reURLQuery        = regexp.MustCompile(`(?i)(https?://[^\s?#"'<>]+)\?[^\s#"'<>]*`)
-	reEmail           = regexp.MustCompile(`\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b`)
-	reWinUserPath     = regexp.MustCompile(`(?i)[A-Z]:[\\/]+Users[\\/]+[^\\/:*?"<>|\r\n]+`)
-	reUnixHomePath    = regexp.MustCompile(`(?i)(?:/home/|/Users/)[^/\s]+`)
-	reIPv4Octets      = regexp.MustCompile(`\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b`)
-	reIPv6Candidate   = regexp.MustCompile(`(?i)\b(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{0,4}\b|::[0-9a-f:]+`)
+	reUUID             = regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
+	reLongHex          = regexp.MustCompile(`(?i)\b[0-9a-f]{32,}\b`)
+	rePixelKey         = regexp.MustCompile(`(?i)\bPX-[A-Za-z0-9_-]{8,}\b`)
+	reXPixelHeader     = regexp.MustCompile(`(?i)\bX-Pixel-[A-Za-z0-9-]+\s*[:=]\s*[^\s"'<>]+`)
+	reCookieHeader     = regexp.MustCompile(`(?i)\bCookie\s*:\s*[^\r\n]+`)
+	rePEMBlock         = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]+-----.*?-----END [A-Z0-9 ]+-----`)
+	reJWT              = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
+	reAPIKey           = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|ghp_[A-Za-z0-9]{20,})\b`)
+	reAuthBasic        = regexp.MustCompile(`(?i)\bAuthorization\s*:\s*Basic\s+[^\s"'<>]+`)
+	reBasicCred        = regexp.MustCompile(`(?i)\bBasic\s+[A-Za-z0-9+/]{12,}={0,2}`)
+	reBearerToken      = regexp.MustCompile(`(?i)\bBearer\s+[^\s"'<>]+`)
+	reURLUserInfo      = regexp.MustCompile(`(?i)((?:https?|socks[45]a?|ftp)://)[^\s/@"'<>]+@`)
+	reWinINetUserInfo  = regexp.MustCompile(`(?i)((?:http|https|socks)=)[^\s/@;"'<>]+@`)
+	reURLFragmentToken = regexp.MustCompile(`(?i)(https?://[^\s"'<>#]+)#(?:[^\s"'<>]*&)?(?:t|token|access_token|id_token|code)=[^\s"'<>]*`)
+	reURLQuery         = regexp.MustCompile(`(?i)(https?://[^\s?#"'<>]+)\?[^\s#"'<>]*`)
+	reTraceHex         = regexp.MustCompile(`(?i)\bTrace\s*[:=]\s*0x[0-9a-f]{8,}\b`)
+	reEmail            = regexp.MustCompile(`\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b`)
+	reWinUserPath      = regexp.MustCompile(`(?i)[A-Z]:[\\/]+Users[\\/]+[^\\/:*?"<>|\r\n]+`)
+	reUnixHomePath     = regexp.MustCompile(`(?i)(?:/home/|/Users/)[^/\s]+`)
+	reIPv4Octets       = regexp.MustCompile(`\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b`)
+	reIPv6Candidate    = regexp.MustCompile(`(?i)\b(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{0,4}\b|::[0-9a-f:]+`)
 )
 
-// SanitizePassportText scrubs usernames, Bearer/Basic auth, Pixel keys/tokens, JWT/API keys, PEM blocks, Cookie headers, URL/SOCKS credentials/queries, emails, UUIDs, long hex secrets, and bare public IPv4/IPv6 addresses.
+func stripPassportControlChars(in string) string {
+	s := strings.ReplaceAll(in, "\r\n", "\n")
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '\n' || c == '\t' || (c >= 0x20 && c != 0x7F) {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+// sanitizeSingleLineValue strips NUL/C0/DEL control characters, collapses line breaks and tabs to
+// single spaces, redacts secrets via SanitizePassportText, trims spaces, and caps length to maxRunes.
+func sanitizeSingleLineValue(raw string, maxRunes int) string {
+	if raw == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		switch {
+		case c == '\r' || c == '\n' || c == '\t':
+			b.WriteByte(' ')
+		case c >= 0x20 && c != 0x7F:
+			b.WriteByte(c)
+		}
+	}
+	cleaned := SanitizePassportText(b.String())
+	cleaned = strings.Join(strings.Fields(cleaned), " ")
+	if maxRunes > 0 {
+		cleaned = TakeMaxRunes(cleaned, maxRunes)
+	}
+	return cleaned
+}
+
+// takeMaxUTF8Bytes truncates s to at most maxBytes bytes without splitting a multi-byte UTF-8 rune.
+func takeMaxUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	limit := maxBytes
+	for limit > 0 && !utf8.RuneStart(s[limit]) {
+		limit--
+	}
+	return s[:limit]
+}
+
+// SanitizePassportText scrubs usernames, Bearer/Basic auth, Pixel keys/tokens, JWT/API keys, PEM blocks, Cookie headers, URL/SOCKS credentials/queries/fragment tokens, Trace IDs, control bytes, emails, UUIDs, long hex secrets, and bare public IPv4/IPv6 addresses.
 func SanitizePassportText(in string) string {
-	out := rePEMBlock.ReplaceAllString(in, `<PEM-REDACTED>`)
+	out := stripPassportControlChars(in)
+	out = rePEMBlock.ReplaceAllString(out, `<PEM-REDACTED>`)
 	out = reWinUserPath.ReplaceAllString(out, `%USERPROFILE%`)
 	out = reUnixHomePath.ReplaceAllString(out, `$HOME`)
 	out = reAuthBasic.ReplaceAllString(out, `Authorization: Basic <CRED-REDACTED>`)
 	out = reBasicCred.ReplaceAllString(out, `Basic <CRED-REDACTED>`)
 	out = reCookieHeader.ReplaceAllString(out, `Cookie: <COOKIE-REDACTED>`)
 	out = reXPixelHeader.ReplaceAllString(out, `X-Pixel-Header: <TOKEN-REDACTED>`)
+	out = reURLFragmentToken.ReplaceAllString(out, `${1}#<TOKEN-REDACTED>`)
 	out = reJWT.ReplaceAllString(out, `<JWT-REDACTED>`)
 	out = reAPIKey.ReplaceAllString(out, `<APIKEY-REDACTED>`)
 	out = rePixelKey.ReplaceAllString(out, `<PX-KEY-REDACTED>`)
@@ -78,6 +132,7 @@ func SanitizePassportText(in string) string {
 	out = reWinINetUserInfo.ReplaceAllString(out, `${1}<USER-REDACTED>@`)
 	out = reURLQuery.ReplaceAllString(out, `${1}?<QUERY-REDACTED>`)
 	out = reEmail.ReplaceAllString(out, `<EMAIL-REDACTED>`)
+	out = reTraceHex.ReplaceAllString(out, `Trace: <TRACE-REDACTED>`)
 	out = reUUID.ReplaceAllString(out, `<UUID-REDACTED>`)
 	out = reLongHex.ReplaceAllString(out, `<HEX-REDACTED>`)
 	out = reIPv4Octets.ReplaceAllStringFunc(out, func(match string) string {
@@ -171,6 +226,14 @@ func writePassportCore(b *strings.Builder, rep CausalReport, fix *AutoFixOutcome
 	if v6Val := strings.TrimSpace(rep.SystemInfo["tun_ipv6_sinkhole"]); v6Val != "" {
 		tunExtra += " | v6_sinkhole=" + v6Val
 	}
+	wfpErr := sanitizeSingleLineValue(rep.SystemInfo["tun_wfp_error"], 120)
+	if wfpErr != "" {
+		wfpDisplay := wfpErr
+		if compact {
+			wfpDisplay = takeMaxUTF8Bytes(TakeMaxRunes(wfpDisplay, 48), 64)
+		}
+		tunExtra += " | wfp_err=" + wfpDisplay
+	}
 	if rawIP, ok := rep.SystemInfo["tun_direct_ip"]; ok && rawIP != "" {
 		if tunScope != "" {
 			b.WriteString(fmt.Sprintf("TUN: active=%s | up=%s | direct_ip=%s | last_err=%s | scope=%s%s\n",
@@ -181,7 +244,7 @@ func writePassportCore(b *strings.Builder, rep CausalReport, fix *AutoFixOutcome
 				rep.SystemInfo["tun_active"], nonEmptyStr(rep.SystemInfo["tun_adapter_up"], "n/a"),
 				MaskPublicIPv4(rawIP), nonEmptyStr(rep.SystemInfo["tun_last_error"], "none"), tunExtra))
 		}
-	} else if tunScope != "" || rep.SystemInfo["tun_last_error"] != "" {
+	} else if tunScope != "" || rep.SystemInfo["tun_last_error"] != "" || wfpErr != "" {
 		b.WriteString(fmt.Sprintf("TUN: active=%s | up=%s | direct_ip=%s | last_err=%s | scope=%s%s\n",
 			nonEmptyStr(rep.SystemInfo["tun_active"], "false"), nonEmptyStr(rep.SystemInfo["tun_adapter_up"], "n/a"),
 			"n/a", nonEmptyStr(rep.SystemInfo["tun_last_error"], "none"), nonEmptyStr(tunScope, "smart"), tunExtra))
@@ -205,6 +268,16 @@ func writePassportCore(b *strings.Builder, rep CausalReport, fix *AutoFixOutcome
 		}
 		if rep.SystemInfo["google_geo_tun_unverified"] == "true" {
 			b.WriteString("GoogleTermsTUNUnverified: true\n")
+		}
+		if agLine := formatAntigravityLogLine(rep.SystemInfo); agLine != "" {
+			b.WriteString(fmt.Sprintf("AntigravityLog: %s\n", agLine))
+		}
+		if agPlans := strings.TrimSpace(rep.SystemInfo["ag_plans_summary"]); agPlans != "" {
+			b.WriteString(fmt.Sprintf("AntigravityPlans: %s\n", agPlans))
+		}
+	} else {
+		if agCompact := formatAntigravityBotLine(rep.SystemInfo); agCompact != "" {
+			b.WriteString(fmt.Sprintf("AG: %s\n", agCompact))
 		}
 	}
 
@@ -266,6 +339,86 @@ func writePassportCore(b *strings.Builder, rep CausalReport, fix *AutoFixOutcome
 			b.WriteString(fmt.Sprintf("  - [%s] %s: %s (%d ms)\n", st.Status, st.Title, st.Detail, st.DurationMs))
 		}
 	}
+}
+
+func formatAntigravityLogLine(sys map[string]string) string {
+	if len(sys) == 0 {
+		return ""
+	}
+	var parts []string
+	if v := strings.TrimSpace(sys["ag_app_version"]); v != "" {
+		parts = append(parts, "app="+v)
+	}
+	if v := strings.TrimSpace(sys["ag_ls_version"]); v != "" {
+		parts = append(parts, "ls="+v)
+	}
+	if upd := strings.TrimSpace(sys["ag_update_version"]); upd != "" {
+		state := nonEmptyStr(sys["ag_update_state"], "available")
+		parts = append(parts, fmt.Sprintf("update=%s (%s)", upd, state))
+	}
+	if v := strings.TrimSpace(sys["ag_auth_outcome"]); v != "" {
+		parts = append(parts, "auth="+v)
+	}
+	if v := strings.TrimSpace(sys["ag_auth_plan_resolution"]); v != "" {
+		parts = append(parts, "plan="+v)
+	}
+	if v := strings.TrimSpace(sys["ag_auth_account_kind"]); v != "" {
+		parts = append(parts, "kind="+v)
+	}
+	errKind := strings.TrimSpace(sys["ag_auth_error_kind"])
+	if errKind != "" {
+		parts = append(parts, "err="+errKind)
+	}
+	if failKind := strings.TrimSpace(sys["ag_auth_failure_kind"]); failKind != "" && failKind != errKind {
+		parts = append(parts, "fail="+failKind)
+	}
+	if v := strings.TrimSpace(sys["ag_auth_error_stage"]); v != "" {
+		parts = append(parts, "stage="+v)
+	}
+	if v := strings.TrimSpace(sys["ag_auth_last_step"]); v != "" {
+		parts = append(parts, "step="+v)
+	}
+	if v := strings.TrimSpace(sys["ag_auth_loopback"]); v != "" {
+		parts = append(parts, "loopback="+v)
+	}
+	if v := strings.TrimSpace(sys["ag_auth_lca_ms"]); v != "" {
+		parts = append(parts, "lca_ms="+v)
+	}
+	return strings.Join(parts, " | ")
+}
+
+func formatAntigravityBotLine(sys map[string]string) string {
+	if len(sys) == 0 {
+		return ""
+	}
+	var parts []string
+	ver := nonEmptyStr(sys["ag_app_version"], sys["ag_ls_version"])
+	upd := strings.TrimSpace(sys["ag_update_version"])
+	tag := "avail"
+	if strings.TrimSpace(sys["ag_update_state"]) == "downloaded" {
+		tag = "dl"
+	}
+	switch {
+	case ver != "" && upd != "":
+		parts = append(parts, fmt.Sprintf("v%s->%s(%s)", ver, upd, tag))
+	case ver != "":
+		parts = append(parts, "v"+ver)
+	case upd != "":
+		parts = append(parts, fmt.Sprintf("upd=%s(%s)", upd, tag))
+	}
+	if v := strings.TrimSpace(sys["ag_auth_outcome"]); v != "" {
+		parts = append(parts, "auth="+v)
+	}
+	if v := strings.TrimSpace(sys["ag_auth_plan_resolution"]); v != "" {
+		parts = append(parts, "plan="+v)
+	}
+	if errTok := nonEmptyStr(sys["ag_auth_error_kind"], sys["ag_auth_failure_kind"]); errTok != "" {
+		parts = append(parts, "err="+errTok)
+	}
+	if v := strings.TrimSpace(sys["ag_plans_listed"]); v != "" {
+		parts = append(parts, "listed="+v)
+	}
+	return strings.Join(parts, " | ")
 }
 
 // BuildSupportPassport produces a compact (<=24KB), zero-secrets, zero-browsing-history .txt passport

@@ -989,3 +989,27 @@ func TestRunProbesNonWindowsNonSandboxedProxySignals(t *testing.T) {
 		}
 	})
 }
+
+func TestIsForeignTUNName(t *testing.T) {
+	tests := []struct {
+		name string
+		want bool
+	}{
+		{"Teredo Tunneling Pseudo-Interface", false},
+		{"Microsoft Teredo Tunneling Adapter", false},
+		{"Microsoft ISATAP Adapter #2", false},
+		{"PixelTunnel v4", false},
+		{"pixeltun0", false},
+		{"Ethernet", false},
+		{"WireGuard Tunnel", true},
+		{"sing-tun", true},
+		{"utun3", true},
+		{"CloudflareWARP", true},
+		{"TAP-Windows Adapter V9", true},
+	}
+	for _, tc := range tests {
+		if got := isForeignTUNName(tc.name); got != tc.want {
+			t.Errorf("isForeignTUNName(%q) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

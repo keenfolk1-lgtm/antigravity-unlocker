@@ -856,13 +856,21 @@ func (m *Manager) backgroundConnectAndWatch(
 	wCtx, wCancel := context.WithTimeout(ctx, 30*time.Second)
 	err := muxMgr.WarmConnect(wCtx)
 	wCancel()
+	needConnectLog := false
 	if err != nil && ctx.Err() == nil {
 		if m.HandleLicenseError(err.Error()) {
 			wCtx2, wCancel2 := context.WithTimeout(ctx, 15*time.Second)
-			_ = muxMgr.WarmConnect(wCtx2)
+			err2 := muxMgr.WarmConnect(wCtx2)
 			wCancel2()
+			if err2 == nil && ctx.Err() == nil {
+				snap := muxMgr.Snapshot()
+				m.logs.Add("INFO", "Туннель подключён", fmt.Sprintf("%s · %s", snap.Protocol, snap.ActiveNode))
+			} else if ctx.Err() == nil {
+				needConnectLog = true
+			}
 		} else {
 			m.logs.Add("WARN", "Подключение к узлам заняло больше времени", err.Error())
+			needConnectLog = true
 		}
 	} else if ctx.Err() == nil {
 		snap := muxMgr.Snapshot()
@@ -872,7 +880,7 @@ func (m *Manager) backgroundConnectAndWatch(
 	m.mu.Lock()
 	watchLegacy := m.usingLegacyKey
 	m.mu.Unlock()
-	if !watchLegacy {
+	if !watchLegacy && !needConnectLog {
 		return
 	}
 
@@ -883,17 +891,22 @@ func (m *Manager) backgroundConnectAndWatch(
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			snap := muxMgr.Snapshot()
+			if needConnectLog && snap.Connected {
+				needConnectLog = false
+				m.logs.Add("INFO", "Туннель подключён", fmt.Sprintf("%s · %s (после задержки)", snap.Protocol, snap.ActiveNode))
+			}
 			m.mu.Lock()
 			stillLegacy := m.usingLegacyKey
 			m.mu.Unlock()
-			if !stillLegacy {
-				return
-			}
-			snap := muxMgr.Snapshot()
-			if m.HandleLicenseError(snap.LastLicenseError) {
-				wCtx3, wCancel3 := context.WithTimeout(ctx, 12*time.Second)
-				_ = muxMgr.WarmConnect(wCtx3)
-				wCancel3()
+			if stillLegacy {
+				if m.HandleLicenseError(snap.LastLicenseError) {
+					wCtx3, wCancel3 := context.WithTimeout(ctx, 12*time.Second)
+					_ = muxMgr.WarmConnect(wCtx3)
+					wCancel3()
+					return
+				}
+			} else if !needConnectLog {
 				return
 			}
 		}

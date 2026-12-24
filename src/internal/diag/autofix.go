@@ -77,6 +77,8 @@ func hasRootCause(rep CausalReport, id string) bool {
 func isAdvisoryNonFixableCause(id string) bool {
 	switch id {
 	case "CAUSE_INELIGIBLE_TIERS",
+		"CAUSE_ANTIGRAVITY_NO_PLANS",
+		"CAUSE_TUN_WFP_ERROR",
 		"CAUSE_AV_SSL_MITM",
 		"CAUSE_HOSTS_OVERRIDE",
 		"CAUSE_GOOGLE_TERMS_DIRECT_BYPASS",
@@ -123,6 +125,12 @@ func reportHealthyForSymptom(rep CausalReport, symptom string) bool {
 	}
 	sym := strings.ToLower(strings.TrimSpace(symptom))
 	if hasRootCause(rep, "CAUSE_IDE_LAUNCHED_BEFORE_TUNNEL") && (sym == "" || sym == "full" || sym == "antigravity") {
+		return false
+	}
+	if hasRootCause(rep, "CAUSE_ANTIGRAVITY_NO_PLANS") && (sym == "" || sym == "full" || sym == "antigravity") {
+		return false
+	}
+	if hasRootCause(rep, "CAUSE_TUN_WFP_ERROR") && (sym == "" || sym == "full" || sym == "tun") {
 		return false
 	}
 	// Non-auto-fixable advisory warnings must not mask a healthy working tunnel.

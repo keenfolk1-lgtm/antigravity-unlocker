@@ -1,11 +1,11 @@
-# PixelTunnel v4.4.2
+# PixelTunnel v4.4.3
 - Скачать: https://github.com/keenfolk1-lgtm/antigravity-unlocker/releases/latest
 - Open-source split-tunneling прокси (Go): AI/IDE/TG/свои домены->туннель; .ru/.рф/.su/.by/банки/LAN->DIRECT.
 - Без ключа (бесплатно, PRO-ключи не нужны). Поддержка ("Донат" в футере): Tribute https://t.me/tribute/app?startapp=dU4B или карта МИР 2200 1537 7651 3229.
 
 ## Windows (PixelTunnel_v4.exe)
 - 1 EXE (~13МБ, Go Win32 GDI, без .NET/WebView2); SmartScreen: SHA256SUMS.txt.
-- Шапка: v4.4.2, "Диагностика", "Настройки", тема, × (трей; выход: "Выйти из PixelTunnel"/трей->"Выход").
+- Шапка: v4.4.3, "Диагностика", "Настройки", тема, × (трей; выход: "Выйти из PixelTunnel"/трей->"Выход").
 - Главный: "Запустить туннель"/"Остановить туннель"; плашка "Доступна версия" ("Обновить"/"×"); футер: TG-канал + "Донат ->" (Tribute и карта).
 - Режимы: "Точечный (PAC)" (дефолт, :17890/proxy.pac, "Свои домены") | "Точечный (TUN)" (AI/Codex/Claude/IDE, UAC) + "Весь ПК (VPN)"->"Весь ПК (TUN)" (IPv4 кроме РФ/LAN, сброс DNS).
 - "Страна выхода": до 8 чипов (AUTO, FI, SE, NL, US и др., обн. 5м).
@@ -29,7 +29,7 @@
 
 ## Коды диагностики
 - CAUSE_CAPTIVE_PORTAL: Wi-Fi (http://neverssl.com); CAUSE_NO_INTERNET: сеть/файрвол/.ru; CAUSE_CLOCK_SKEW: часы >90с->синхр.
-- CAUSE_FOREIGN_TUN: чужой VPN->закрыть/PAC; v4.4.2 Teredo/ISATAP = ложное срабатывание (интерфейс Win, не отключать, исправлено в новой версии).
+- CAUSE_FOREIGN_TUN: чужой VPN->закрыть/PAC; v4.4.2 Teredo/ISATAP = ложное срабатывание (интерфейс Win, не отключать, исправлено в v4.4.3).
 - CAUSE_MANUAL_PROXY_CONFLICT (ручн.), CAUSE_PAC_UNREACHABLE/CAUSE_PAC_MISMATCH, CAUSE_ANTIGRAVITY_BLOCKED (cloudcode-pa): AutoFix.
 - CAUSE_TUN_ZAPRET_CONFLICT: PAC; CAUSE_TUN_ADMIN_REQUIRED: UAC/PAC; CAUSE_TUN_INACTIVE/CAUSE_TUN_ADAPTER_DOWN: AutoFix/wintun.dll в искл. АВ/PAC; CAUSE_TUN_IPV6_LEAK: PAC/откл. IPv6 (WFP/IPv6Sinkhole); CAUSE_TUN_GEO_UNVERIFIED: проверить TUN.
 - CAUSE_TUN_WFP_ERROR (wfp_smhnr=false/wfp_err=): сбой WFP/SMHNR; при стороннем Smart DNS (Gemini DNS)->DNS на Авто (DHCP) + `ipconfig /flushdns`, админ или PAC.

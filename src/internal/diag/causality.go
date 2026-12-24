@@ -56,41 +56,68 @@ type CausalReport struct {
 	Symptom         string            `json:"symptom,omitempty"`
 	DiagMatrixClass string            `json:"diag_matrix_class,omitempty"`
 	Severity        string            `json:"severity"` // "ok" | "warn" | "critical"
-	Headline    string            `json:"headline"`
-	Explanation string            `json:"explanation"`
-	Actions     []AdviceCard      `json:"actions"`
-	Nodes       []NodeStatus      `json:"nodes"`
-	Services    []ServiceCheck    `json:"services,omitempty"`
-	SystemInfo  map[string]string `json:"system_info,omitempty"`
-	GeneratedAt string            `json:"generated_at"`
-	PlainReport string            `json:"plain_report"`
+	Headline        string            `json:"headline"`
+	Explanation     string            `json:"explanation"`
+	Actions         []AdviceCard      `json:"actions"`
+	Nodes           []NodeStatus      `json:"nodes"`
+	Services        []ServiceCheck    `json:"services,omitempty"`
+	SystemInfo      map[string]string `json:"system_info,omitempty"`
+	GeneratedAt     string            `json:"generated_at"`
+	PlainReport     string            `json:"plain_report"`
+}
+
+// AntigravityLogSummary holds strictly zero-secrets, allowlisted diagnostic signals
+// parsed from recent Antigravity IDE logs (language_server.log and main.log).
+type AntigravityLogSummary struct {
+	IneligibleTiers       int
+	AppVersion            string // semver from main.log "Starting app (vX.Y.Z)"
+	LSVersion             string // semver from language_server.log "Language server version: X.Y.Z"
+	PendingUpdateVersion  string // semver from [AutoUpdater] Update available/downloaded (cleared if current >= pending or Up to date)
+	UpdateDownloaded      bool
+	AuthOutcome           string // whitelisted: "ok" | "error" | "cancelled" | ""
+	AuthPlanResolution    string // whitelisted ident e.g. "no_plans", "single_plan"
+	AuthAccountKind       string // whitelisted ident e.g. "consumer", "business", "workspace"
+	AuthErrorKind         string // whitelisted ident e.g. "licenxe_required", "license_required"
+	AuthErrorStage        string // whitelisted ident e.g. "validate"
+	AuthFailureKind       string // whitelisted ident e.g. "licenxe_required"
+	AuthLastStep          string // whitelisted ident e.g. "code_exchanged"
+	AuthLoopbackConn      string // whitelisted ident e.g. "callback_hit"
+	AuthLoadCodeAssistMs  int    // 0..600000
+	PlansObserved         bool
+	PlansListed           int    // 0..1000 (valid only when PlansObserved)
+	PersonalLookupStatus  string // uppercase enum, PLAN_SOURCE_STATUS_ prefix stripped (e.g. "OK")
+	BusinessLookupStatus  string // uppercase enum, PLAN_SOURCE_STATUS_ prefix stripped (e.g. "OK")
+	PlansRefusal          string // "" if empty; uppercase enum if ^[A-Z][A-Z0-9_]{1,32}$; else literal "redacted"
+	PlansWorkspace        bool
+	PlansPreserveFreeTier bool
+	NoPlansDetected       bool // true ONLY if latest fresh session ended in no_plans / license_required / licenxe_required
 }
 
 // SignalSnapshot captures raw probe observations for deterministic causal evaluation.
 type SignalSnapshot struct {
-	Symptom               string
-	InternetReachable     bool
-	NetLatencyMs          int64
-	CaptivePortalDetected bool
-	ForeignTUNActive      bool
-	ForeignTUNName        string
-	PACReachable          bool
-	PACLatencyMs          int64
-	PACPort               int
-	SOCKSPort             int
-	EngineState           string // "disconnected" | "connecting" | "preview" | "connected" | "error"
-	ActiveTransport       string
-	ActiveRegion          string
-	AvailableRegions      []string
-	ClockSkewWarning      bool
-	ClockOffsetSec        int64
-	TSPU16KBSuspected     bool
-	Clamped16KB           bool
-	DiagMatrixClass       string
-	DPIStrategy           string
-	AIReachable           bool
-	AILatencyMs           int64
-	AIProbeSummary        string
+	Symptom                   string
+	InternetReachable         bool
+	NetLatencyMs              int64
+	CaptivePortalDetected     bool
+	ForeignTUNActive          bool
+	ForeignTUNName            string
+	PACReachable              bool
+	PACLatencyMs              int64
+	PACPort                   int
+	SOCKSPort                 int
+	EngineState               string // "disconnected" | "connecting" | "preview" | "connected" | "error"
+	ActiveTransport           string
+	ActiveRegion              string
+	AvailableRegions          []string
+	ClockSkewWarning          bool
+	ClockOffsetSec            int64
+	TSPU16KBSuspected         bool
+	Clamped16KB               bool
+	DiagMatrixClass           string
+	DPIStrategy               string
+	AIReachable               bool
+	AILatencyMs               int64
+	AIProbeSummary            string
 	AIGeoBlocked              bool
 	GoogleGeoBlocked          bool
 	GoogleGeoCountry          string
@@ -99,58 +126,59 @@ type SignalSnapshot struct {
 	GoogleTermsDirectRule     string
 	GoogleGeoUnverifiedTUN    bool
 	AIPulseDegraded           bool
-	IneligibleTiers       int
-	ApplySystemProxy      bool
-	Mode                  string
-	Profile               string
-	ExternalDesyncTool    string
-	SystemAutoConfigURL   string
-	ProxyEnable           uint32
-	ProxyServer           string
-	ManualProxyConflict   bool
-	AGLSProxyEnv          string
-	PACMismatch           bool
-	AGEnvMissing          bool
-	TUNZapretConflict     bool
-	TUNActive             bool
-	TUNAdapterName        string
-	TUNAdapterUp          bool
-	TUNProbeRan           bool
-	TUNLastError          string
-	TUNWFPActive          bool
-	TUNWFPError           string
-	TUNIPv6SinkholeActive bool
-	TUNPhysIfIndex        uint32
-	FailClosedRegion      bool
-	LastRegionError       string
-	LastConnectError      string
-	CertPinMismatch       bool
-	ConflictingProxyApps  []string
-	RateLimitedOnly       bool
-	WAFChallengeOnly      bool
-	IsElevated            bool
-	TUNDirectIP           string
-	TUNDirectIPLatMs      int64
-	TUNDirectIPErr        string
-	IPv6LeakDetected      bool
-	Port17890Owner        string
-	HostsAnomalies        []string
-	AVMitmIssuer          string
-	IDELeakedCount        int
-	IDELeakedProc         string
-	IDELeakedProcPath     string
-	LeakedAIApps          []string
-	WSLBridgeEnabled      bool
-	WSLBridgeIP           string
-	WSLNetworkingMode     string
-	WSLAutoProxy          bool
-	TelegramSOCKSOK       bool
-	TelegramSOCKSChecked  bool
-	AntigravityFailed     bool
-	SiteHost              string
-	SiteInProxy           bool
-	SiteFailed            bool
-	Services              []ServiceCheck
+	IneligibleTiers           int
+	AGLog                     AntigravityLogSummary
+	ApplySystemProxy          bool
+	Mode                      string
+	Profile                   string
+	ExternalDesyncTool        string
+	SystemAutoConfigURL       string
+	ProxyEnable               uint32
+	ProxyServer               string
+	ManualProxyConflict       bool
+	AGLSProxyEnv              string
+	PACMismatch               bool
+	AGEnvMissing              bool
+	TUNZapretConflict         bool
+	TUNActive                 bool
+	TUNAdapterName            string
+	TUNAdapterUp              bool
+	TUNProbeRan               bool
+	TUNLastError              string
+	TUNWFPActive              bool
+	TUNWFPError               string
+	TUNIPv6SinkholeActive     bool
+	TUNPhysIfIndex            uint32
+	FailClosedRegion          bool
+	LastRegionError           string
+	LastConnectError          string
+	CertPinMismatch           bool
+	ConflictingProxyApps      []string
+	RateLimitedOnly           bool
+	WAFChallengeOnly          bool
+	IsElevated                bool
+	TUNDirectIP               string
+	TUNDirectIPLatMs          int64
+	TUNDirectIPErr            string
+	IPv6LeakDetected          bool
+	Port17890Owner            string
+	HostsAnomalies            []string
+	AVMitmIssuer              string
+	IDELeakedCount            int
+	IDELeakedProc             string
+	IDELeakedProcPath         string
+	LeakedAIApps              []string
+	WSLBridgeEnabled          bool
+	WSLBridgeIP               string
+	WSLNetworkingMode         string
+	WSLAutoProxy              bool
+	TelegramSOCKSOK           bool
+	TelegramSOCKSChecked      bool
+	AntigravityFailed         bool
+	SiteHost                  string
+	SiteInProxy               bool
+	SiteFailed                bool
+	Services                  []ServiceCheck
 }
 
 func firstAlternativeRegion(active string, avail []string) string {
@@ -204,6 +232,7 @@ func EvaluateCausality(s SignalSnapshot) CausalReport {
 
 	prof := strings.ToLower(strings.TrimSpace(s.Profile))
 	matrixClass := strings.ToUpper(strings.TrimSpace(s.DiagMatrixClass))
+	ineligibleTiers := max(s.IneligibleTiers, s.AGLog.IneligibleTiers)
 
 	sysInfo := map[string]string{
 		"app_version":      core.AppVersion,
@@ -219,7 +248,7 @@ func EvaluateCausality(s SignalSnapshot) CausalReport {
 		"clock_skew_sec":   fmt.Sprintf("%d", s.ClockOffsetSec),
 		"clamped_16kb":     fmt.Sprintf("%v", s.Clamped16KB),
 		"ipv6_leak":        fmt.Sprintf("%v", s.IPv6LeakDetected),
-		"ineligible_tiers": fmt.Sprintf("%d", s.IneligibleTiers),
+		"ineligible_tiers": fmt.Sprintf("%d", ineligibleTiers),
 	}
 	if len(s.ConflictingProxyApps) > 0 {
 		sysInfo["conflicting_proxy_apps"] = strings.Join(s.ConflictingProxyApps, ", ")
@@ -230,9 +259,9 @@ func EvaluateCausality(s SignalSnapshot) CausalReport {
 		if s.TUNPhysIfIndex > 0 {
 			sysInfo["tun_phys_if_index"] = fmt.Sprintf("%d", s.TUNPhysIfIndex)
 		}
-		if strings.TrimSpace(s.TUNWFPError) != "" {
-			sysInfo["tun_wfp_error"] = TakeMaxRunes(strings.TrimSpace(s.TUNWFPError), 120)
-		}
+	}
+	if wfpErr := sanitizeSingleLineValue(s.TUNWFPError, 120); wfpErr != "" {
+		sysInfo["tun_wfp_error"] = wfpErr
 	}
 	if s.FailClosedRegion {
 		sysInfo["fail_closed_region"] = "true"
@@ -298,6 +327,68 @@ func EvaluateCausality(s SignalSnapshot) CausalReport {
 	if s.GoogleGeoUnverifiedTUN {
 		sysInfo["google_geo_tun_unverified"] = "true"
 	}
+	if v := sanitizeSingleLineValue(s.AGLog.AppVersion, 32); v != "" {
+		sysInfo["ag_app_version"] = v
+	}
+	if v := sanitizeSingleLineValue(s.AGLog.LSVersion, 32); v != "" {
+		sysInfo["ag_ls_version"] = v
+	}
+	if updVer := sanitizeSingleLineValue(s.AGLog.PendingUpdateVersion, 32); updVer != "" {
+		sysInfo["ag_update_version"] = updVer
+		if s.AGLog.UpdateDownloaded {
+			sysInfo["ag_update_state"] = "downloaded"
+		} else {
+			sysInfo["ag_update_state"] = "available"
+		}
+	}
+	if v := sanitizeSingleLineValue(s.AGLog.AuthOutcome, 36); v != "" {
+		sysInfo["ag_auth_outcome"] = v
+	}
+	if v := sanitizeSingleLineValue(s.AGLog.AuthPlanResolution, 36); v != "" {
+		sysInfo["ag_auth_plan_resolution"] = v
+	}
+	if v := sanitizeSingleLineValue(s.AGLog.AuthAccountKind, 36); v != "" {
+		sysInfo["ag_auth_account_kind"] = v
+	}
+	if v := sanitizeSingleLineValue(s.AGLog.AuthErrorKind, 36); v != "" {
+		sysInfo["ag_auth_error_kind"] = v
+	}
+	if v := sanitizeSingleLineValue(s.AGLog.AuthErrorStage, 36); v != "" {
+		sysInfo["ag_auth_error_stage"] = v
+	}
+	if v := sanitizeSingleLineValue(s.AGLog.AuthFailureKind, 36); v != "" {
+		sysInfo["ag_auth_failure_kind"] = v
+	}
+	if v := sanitizeSingleLineValue(s.AGLog.AuthLastStep, 36); v != "" {
+		sysInfo["ag_auth_last_step"] = v
+	}
+	if v := sanitizeSingleLineValue(s.AGLog.AuthLoopbackConn, 36); v != "" {
+		sysInfo["ag_auth_loopback"] = v
+	}
+	if s.AGLog.AuthLoadCodeAssistMs > 0 {
+		sysInfo["ag_auth_lca_ms"] = fmt.Sprintf("%d", s.AGLog.AuthLoadCodeAssistMs)
+	}
+	if s.AGLog.PlansObserved {
+		sysInfo["ag_plans_listed"] = fmt.Sprintf("%d", s.AGLog.PlansListed)
+		planParts := []string{fmt.Sprintf("listed=%d", s.AGLog.PlansListed)}
+		if p := sanitizeSingleLineValue(s.AGLog.PersonalLookupStatus, 40); p != "" {
+			planParts = append(planParts, "personal="+p)
+		}
+		if b := sanitizeSingleLineValue(s.AGLog.BusinessLookupStatus, 40); b != "" {
+			planParts = append(planParts, "business="+b)
+		}
+		planParts = append(planParts,
+			fmt.Sprintf("workspace=%v", s.AGLog.PlansWorkspace),
+			fmt.Sprintf("preserve_free=%v", s.AGLog.PlansPreserveFreeTier),
+		)
+		if ref := sanitizeSingleLineValue(s.AGLog.PlansRefusal, 36); ref != "" {
+			planParts = append(planParts, "refusal="+ref)
+		}
+		sysInfo["ag_plans_summary"] = strings.Join(planParts, " ")
+	}
+	if s.AGLog.NoPlansDetected {
+		sysInfo["ag_no_plans"] = "true"
+	}
 
 	rep := CausalReport{
 		Symptom:         s.Symptom,
@@ -343,11 +434,11 @@ func EvaluateCausality(s SignalSnapshot) CausalReport {
 			"Сеть требует авторизации (Wi-Fi портал)",
 			"Публичный Wi-Fi перехватывает HTTP-запросы и просит вход на странице провайдера. Откройте браузер и пройдите авторизацию сети.",
 			&AdviceCard{
-				ID:          "captive_portal",
-				Severity:    "critical",
-				Title:       "Авторизуйтесь в Wi-Fi сети",
-				Detail:      "Откройте любую страницу без HTTPS (например http://neverssl.com) и подтвердите доступ.",
-				External:    true,
+				ID:       "captive_portal",
+				Severity: "critical",
+				Title:    "Авторизуйтесь в Wi-Fi сети",
+				Detail:   "Откройте любую страницу без HTTPS (например http://neverssl.com) и подтвердите доступ.",
+				External: true,
 			})
 	}
 	if !s.InternetReachable {
@@ -935,9 +1026,49 @@ func EvaluateCausality(s SignalSnapshot) CausalReport {
 				Action:      "switch_region:" + altRegion,
 			})
 	}
-	if s.IneligibleTiers > 0 {
+	if s.AGLog.NoPlansDetected {
+		updVer := sanitizeSingleLineValue(s.AGLog.PendingUpdateVersion, 32)
+		expl := "Туннель исправен, но Google вернул 0 планов для аккаунта. Смена профиля не поможет — войдите в другой аккаунт Google."
+		if s.AGLog.UpdateDownloaded && updVer != "" {
+			expl = fmt.Sprintf("Google вернул 0 планов для аккаунта. Уже скачан Antigravity %s — закройте IDE для обновления или смените аккаунт.", updVer)
+		} else if updVer != "" {
+			expl = fmt.Sprintf("Google вернул 0 планов для аккаунта. Обновите Antigravity до %s или войдите в другой аккаунт Google в чистом окне.", updVer)
+		}
+		addCause("CAUSE_ANTIGRAVITY_NO_PLANS", "warn",
+			"Аккаунт Google: 0 планов Antigravity",
+			expl,
+			&AdviceCard{
+				ID:          "ag_no_plans_account",
+				Severity:    "warn",
+				Title:       "Проверьте аккаунт Google (0 планов)",
+				Detail:      "Туннель до Google работает, но сервер не выдал план этому аккаунту. Попробуйте другой Google-аккаунт в чистом окне.",
+				ButtonLabel: "Чистый вход",
+				Action:      "open_clean_oauth",
+				External:    false,
+			})
+		if updVer != "" {
+			if s.AGLog.UpdateDownloaded {
+				appendUniqueAction(AdviceCard{
+					ID:       "ag_no_plans_update",
+					Severity: "warn",
+					Title:    fmt.Sprintf("Установите обновление Antigravity %s", updVer),
+					Detail:   "Обновление уже скачано: закройте Antigravity вручную (Выход / Restart to Update), дождитесь установки, затем войдите снова.",
+					External: true,
+				})
+			} else {
+				appendUniqueAction(AdviceCard{
+					ID:       "ag_no_plans_update",
+					Severity: "warn",
+					Title:    fmt.Sprintf("Доступно обновление Antigravity %s", updVer),
+					Detail:   "Обновите Antigravity до новой версии и повторите вход в чистом окне.",
+					External: true,
+				})
+			}
+		}
+	}
+	if ineligibleTiers > 0 {
 		addCause("CAUSE_INELIGIBLE_TIERS", "warn",
-			fmt.Sprintf("В логе Antigravity замечен ineligible_tiers (%d)", s.IneligibleTiers),
+			fmt.Sprintf("В логе Antigravity замечен ineligible_tiers (%d)", ineligibleTiers),
 			"Google/IDE зафиксировали неподдерживаемый регион или неподпатченный language_server.exe. Перезапустите IDE в туннеле или войдите через чистое окно.",
 			&AdviceCard{
 				ID:          "restart_ide_tiers",
@@ -959,7 +1090,7 @@ func EvaluateCausality(s SignalSnapshot) CausalReport {
 			}
 			dup := false
 			for _, ex := range rep.Actions {
-				if ex.ID == cleanCard.ID {
+				if ex.ID == cleanCard.ID || (cleanCard.Action != "" && ex.Action == cleanCard.Action) {
 					dup = true
 					break
 				}
@@ -1305,8 +1436,11 @@ func buildAccountHygieneNode(s SignalSnapshot) NodeStatus {
 	if s.ClockSkewWarning {
 		return NodeStatus{ID: "hygiene", Label: "Система", State: "fail", Summary: "Сбой часов"}
 	}
-	if s.IneligibleTiers > 0 {
-		return NodeStatus{ID: "hygiene", Label: "Система", State: "warn", Summary: fmt.Sprintf("tiers:%d", s.IneligibleTiers)}
+	if s.AGLog.NoPlansDetected {
+		return NodeStatus{ID: "hygiene", Label: "Система", State: "warn", Summary: "AG: 0 планов"}
+	}
+	if tiers := max(s.IneligibleTiers, s.AGLog.IneligibleTiers); tiers > 0 {
+		return NodeStatus{ID: "hygiene", Label: "Система", State: "warn", Summary: fmt.Sprintf("tiers:%d", tiers)}
 	}
 	if shouldFlagCLILeak(s) {
 		return NodeStatus{ID: "hygiene", Label: "Система", State: "warn", Summary: "CLI без TUN"}
@@ -1385,7 +1519,8 @@ func formatPlainPassport(rep CausalReport, s SignalSnapshot) string {
 		b.WriteString(fmt.Sprintf("WSL2: mode=%s | bridge_enabled=%v | bridge_ip=%s | auto_proxy=%v\n",
 			nonEmptyStr(s.WSLNetworkingMode, "nat"), s.WSLBridgeEnabled, nonEmptyStr(s.WSLBridgeIP, "none"), s.WSLAutoProxy))
 	}
-	if strings.EqualFold(s.Mode, "tun") || s.TUNActive || strings.TrimSpace(s.TUNLastError) != "" {
+	wfpErr := sanitizeSingleLineValue(s.TUNWFPError, 120)
+	if strings.EqualFold(s.Mode, "tun") || s.TUNActive || strings.TrimSpace(s.TUNLastError) != "" || wfpErr != "" {
 		directIP := MaskPublicIPv4(s.TUNDirectIP)
 		if directIP == "" {
 			if s.TUNDirectIPErr != "" {
@@ -1399,6 +1534,15 @@ func formatPlainPassport(rep CausalReport, s SignalSnapshot) string {
 		if strings.TrimSpace(s.TUNLastError) != "" {
 			b.WriteString(fmt.Sprintf("TUN Error: %s\n", strings.TrimSpace(s.TUNLastError)))
 		}
+		if wfpErr != "" {
+			b.WriteString(fmt.Sprintf("TUN WFP Error: %s\n", wfpErr))
+		}
+	}
+	if agLine := formatAntigravityLogLine(rep.SystemInfo); agLine != "" {
+		b.WriteString(fmt.Sprintf("AntigravityLog: %s\n", agLine))
+	}
+	if agPlans := strings.TrimSpace(rep.SystemInfo["ag_plans_summary"]); agPlans != "" {
+		b.WriteString(fmt.Sprintf("AntigravityPlans: %s\n", agPlans))
 	}
 	b.WriteString(fmt.Sprintf("RootCause: %s (%s)\n", rep.RootCauseID, rep.Severity))
 	b.WriteString(fmt.Sprintf("Headline: %s\n", rep.Headline))

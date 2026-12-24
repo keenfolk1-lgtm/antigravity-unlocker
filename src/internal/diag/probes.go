@@ -1,6 +1,7 @@
 package diag
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -17,6 +18,7 @@ import (
 	"regexp"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -89,23 +91,23 @@ type SiteDepsResult struct {
 
 // ProbeInputs passes live engine state into non-destructive diagnostics.
 type ProbeInputs struct {
-	Symptom             string
-	CustomHost          string
-	PACPort             int
-	HTTPProxyPort       int
-	SOCKSPort           int
-	EngineState         string
-	ActiveTransport     string
-	ActiveRegion        string
-	AvailableRegions    []string
-	ApplySystemProxy    bool
-	Mode                string
-	Profile             string
-	ExternalDesyncTool  string
-	SystemAutoConfigURL string
-	ProxyEnable         uint32
-	ProxyServer         string
-	AGLSProxyEnv        string
+	Symptom                   string
+	CustomHost                string
+	PACPort                   int
+	HTTPProxyPort             int
+	SOCKSPort                 int
+	EngineState               string
+	ActiveTransport           string
+	ActiveRegion              string
+	AvailableRegions          []string
+	ApplySystemProxy          bool
+	Mode                      string
+	Profile                   string
+	ExternalDesyncTool        string
+	SystemAutoConfigURL       string
+	ProxyEnable               uint32
+	ProxyServer               string
+	AGLSProxyEnv              string
 	TUNActive                 bool
 	TUNAdapterName            string
 	TUNLastError              string
@@ -118,12 +120,12 @@ type ProbeInputs struct {
 	LastConnectError          string
 	ConflictingProxyApps      []string
 	IsElevated                bool
-	ClockOffsetSec      int64
-	Clamped16KB         bool
-	DiagMatrixClass     string
-	DiagMatrixFn        func(context.Context) string
-	DPIStrategy         string
-	AIPulseDegraded     bool
+	ClockOffsetSec            int64
+	Clamped16KB               bool
+	DiagMatrixClass           string
+	DiagMatrixFn              func(context.Context) string
+	DPIStrategy               string
+	AIPulseDegraded           bool
 	CustomDomains             []string
 	BypassHosts               []string
 	CustomDirectDomains       []string
@@ -144,25 +146,26 @@ type ProbeInputs struct {
 
 // LiveProbeHooks overrides live network/host OS checks so non-sandboxed tests stay offline and deterministic.
 type LiveProbeHooks struct {
-	ForeignTUN    func() (string, bool)
-	LocalHygiene  func() (hosts []string, port17890Owner string, leakedCount int, leakedProc string, tiersCount int)
-	LeakedSockets func(httpPort, socksPort int) []core.SocketProcessInfo
-	WSLConfig     func() (mode string, autoProxy bool)
-	DirectNet     func(ctx context.Context) (internetOK bool, netLatMs int64, captive bool, skewSec int64, skewWarn bool)
-	ProxyHTTPGet  func(ctx context.Context, httpProxyPort int, targetURL string, timeout time.Duration) (latencyMs int64, status int, issuer string, err error)
+	ForeignTUN      func() (string, bool)
+	LocalHygiene    func() (hosts []string, port17890Owner string, leakedCount int, leakedProc string, tiersCount int)
+	AntigravityLogs func() AntigravityLogSummary
+	LeakedSockets   func(httpPort, socksPort int) []core.SocketProcessInfo
+	WSLConfig       func() (mode string, autoProxy bool)
+	DirectNet       func(ctx context.Context) (internetOK bool, netLatMs int64, captive bool, skewSec int64, skewWarn bool)
+	ProxyHTTPGet    func(ctx context.Context, httpProxyPort int, targetURL string, timeout time.Duration) (latencyMs int64, status int, issuer string, err error)
 }
 
 var knownCompanionDeps = map[string][]string{
-	"perplexity.ai":  {"api.perplexity.ai", "pplx-res.cloudinary.com", "challenges.cloudflare.com"},
-	"claude.ai":      {"api.anthropic.com", "statsig.anthropic.com", "challenges.cloudflare.com"},
-	"chatgpt.com":    {"auth.openai.com", "auth0.openai.com", "cdn.oaistatic.com", "challenges.cloudflare.com"},
-	"openai.com":     {"api.openai.com", "auth.openai.com", "cdn.oaistatic.com"},
-	"cursor.com":     {"api2.cursor.sh", "authenticator.cursor.sh", "downloads.cursor.com"},
-	"cursor.sh":      {"api2.cursor.sh", "authenticator.cursor.sh", "cursor.com"},
-	"notion.so":      {"api.notion.com", "msgstore.www.notion.so", "s3-us-west-2.amazonaws.com"},
-	"linear.app":     {"api.linear.app", "uploads.linear.app", "accounts.google.com"},
-	"figma.com":      {"static.figma.com", "api.figma.com", "s3-alpha.figma.com"},
-	"github.com":     {"api.github.com", "raw.githubusercontent.com", "githubcopilot.com"},
+	"perplexity.ai": {"api.perplexity.ai", "pplx-res.cloudinary.com", "challenges.cloudflare.com"},
+	"claude.ai":     {"api.anthropic.com", "statsig.anthropic.com", "challenges.cloudflare.com"},
+	"chatgpt.com":   {"auth.openai.com", "auth0.openai.com", "cdn.oaistatic.com", "challenges.cloudflare.com"},
+	"openai.com":    {"api.openai.com", "auth.openai.com", "cdn.oaistatic.com"},
+	"cursor.com":    {"api2.cursor.sh", "authenticator.cursor.sh", "downloads.cursor.com"},
+	"cursor.sh":     {"api2.cursor.sh", "authenticator.cursor.sh", "cursor.com"},
+	"notion.so":     {"api.notion.com", "msgstore.www.notion.so", "s3-us-west-2.amazonaws.com"},
+	"linear.app":    {"api.linear.app", "uploads.linear.app", "accounts.google.com"},
+	"figma.com":     {"static.figma.com", "api.figma.com", "s3-alpha.figma.com"},
+	"github.com":    {"api.github.com", "raw.githubusercontent.com", "githubcopilot.com"},
 }
 
 // DiscoverSiteDeps inspects a site and discovers companion API/Auth/CDN domains needed so 1-click "+ Add All" works reliably.
@@ -393,23 +396,23 @@ func RunSymptomProbes(ctx context.Context, symptom, customHost string, in ProbeI
 	}
 
 	sig := SignalSnapshot{
-		Symptom:             sym,
-		EngineState:         in.EngineState,
-		ActiveTransport:     in.ActiveTransport,
-		ActiveRegion:        in.ActiveRegion,
-		AvailableRegions:    append([]string(nil), in.AvailableRegions...),
-		PACPort:             in.PACPort,
-		SOCKSPort:           in.SOCKSPort,
-		AIProbeSummary:      "Не проверено",
-		ApplySystemProxy:    in.ApplySystemProxy,
-		Mode:                in.Mode,
-		Profile:             in.Profile,
-		ExternalDesyncTool:  in.ExternalDesyncTool,
-		SystemAutoConfigURL: in.SystemAutoConfigURL,
-		ProxyEnable:         in.ProxyEnable,
-		ProxyServer:         in.ProxyServer,
-		AGLSProxyEnv:        in.AGLSProxyEnv,
-		TUNZapretConflict:   strings.EqualFold(in.Mode, "tun") && strings.TrimSpace(in.ExternalDesyncTool) != "",
+		Symptom:               sym,
+		EngineState:           in.EngineState,
+		ActiveTransport:       in.ActiveTransport,
+		ActiveRegion:          in.ActiveRegion,
+		AvailableRegions:      append([]string(nil), in.AvailableRegions...),
+		PACPort:               in.PACPort,
+		SOCKSPort:             in.SOCKSPort,
+		AIProbeSummary:        "Не проверено",
+		ApplySystemProxy:      in.ApplySystemProxy,
+		Mode:                  in.Mode,
+		Profile:               in.Profile,
+		ExternalDesyncTool:    in.ExternalDesyncTool,
+		SystemAutoConfigURL:   in.SystemAutoConfigURL,
+		ProxyEnable:           in.ProxyEnable,
+		ProxyServer:           in.ProxyServer,
+		AGLSProxyEnv:          in.AGLSProxyEnv,
+		TUNZapretConflict:     strings.EqualFold(in.Mode, "tun") && strings.TrimSpace(in.ExternalDesyncTool) != "",
 		TUNActive:             in.TUNActive,
 		TUNAdapterName:        adapterName,
 		TUNLastError:          strings.TrimSpace(in.TUNLastError),
@@ -422,13 +425,13 @@ func RunSymptomProbes(ctx context.Context, symptom, customHost string, in ProbeI
 		LastConnectError:      strings.TrimSpace(in.LastConnectError),
 		ConflictingProxyApps:  append([]string(nil), in.ConflictingProxyApps...),
 		IsElevated:            in.IsElevated,
-		ClockOffsetSec:      in.ClockOffsetSec,
-		Clamped16KB:         in.Clamped16KB,
-		DiagMatrixClass:     strings.ToUpper(strings.TrimSpace(in.DiagMatrixClass)),
-		DPIStrategy:         in.DPIStrategy,
-		AIPulseDegraded:     in.AIPulseDegraded,
-		WSLBridgeEnabled:    in.WSLBridgeEnabled,
-		WSLBridgeIP:         strings.TrimSpace(in.WSLBridgeIP),
+		ClockOffsetSec:        in.ClockOffsetSec,
+		Clamped16KB:           in.Clamped16KB,
+		DiagMatrixClass:       strings.ToUpper(strings.TrimSpace(in.DiagMatrixClass)),
+		DPIStrategy:           in.DPIStrategy,
+		AIPulseDegraded:       in.AIPulseDegraded,
+		WSLBridgeEnabled:      in.WSLBridgeEnabled,
+		WSLBridgeIP:           strings.TrimSpace(in.WSLBridgeIP),
 	}
 	if errLow := strings.ToLower(strings.TrimSpace(in.LastConnectError)); errLow != "" {
 		if strings.Contains(errLow, strings.ToLower(core.ErrCertPinMismatch.Error())) {
@@ -622,6 +625,13 @@ func RunSymptomProbes(ctx context.Context, symptom, customHost string, in ProbeI
 			sig.IDELeakedProcPath = leakedPath
 			sig.LeakedAIApps = leakedApps
 		}
+		if (sym == "full" || sym == "antigravity" || sym == "ai") && in.LiveProbeHooks != nil && in.LiveProbeHooks.AntigravityLogs != nil {
+			agSum := in.LiveProbeHooks.AntigravityLogs()
+			sig.AGLog = agSum
+			if agSum.IneligibleTiers > sig.IneligibleTiers {
+				sig.IneligibleTiers = agSum.IneligibleTiers
+			}
+		}
 		if wantGoogleGeo && in.GoogleGeoProbeFn != nil {
 			wg.Add(1)
 			go func() {
@@ -644,8 +654,13 @@ func RunSymptomProbes(ctx context.Context, symptom, customHost string, in ProbeI
 			var owner17890, leakedProc, leakedPath string
 			var leakedApps []string
 			var leakedCount, tiersCount int
+			var agSum AntigravityLogSummary
+			wantAGLogs := sym == "full" || sym == "antigravity" || sym == "ai"
 			if in.LiveProbeHooks != nil && in.LiveProbeHooks.LocalHygiene != nil {
 				hostsHits, owner17890, leakedCount, leakedProc, tiersCount = in.LiveProbeHooks.LocalHygiene()
+				if wantAGLogs && in.LiveProbeHooks.AntigravityLogs != nil {
+					agSum = in.LiveProbeHooks.AntigravityLogs()
+				}
 			} else {
 				hostsHits = core.InspectSystemHostsFile()
 				_, owner17890 = core.FindTCPPortOwner(17890)
@@ -658,8 +673,13 @@ func RunSymptomProbes(ctx context.Context, symptom, customHost string, in ProbeI
 					}
 					leakedCount, leakedProc, leakedPath, leakedApps = summarizeLeakedAISockets(leaked)
 				}
-				if sym == "full" || sym == "antigravity" || sym == "ai" {
-					tiersCount = scanAntigravityLogsForIneligibleTiers()
+				if wantAGLogs {
+					if in.LiveProbeHooks != nil && in.LiveProbeHooks.AntigravityLogs != nil {
+						agSum = in.LiveProbeHooks.AntigravityLogs()
+					} else {
+						agSum = scanAntigravityLogs(targetOS)
+					}
+					tiersCount = agSum.IneligibleTiers
 				}
 			}
 			mu.Lock()
@@ -669,6 +689,10 @@ func RunSymptomProbes(ctx context.Context, symptom, customHost string, in ProbeI
 			sig.IDELeakedProc = leakedProc
 			sig.IDELeakedProcPath = leakedPath
 			sig.LeakedAIApps = leakedApps
+			sig.AGLog = agSum
+			if agSum.IneligibleTiers > tiersCount {
+				tiersCount = agSum.IneligibleTiers
+			}
 			if tiersCount > 0 {
 				sig.IneligibleTiers = tiersCount
 			}
@@ -1454,31 +1478,115 @@ func probeTelegramSOCKS5(ctx context.Context, socksPort int, timeout time.Durati
 	return time.Since(start).Milliseconds(), nil
 }
 
+const (
+	agLogMaxTailBytes  = 64 * 1024
+	agLogHeadPeekBytes = 4096
+)
+
+var (
+	reAGSemverStrict         = regexp.MustCompile(`^\d{1,3}\.\d{1,3}\.\d{1,3}(?:-[A-Za-z0-9.]{1,16})?$`)
+	reAGAuthToken            = regexp.MustCompile(`^[a-z0-9_]{1,36}$`)
+	reAGHexLike              = regexp.MustCompile(`^[0-9a-f]{16,}$`)
+	reAGGlogTimestamp        = regexp.MustCompile(`(?:^|\s)[IWEF](\d{2})(\d{2}) (\d{2}):(\d{2}):(\d{2})(?:\.\d+)?\s+\d+\s+`)
+	reAGMainTimestamp        = regexp.MustCompile(`^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})(?:\.\d+)?\]`)
+	reAGLSVersion            = regexp.MustCompile(`Language server version:\s*v?([^\s,;)\]]+)`)
+	reAGStartingApp          = regexp.MustCompile(`Starting app \(v?([^\s,;)\]]+)\)`)
+	reAGAutoUpdaterUpToDate  = regexp.MustCompile(`\[AutoUpdater\]\s+Up to date(?:\s*\(?v?([^\s,;)\]]+)\)?)?`)
+	reAGAutoUpdaterAvailable = regexp.MustCompile(`\[AutoUpdater\]\s+Update available:\s*v?([^\s,;)\]]+)`)
+	reAGAutoUpdaterDownload  = regexp.MustCompile(`\[AutoUpdater\]\s+Update downloaded:\s*v?([^\s,;)\]]+)`)
+	reAGAuthStatusHasToken   = regexp.MustCompile(`\bhas_token=true\b`)
+	reAGPlansListed          = regexp.MustCompile(`Plans of the unified session:\s*(\d+)\s+listed\b`)
+	reAGPlansPersonal        = regexp.MustCompile(`personal lookup\s*[:=]\s*([A-Z][A-Z0-9_]{1,40})\b`)
+	reAGPlansBusiness        = regexp.MustCompile(`business lookup\s*[:=]\s*([A-Z][A-Z0-9_]{1,40})\b`)
+	reAGPlansRefusalQuoted   = regexp.MustCompile(`refusal\s*[:=]\s*"([^"]*)"`)
+	reAGPlansRefusalUnquoted = regexp.MustCompile(`refusal\s*[:=]\s*([^\s;,]+)`)
+	reAGPlansRefusalEnum     = regexp.MustCompile(`^[A-Z][A-Z0-9_]{1,32}$`)
+	reAGPlansWorkspace       = regexp.MustCompile(`(?i)\bWorkspace\s*[:=]\s*(true|false)\b`)
+	reAGPlansPreserveFree    = regexp.MustCompile(`(?i)\bpreserveFreeTier\s*[:=]\s*(true|false)\b`)
+)
+
+func antigravityLogsDirForOS(goos, homeDir string, getenv func(string) string, dirExists func(string) bool) string {
+	if getenv == nil {
+		getenv = func(string) string { return "" }
+	}
+	if dirExists == nil {
+		dirExists = func(string) bool { return false }
+	}
+	home := strings.TrimSpace(homeDir)
+	switch strings.ToLower(strings.TrimSpace(goos)) {
+	case "windows":
+		appData := strings.TrimSpace(getenv("APPDATA"))
+		if appData == "" {
+			return ""
+		}
+		return filepath.Join(appData, "Antigravity", "logs")
+	case "darwin":
+		if home == "" {
+			return ""
+		}
+		primary := filepath.Join(home, "Library", "Application Support", "Antigravity", "logs")
+		fallback := filepath.Join(home, "Library", "Logs", "Antigravity")
+		if !dirExists(primary) && dirExists(fallback) {
+			return fallback
+		}
+		return primary
+	case "linux":
+		xdg := strings.TrimSpace(getenv("XDG_CONFIG_HOME"))
+		if xdg != "" {
+			return filepath.Join(xdg, "Antigravity", "logs")
+		}
+		if home == "" {
+			return ""
+		}
+		return filepath.Join(home, ".config", "Antigravity", "logs")
+	default:
+		return ""
+	}
+}
+
+func defaultAntigravityLogsDir(goos string) string {
+	if strings.TrimSpace(goos) == "" {
+		goos = runtime.GOOS
+	}
+	homeDir, _ := os.UserHomeDir()
+	return antigravityLogsDirForOS(goos, homeDir, os.Getenv, func(p string) bool {
+		info, err := os.Stat(p)
+		return err == nil && info.IsDir()
+	})
+}
+
+func scanAntigravityLogs(goos string) AntigravityLogSummary {
+	logsDir := defaultAntigravityLogsDir(goos)
+	if logsDir == "" {
+		return AntigravityLogSummary{}
+	}
+	return scanAntigravityLogsDir(logsDir, time.Now())
+}
+
 // scanAntigravityLogsForIneligibleTiers performs a read-only tail scan (max 64KB per recent log)
 // across both top-level *.log files (Antigravity 2.0) and nested session subdirectories (legacy),
 // returning ONLY an integer count of ineligible_tiers / geo-tier errors (never storing raw log lines).
 func scanAntigravityLogsForIneligibleTiers() int {
-	if runtime.GOOS != "windows" {
-		return 0
-	}
-	appData := strings.TrimSpace(os.Getenv("APPDATA"))
-	if appData == "" {
-		return 0
-	}
-	logsDir := filepath.Join(appData, "Antigravity", "logs")
-	return scanAntigravityLogsDirForIneligibleTiers(logsDir, time.Now())
+	return scanAntigravityLogs(runtime.GOOS).IneligibleTiers
 }
 
 type agLogCandidate struct {
 	path     string
+	baseName string
 	modTime  time.Time
 	priority bool
 }
 
 func scanAntigravityLogsDirForIneligibleTiers(logsDir string, now time.Time) int {
+	return scanAntigravityLogsDir(logsDir, now).IneligibleTiers
+}
+
+// scanAntigravityLogsDir reads recent Antigravity logs (<=24h, bounded 64KB tails) and extracts
+// strictly allowlisted, zero-secrets version/update/auth/plans diagnostics alongside IneligibleTiers.
+func scanAntigravityLogsDir(logsDir string, now time.Time) AntigravityLogSummary {
 	entries, err := os.ReadDir(logsDir)
 	if err != nil || len(entries) == 0 {
-		return 0
+		return AntigravityLogSummary{}
 	}
 
 	var candidates []agLogCandidate
@@ -1499,6 +1607,7 @@ func scanAntigravityLogsDirForIneligibleTiers(logsDir string, now time.Time) int
 		}
 		candidates = append(candidates, agLogCandidate{
 			path:     filepath.Join(logsDir, ent.Name()),
+			baseName: nameLow,
 			modTime:  info.ModTime(),
 			priority: strings.Contains(nameLow, "language_server") || strings.Contains(nameLow, "antigravity"),
 		})
@@ -1523,6 +1632,7 @@ func scanAntigravityLogsDirForIneligibleTiers(logsDir string, now time.Time) int
 			}
 			candidates = append(candidates, agLogCandidate{
 				path:     p,
+				baseName: nameLow,
 				modTime:  info.ModTime(),
 				priority: strings.Contains(nameLow, "language_server") || strings.Contains(nameLow, "antigravity"),
 			})
@@ -1531,8 +1641,10 @@ func scanAntigravityLogsDirForIneligibleTiers(logsDir string, now time.Time) int
 	}
 
 	if len(candidates) == 0 {
-		return 0
+		return AntigravityLogSummary{}
 	}
+
+	var sum AntigravityLogSummary
 
 	sort.Slice(candidates, func(i, j int) bool {
 		if candidates[i].priority != candidates[j].priority {
@@ -1541,15 +1653,583 @@ func scanAntigravityLogsDirForIneligibleTiers(logsDir string, now time.Time) int
 		return candidates[i].modTime.After(candidates[j].modTime)
 	})
 
-	const (
-		maxFiles = 5
-		maxTail  = 64 * 1024
-	)
-	total := 0
+	const maxFiles = 5
 	for i := 0; i < len(candidates) && i < maxFiles; i++ {
-		total += countIneligibleTiersInLogTail(candidates[i].path, maxTail)
+		sum.IneligibleTiers += countIneligibleTiersInLogTail(candidates[i].path, agLogMaxTailBytes)
 	}
-	return total
+
+	// Pick single newest fresh language_server*.log (prefer exact language_server.log on mtime tie)
+	// and single newest fresh main.log.
+	var bestLS, bestMain *agLogCandidate
+	for i := range candidates {
+		c := &candidates[i]
+		if strings.HasPrefix(c.baseName, "language_server") && strings.HasSuffix(c.baseName, ".log") {
+			if bestLS == nil || isBetterLSCandidate(c, bestLS, logsDir) {
+				bestLS = c
+			}
+		}
+		if c.baseName == "main.log" {
+			if bestMain == nil || isBetterMainCandidate(c, bestMain, logsDir) {
+				bestMain = c
+			}
+		}
+	}
+	if bestLS != nil {
+		parseLanguageServerLog(bestLS.path, now, &sum)
+	}
+	if bestMain != nil {
+		parseAntigravityMainLog(bestMain.path, now, &sum)
+	}
+
+	// Post-merge reconciliation: clear pending update if running LS or App version is already >= pending.
+	if sum.PendingUpdateVersion != "" {
+		if (sum.LSVersion != "" && compareSemver(sum.PendingUpdateVersion, sum.LSVersion) <= 0) ||
+			(sum.AppVersion != "" && compareSemver(sum.PendingUpdateVersion, sum.AppVersion) <= 0) {
+			sum.PendingUpdateVersion = ""
+			sum.UpdateDownloaded = false
+		}
+	}
+	return sum
+}
+
+func isBetterLSCandidate(cand, best *agLogCandidate, logsDir string) bool {
+	if !cand.modTime.Equal(best.modTime) {
+		return cand.modTime.After(best.modTime)
+	}
+	candExact := cand.baseName == "language_server.log"
+	bestExact := best.baseName == "language_server.log"
+	if candExact != bestExact {
+		return candExact
+	}
+	candTop := filepath.Dir(cand.path) == logsDir
+	bestTop := filepath.Dir(best.path) == logsDir
+	if candTop != bestTop {
+		return candTop
+	}
+	return cand.path < best.path
+}
+
+func isBetterMainCandidate(cand, best *agLogCandidate, logsDir string) bool {
+	if !cand.modTime.Equal(best.modTime) {
+		return cand.modTime.After(best.modTime)
+	}
+	candTop := filepath.Dir(cand.path) == logsDir
+	bestTop := filepath.Dir(best.path) == logsDir
+	if candTop != bestTop {
+		return candTop
+	}
+	return cand.path < best.path
+}
+
+func readBoundedLogTail(path string, maxTail int64) (content string, fileSize int64, ok bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", 0, false
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil || info.Size() <= 0 {
+		return "", 0, false
+	}
+	fileSize = info.Size()
+	offset := int64(0)
+	if fileSize > maxTail {
+		offset = fileSize - maxTail
+		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+			return "", fileSize, false
+		}
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxTail))
+	if err != nil || len(raw) == 0 {
+		return "", fileSize, false
+	}
+	raw = bytes.ReplaceAll(raw, []byte{0}, nil)
+	s := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	if offset > 0 {
+		if nl := strings.IndexByte(s, '\n'); nl >= 0 {
+			s = s[nl+1:]
+		} else {
+			s = ""
+		}
+	}
+	return s, fileSize, true
+}
+
+func readBoundedLogHead(path string, maxHead int64) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = f.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(f, maxHead))
+	if err != nil || len(raw) == 0 {
+		return ""
+	}
+	raw = bytes.ReplaceAll(raw, []byte{0}, nil)
+	s := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	return s
+}
+
+func isValidAGSemver(v string) bool {
+	return reAGSemverStrict.MatchString(v)
+}
+
+func isSafeAuthToken(v string) bool {
+	return reAGAuthToken.MatchString(v) && !reAGHexLike.MatchString(v)
+}
+
+func compareSemver(a, b string) int {
+	aCore, aPre, aHasPre := strings.Cut(a, "-")
+	bCore, bPre, bHasPre := strings.Cut(b, "-")
+	aParts := strings.Split(aCore, ".")
+	bParts := strings.Split(bCore, ".")
+	for i := 0; i < 3; i++ {
+		var ai, bi int
+		if i < len(aParts) {
+			ai, _ = strconv.Atoi(aParts[i])
+		}
+		if i < len(bParts) {
+			bi, _ = strconv.Atoi(bParts[i])
+		}
+		if ai < bi {
+			return -1
+		}
+		if ai > bi {
+			return 1
+		}
+	}
+	if aHasPre != bHasPre {
+		if aHasPre {
+			return -1
+		}
+		return 1
+	}
+	if aPre < bPre {
+		return -1
+	}
+	if aPre > bPre {
+		return 1
+	}
+	return 0
+}
+
+func parseGlogLineFresh(line string, now time.Time) bool {
+	if m := reAGGlogTimestamp.FindStringSubmatch(line); len(m) == 6 {
+		mon, _ := strconv.Atoi(m[1])
+		day, _ := strconv.Atoi(m[2])
+		hour, _ := strconv.Atoi(m[3])
+		min, _ := strconv.Atoi(m[4])
+		sec, _ := strconv.Atoi(m[5])
+		if mon < 1 || mon > 12 || day < 1 || day > 31 || hour > 23 || min > 59 || sec > 59 {
+			return true
+		}
+		loc := now.Location()
+		year := now.Year()
+		ts := time.Date(year, time.Month(mon), day, hour, min, sec, 0, loc)
+		if ts.Sub(now) > 24*time.Hour {
+			ts = time.Date(year-1, time.Month(mon), day, hour, min, sec, 0, loc)
+		}
+		if int(ts.Month()) != mon || ts.Day() != day {
+			return false
+		}
+		return now.Sub(ts) <= 24*time.Hour
+	}
+	if m := reAGMainTimestamp.FindStringSubmatch(line); len(m) == 2 {
+		if ts, err := time.ParseInLocation("2006-01-02 15:04:05", m[1], now.Location()); err == nil {
+			return now.Sub(ts) <= 24*time.Hour
+		}
+	}
+	return true
+}
+
+func parseMainLogLineFresh(line string, now time.Time) bool {
+	if m := reAGMainTimestamp.FindStringSubmatch(line); len(m) == 2 {
+		if ts, err := time.ParseInLocation("2006-01-02 15:04:05", m[1], now.Location()); err == nil {
+			return now.Sub(ts) <= 24*time.Hour
+		}
+	}
+	return true
+}
+
+func resetAGAuthFields(sum *AntigravityLogSummary) {
+	sum.AuthOutcome = ""
+	sum.AuthPlanResolution = ""
+	sum.AuthAccountKind = ""
+	sum.AuthErrorKind = ""
+	sum.AuthErrorStage = ""
+	sum.AuthFailureKind = ""
+	sum.AuthLastStep = ""
+	sum.AuthLoopbackConn = ""
+	sum.AuthLoadCodeAssistMs = 0
+}
+
+func resetAGPlansFields(sum *AntigravityLogSummary) {
+	sum.PlansObserved = false
+	sum.PlansListed = 0
+	sum.PersonalLookupStatus = ""
+	sum.BusinessLookupStatus = ""
+	sum.PlansRefusal = ""
+	sum.PlansWorkspace = false
+	sum.PlansPreserveFreeTier = false
+}
+
+func isNoPlansSignal(planResolution, errorKind, failureKind string) bool {
+	if planResolution == "no_plans" {
+		return true
+	}
+	switch errorKind {
+	case "license_required", "licenxe_required":
+		return true
+	}
+	switch failureKind {
+	case "license_required", "licenxe_required":
+		return true
+	}
+	return false
+}
+
+type authLoginTokens struct {
+	isDone            bool
+	step              string
+	outcome           string
+	planResolution    string
+	accountKind       string
+	errorKind         string
+	errorStage        string
+	failureKind       string
+	lastStep          string
+	loopbackConn      string
+	loadCodeAssistMs  int
+	hasLoadCodeAssist bool
+}
+
+func parseAuthLoginTokens(rest string) authLoginTokens {
+	var out authLoginTokens
+	n := len(rest)
+	i := 0
+	for i < n {
+		for i < n && (rest[i] == ' ' || rest[i] == '\t') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		start := i
+		inQuotes := false
+		for i < n {
+			c := rest[i]
+			if c == '"' {
+				inQuotes = !inQuotes
+				i++
+				continue
+			}
+			if c == '\\' && inQuotes && i+1 < n {
+				i += 2
+				continue
+			}
+			if !inQuotes && (c == ' ' || c == '\t') {
+				break
+			}
+			i++
+		}
+		tok := rest[start:i]
+		if strings.TrimRight(tok, ",;") == "done" {
+			out.isDone = true
+			continue
+		}
+		eq := strings.IndexByte(tok, '=')
+		if eq <= 0 {
+			continue
+		}
+		key := tok[:eq]
+		val := tok[eq+1:]
+		if len(val) >= 2 && val[0] == '"' && val[len(val)-1] == '"' {
+			val = val[1 : len(val)-1]
+		} else {
+			val = strings.TrimRight(val, ",;")
+		}
+		switch key {
+		case "step":
+			if isSafeAuthToken(val) {
+				out.step = val
+			}
+		case "outcome":
+			if isSafeAuthToken(val) {
+				out.outcome = val
+			}
+		case "plan_resolution":
+			if isSafeAuthToken(val) {
+				out.planResolution = val
+			}
+		case "account_kind":
+			if isSafeAuthToken(val) {
+				out.accountKind = val
+			}
+		case "error_kind":
+			if isSafeAuthToken(val) {
+				out.errorKind = val
+			}
+		case "error_stage":
+			if isSafeAuthToken(val) {
+				out.errorStage = val
+			}
+		case "failure_kind":
+			if isSafeAuthToken(val) {
+				out.failureKind = val
+			}
+		case "last_step":
+			if isSafeAuthToken(val) {
+				out.lastStep = val
+			}
+		case "loopback_conn":
+			if isSafeAuthToken(val) {
+				out.loopbackConn = val
+			}
+		case "load_code_assist_ms":
+			if ms, err := strconv.Atoi(val); err == nil && ms >= 0 && ms <= 600000 {
+				out.loadCodeAssistMs = ms
+				out.hasLoadCodeAssist = true
+			}
+		}
+	}
+	return out
+}
+
+func applyAuthLoginTokens(sum *AntigravityLogSummary, tok authLoginTokens, includeErrors bool) {
+	if tok.planResolution != "" {
+		sum.AuthPlanResolution = tok.planResolution
+	}
+	if tok.accountKind != "" {
+		sum.AuthAccountKind = tok.accountKind
+	}
+	if includeErrors {
+		if tok.errorKind != "" {
+			sum.AuthErrorKind = tok.errorKind
+		}
+		if tok.errorStage != "" {
+			sum.AuthErrorStage = tok.errorStage
+		}
+		if tok.failureKind != "" {
+			sum.AuthFailureKind = tok.failureKind
+		}
+	}
+	if tok.lastStep != "" {
+		sum.AuthLastStep = tok.lastStep
+	}
+	if tok.loopbackConn != "" {
+		sum.AuthLoopbackConn = tok.loopbackConn
+	}
+	if tok.hasLoadCodeAssist {
+		sum.AuthLoadCodeAssistMs = tok.loadCodeAssistMs
+	}
+}
+
+func parseLanguageServerLog(path string, now time.Time, sum *AntigravityLogSummary) {
+	tail, fileSize, ok := readBoundedLogTail(path, agLogMaxTailBytes)
+	if !ok {
+		return
+	}
+	attemptPlansSeen := false
+	for _, line := range strings.Split(tail, "\n") {
+		if line == "" {
+			continue
+		}
+		if strings.Contains(line, "Starting language server process") {
+			resetAGAuthFields(sum)
+			resetAGPlansFields(sum)
+			sum.NoPlansDetected = false
+			attemptPlansSeen = false
+			if m := reAGLSVersion.FindStringSubmatch(line); len(m) == 2 && isValidAGSemver(m[1]) {
+				sum.LSVersion = m[1]
+			}
+			continue
+		}
+		if m := reAGLSVersion.FindStringSubmatch(line); len(m) == 2 && isValidAGSemver(m[1]) {
+			sum.LSVersion = m[1]
+		}
+		if !parseGlogLineFresh(line, now) {
+			continue
+		}
+		if strings.Contains(line, "[auth-status]") && reAGAuthStatusHasToken.MatchString(line) {
+			resetAGAuthFields(sum)
+			sum.AuthOutcome = "ok"
+			sum.NoPlansDetected = false
+			if sum.PlansObserved && sum.PlansListed == 0 {
+				resetAGPlansFields(sum)
+			}
+			continue
+		}
+		if m := reAGPlansListed.FindStringSubmatch(line); len(m) == 2 {
+			if listed, err := strconv.Atoi(m[1]); err == nil && listed >= 0 && listed <= 1000 {
+				resetAGPlansFields(sum)
+				sum.PlansObserved = true
+				sum.PlansListed = listed
+				attemptPlansSeen = true
+				if pm := reAGPlansPersonal.FindStringSubmatch(line); len(pm) == 2 {
+					if st := strings.TrimPrefix(pm[1], "PLAN_SOURCE_STATUS_"); st != "" {
+						sum.PersonalLookupStatus = st
+					}
+				}
+				if bm := reAGPlansBusiness.FindStringSubmatch(line); len(bm) == 2 {
+					if st := strings.TrimPrefix(bm[1], "PLAN_SOURCE_STATUS_"); st != "" {
+						sum.BusinessLookupStatus = st
+					}
+				}
+				if rm := reAGPlansRefusalQuoted.FindStringSubmatch(line); len(rm) == 2 {
+					val := strings.TrimSpace(rm[1])
+					switch {
+					case val == "":
+						sum.PlansRefusal = ""
+					case reAGPlansRefusalEnum.MatchString(val):
+						sum.PlansRefusal = val
+					default:
+						sum.PlansRefusal = "redacted"
+					}
+				} else if rm := reAGPlansRefusalUnquoted.FindStringSubmatch(line); len(rm) == 2 {
+					val := strings.TrimSpace(rm[1])
+					if reAGPlansRefusalEnum.MatchString(val) {
+						sum.PlansRefusal = val
+					} else if val != "" {
+						sum.PlansRefusal = "redacted"
+					}
+				}
+				if wm := reAGPlansWorkspace.FindStringSubmatch(line); len(wm) == 2 {
+					sum.PlansWorkspace = strings.EqualFold(wm[1], "true")
+				}
+				if fm := reAGPlansPreserveFree.FindStringSubmatch(line); len(fm) == 2 {
+					sum.PlansPreserveFreeTier = strings.EqualFold(fm[1], "true")
+				}
+				if listed > 0 {
+					sum.NoPlansDetected = false
+					sum.AuthErrorKind = ""
+					sum.AuthErrorStage = ""
+					sum.AuthFailureKind = ""
+					if sum.AuthPlanResolution == "no_plans" {
+						sum.AuthPlanResolution = ""
+					}
+				}
+			}
+			continue
+		}
+		if idx := strings.Index(line, "[auth-login]"); idx >= 0 {
+			tok := parseAuthLoginTokens(line[idx+len("[auth-login]"):])
+			if tok.step == "started" && !tok.isDone {
+				attemptPlansSeen = false
+			}
+			if tok.isDone {
+				switch tok.outcome {
+				case "ok", "success":
+					resetAGAuthFields(sum)
+					applyAuthLoginTokens(sum, tok, false)
+					sum.AuthOutcome = "ok"
+					sum.NoPlansDetected = false
+					if sum.PlansObserved && sum.PlansListed == 0 {
+						resetAGPlansFields(sum)
+					}
+				case "error", "failed", "failure":
+					resetAGAuthFields(sum)
+					applyAuthLoginTokens(sum, tok, true)
+					sum.AuthOutcome = "error"
+					sum.NoPlansDetected = isNoPlansSignal(tok.planResolution, tok.errorKind, tok.failureKind)
+					if !attemptPlansSeen && !sum.NoPlansDetected {
+						resetAGPlansFields(sum)
+					}
+				default:
+					if !sum.NoPlansDetected {
+						switch tok.outcome {
+						case "cancelled", "canceled", "aborted":
+							resetAGAuthFields(sum)
+							applyAuthLoginTokens(sum, tok, false)
+							sum.AuthOutcome = "cancelled"
+						}
+					}
+				}
+				attemptPlansSeen = false
+				continue
+			}
+			if isNoPlansSignal(tok.planResolution, tok.errorKind, tok.failureKind) {
+				applyAuthLoginTokens(sum, tok, true)
+				if tok.step != "" && tok.lastStep == "" {
+					sum.AuthLastStep = tok.step
+				}
+				sum.NoPlansDetected = true
+				if sum.AuthOutcome == "" || sum.AuthOutcome == "ok" {
+					sum.AuthOutcome = "error"
+				}
+			} else if tok.planResolution != "" && tok.planResolution != "no_plans" {
+				sum.NoPlansDetected = false
+				sum.AuthErrorKind = ""
+				sum.AuthErrorStage = ""
+				sum.AuthFailureKind = ""
+				applyAuthLoginTokens(sum, tok, false)
+				if sum.PlansObserved && sum.PlansListed == 0 {
+					resetAGPlansFields(sum)
+				}
+			} else if tok.step != "" && sum.AuthOutcome == "" {
+				sum.AuthLastStep = tok.step
+			}
+		}
+	}
+
+	if sum.LSVersion == "" && fileSize > agLogMaxTailBytes {
+		head := readBoundedLogHead(path, agLogHeadPeekBytes)
+		for _, line := range strings.Split(head, "\n") {
+			if m := reAGLSVersion.FindStringSubmatch(line); len(m) == 2 && isValidAGSemver(m[1]) {
+				sum.LSVersion = m[1]
+				break
+			}
+		}
+	}
+}
+
+func parseAntigravityMainLog(path string, now time.Time, sum *AntigravityLogSummary) {
+	tail, _, ok := readBoundedLogTail(path, agLogMaxTailBytes)
+	if !ok {
+		return
+	}
+	for _, line := range strings.Split(tail, "\n") {
+		if line == "" {
+			continue
+		}
+		if m := reAGStartingApp.FindStringSubmatch(line); len(m) == 2 && isValidAGSemver(m[1]) {
+			sum.AppVersion = m[1]
+			if sum.PendingUpdateVersion != "" && compareSemver(sum.AppVersion, sum.PendingUpdateVersion) >= 0 {
+				sum.PendingUpdateVersion = ""
+				sum.UpdateDownloaded = false
+			}
+			continue
+		}
+		if !strings.Contains(line, "[AutoUpdater]") || !parseMainLogLineFresh(line, now) {
+			continue
+		}
+		if m := reAGAutoUpdaterUpToDate.FindStringSubmatch(line); len(m) >= 1 {
+			sum.PendingUpdateVersion = ""
+			sum.UpdateDownloaded = false
+			if len(m) >= 2 && m[1] != "" && isValidAGSemver(m[1]) && sum.AppVersion == "" {
+				sum.AppVersion = m[1]
+			}
+			continue
+		}
+		if m := reAGAutoUpdaterAvailable.FindStringSubmatch(line); len(m) == 2 && isValidAGSemver(m[1]) {
+			ver := m[1]
+			if sum.AppVersion == "" || compareSemver(ver, sum.AppVersion) > 0 {
+				if sum.PendingUpdateVersion != ver {
+					sum.UpdateDownloaded = false
+				}
+				sum.PendingUpdateVersion = ver
+			}
+			continue
+		}
+		if m := reAGAutoUpdaterDownload.FindStringSubmatch(line); len(m) == 2 && isValidAGSemver(m[1]) {
+			ver := m[1]
+			if sum.AppVersion == "" || compareSemver(ver, sum.AppVersion) > 0 {
+				sum.PendingUpdateVersion = ver
+				sum.UpdateDownloaded = true
+			}
+		}
+	}
 }
 
 func countIneligibleTiersInLogTail(path string, maxTail int64) int {
@@ -1937,28 +2617,37 @@ func tcpTLSProbe(ctx context.Context, addr, serverName string, timeout time.Dura
 	return time.Since(start).Milliseconds(), nil
 }
 
-func detectForeignTUN() (string, bool) {
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return "", false
+func isForeignTUNName(name string) bool {
+	low := strings.ToLower(name)
+	for _, skip := range []string{"pixeltun", "teredo", "isatap"} {
+		if strings.Contains(low, skip) {
+			return false
+		}
 	}
 	known := []string{
 		"wintun", "wireguard", "tun", "tap", "sing-tun", "amnezia", "nekobox", "clash",
 		"warp", "cloudflare", "openvpn", "cisco", "anyconnect", "forti", "outline",
 		"hiddify", "v2ray", "happ", "proton", "mullvad", "tailscale", "adguard", "kaspersky",
 	}
+	for _, k := range known {
+		if strings.Contains(low, k) {
+			return true
+		}
+	}
+	return false
+}
+
+func detectForeignTUN() (string, bool) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return "", false
+	}
 	for _, iface := range ifaces {
 		if (iface.Flags & net.FlagUp) == 0 {
 			continue
 		}
-		low := strings.ToLower(iface.Name)
-		if strings.Contains(low, "pixeltun") {
-			continue
-		}
-		for _, k := range known {
-			if strings.Contains(low, k) {
-				return iface.Name, true
-			}
+		if isForeignTUNName(iface.Name) {
+			return iface.Name, true
 		}
 	}
 	return "", false

@@ -1,5 +1,13 @@
 # История версий PixelTunnel
 
+## v4.4.3
+
+- **Авторазбор логов Antigravity и `CAUSE_ANTIGRAVITY_NO_PLANS` (`internal/diag/probes.go`, `causality.go`, `passport.go`):** безопасный (zero-secrets) парсинг хвоста `language_server.log` и `main.log` (версии LS/App, `[auth-login]`, `plans.go`, скачанное обновление, защита от NUL-байтов `wsl.exe` и устаревших попыток входа). В Support Passport добавлены `AntigravityLog:` / `AntigravityPlans:` и компактная строка `AG:` в карточке для бота; если Google вернул `0` тарифов (`plan_resolution=no_plans` / `license_required`), диагностика сразу объясняет причину и подсказывает обновиться при скачанном апдейте.
+- **Вывод `wfp_err` и усиленная редакция паспорта (`internal/diag/passport.go`, `causality.go`):** при `CAUSE_TUN_WFP_ERROR` паспорт и карточка для бота теперь показывают санитизированную ошибку WFP (`| wfp_err=...` после `v6_sinkhole`); усилен `SanitizePassportText` (редакция URL-фрагментов `#t=` / `#access_token=` / `code=` до JWT/ключей, `Trace: 0x...`, зачистка `\r` и C0/DEL).
+- **Защита AutoFix от лишнего перебора (`internal/diag/autofix.go`):** автоисправление больше не гоняет профили DPI, регионы и реконнекты при `CAUSE_ANTIGRAVITY_NO_PLANS` и `CAUSE_TUN_WFP_ERROR`.
+- **Исправление ложного `CAUSE_FOREIGN_TUN` и поздний лог подключения (`internal/diag/probes.go`, `internal/engine/manager.go`):** встроенные псевдоинтерфейсы Windows (`Teredo` / `ISATAP`) больше не помечаются как сторонний VPN; после таймаута `WarmConnect` движок отслеживает и один раз логирует позднее подключение туннеля.
+- **Манифесты:** встроенный офлайн-манифест обновлён до `v179606038`, опубликованный `manifest/nodes_v3.enc` — до `v179606039` (`latest_version: "v4.4.3"`, `platform_assets` для Windows x64, Linux `amd64`/`arm64` и macOS `amd64`/`arm64`).
+
 ## v4.4.2
 
 - **Исправлен ложный `CAUSE_CERT_PIN_MISMATCH` при per-node SPKI-пинах (`internal/core/pwp5_manager.go`, `internal/diag/causality.go`):** `DiagMatrix` теперь предпочитает публичные узлы флота вместо `Emergency`-оверлеев и проверяет пин конкретного узла (`nodeEffectivePins`), а один сбойный слот больше не перекрывает рабочий 36KB-канал.
